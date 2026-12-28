@@ -1,6 +1,9 @@
 #include "cgs/foundation/config_manager.hpp"
 
+#include <cerrno>
+#include <cstring>
 #include <fstream>
+#include <kcenon/common/config/config_watcher.h>
 #include <sstream>
 
 namespace cgs::foundation {

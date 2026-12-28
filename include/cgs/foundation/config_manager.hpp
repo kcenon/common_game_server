@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <functional>
 #include <kcenon/common/config/config_loader.h>
-#include <kcenon/common/config/config_watcher.h>
 #include <kcenon/common/config/unified_config.h>
 #include <memory>
 #include <mutex>
@@ -18,6 +17,10 @@
 #include <unordered_map>
 #include <vector>
 #include <yaml-cpp/yaml.h>
+
+namespace kcenon::common::config {
+class config_watcher;
+}  // namespace kcenon::common::config
 
 namespace cgs::foundation {
 

@@ -20,51 +20,96 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout common_game_server
+        uses: actions/checkout@v4
         with:
+          path: common_game_server
           fetch-depth: 0
+
+      - name: Checkout 7 stable kcenon 2.0.0 dependencies
+        uses: ./common_game_server/.github/actions/checkout-kcenon-deps
 
       - name: Install system dependencies (Ubuntu)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpq-dev
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config python3 \
+            libpq-dev libsqlite3-dev libyaml-cpp-dev libgtest-dev
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Conan
-        run: |
-          pip install conan
-          conan profile detect --force
-
-      - name: Cache Conan packages
+      - name: Cache OpenSSL 3.5.0 and C++20 libpqxx 7.9.2 (Ubuntu)
+        if: runner.os == 'Linux'
+        id: cache-deps
         uses: actions/cache@v4
         with:
-          path: ~/.conan2
-          key: conan-${{ runner.os }}-Release-${{ hashFiles('conanfile.py') }}
-          restore-keys: |
-            conan-${{ runner.os }}-Release-
+          path: /opt/cgs-deps
+          key: cgs-deps-openssl3.5.0-pqxx7.9.2-linux-x64-v1
 
-      - name: Install dependencies
+      - name: Build OpenSSL 3.5.0 and C++20 libpqxx 7.9.2 (Ubuntu)
+        if: runner.os == 'Linux' && steps.cache-deps.outputs.cache-hit != 'true'
         run: |
-          conan install . \
-            --output-folder=build \
-            --build=missing \
-            -s build_type=Release
+          curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz
+          echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openssl.tar.gz -C /tmp
+          cd /tmp/openssl-3.5.0
+          ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests
+          make -j"$(nproc)"
+          sudo make install_sw
+          cd /tmp
+          rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0
 
-      - name: Configure and build
+          git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx
+          cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSKIP_BUILD_TEST=ON \
+            -DBUILD_DOC=OFF \
+            -DCMAKE_INSTALL_PREFIX=/opt/cgs-deps
+          cmake --build /tmp/libpqxx/build -j"$(nproc)"
+          sudo cmake --install /tmp/libpqxx/build
+          rm -rf /tmp/libpqxx
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
         run: |
-          cmake --preset conan-release
-          cmake --build --preset conan-release -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+          brew install ninja pkg-config openssl@3 yaml-cpp googletest sqlite3
+
+      - name: Configure and build (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S common_game_server -B common_game_server/build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+            -DCMAKE_PREFIX_PATH=/opt/cgs-deps \
+            -DCGS_BUILD_TESTS=ON \
+            -DCGS_BUILD_BENCHMARKS=ON
+          cmake --build common_game_server/build -j"$(nproc)"
+
+      - name: Configure and build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          cmake -S common_game_server -B common_game_server/build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=/usr/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
+            -DCMAKE_PREFIX_PATH="$OPENSSL_PREFIX" \
+            -DCGS_BUILD_TESTS=ON \
+            -DCGS_BUILD_BENCHMARKS=ON
+          cmake --build common_game_server/build -j"$(sysctl -n hw.ncpu)"
 
       - name: Run benchmark tests
         id: benchmarks
+        env:
+          LD_LIBRARY_PATH: /opt/cgs-deps/lib
         run: |
           echo "## Benchmark Results (${{ matrix.os }})" > benchmark_report.txt
           echo "" >> benchmark_report.txt
@@ -72,14 +117,12 @@ jobs:
           echo "Ref: ${{ github.sha }}" >> benchmark_report.txt
           echo "" >> benchmark_report.txt
 
-          # Run all benchmark-labeled tests with verbose output
-          ctest --preset conan-release \
+          ctest --test-dir common_game_server/build \
             -L benchmark \
             --output-on-failure \
             --verbose \
             2>&1 | tee benchmark_output.txt
 
-          # Check for failures
           if grep -q "tests passed" benchmark_output.txt; then
             echo "status=success" >> "$GITHUB_OUTPUT"
           else
@@ -123,17 +166,6 @@ jobs:
                 `One or more benchmark tests failed, indicating a potential performance`,
                 `regression against SRS-NFR requirements. Review the benchmark artifacts`,
                 `in the workflow run for details.`,
-                ``,
-                `### SRS Requirements`,
-                ``,
-                `| SRS ID | Requirement | Target |`,
-                `|--------|-------------|--------|`,
-                `| SRS-NFR-001 | Message throughput | ≥300,000 msg/sec |`,
-                `| SRS-NFR-002 | World tick latency | ≤50ms (20 Hz) |`,
-                `| SRS-NFR-003 | Entity update (10K) | ≤5ms |`,
-                `| SRS-NFR-004 | Database query p99 | ≤50ms |`,
-                `| SRS-NFR-005 | Memory per 1K players | ≤100MB |`,
-                `| SRS-NFR-006 | Plugin load time | ≤100ms |`,
               ].join('\n'),
               labels: ['type:performance', 'priority:P0-critical'],
             });

@@ -113,14 +113,14 @@ check_prerequisites() {
         die "Missing required tools: ${missing[*]}"
     fi
 
-    # Verify CMake version >= 3.20
+    # Verify CMake version >= 3.24
     local cmake_ver
     cmake_ver="$(cmake --version | head -1 | grep -oE '[0-9]+\.[0-9]+')"
     local major minor
     major="${cmake_ver%%.*}"
     minor="${cmake_ver##*.}"
-    if [[ "${major}" -lt 3 ]] || { [[ "${major}" -eq 3 ]] && [[ "${minor}" -lt 20 ]]; }; then
-        die "CMake >= 3.20 required (found ${cmake_ver})"
+    if [[ "${major}" -lt 3 ]] || { [[ "${major}" -eq 3 ]] && [[ "${minor}" -lt 24 ]]; }; then
+        die "CMake >= 3.24 required (found ${cmake_ver})"
     fi
 }
 

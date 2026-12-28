@@ -6,10 +6,10 @@
 // kcenon database_system headers (hidden behind PIMPL)
 #include <algorithm>
 #include <condition_variable>
-#include <core/database_backend.h>
-#include <core/database_context.h>
-#include <database_manager.h>
-#include <database_types.h>
+#include <kcenon/database/core/database_backend.h>
+#include <kcenon/database/core/database_context.h>
+#include <kcenon/database/database_manager.h>
+#include <kcenon/database/database_types.h>
 #include <mutex>
 
 namespace cgs::foundation {
@@ -18,21 +18,21 @@ namespace cgs::foundation {
 // Helper: map CGS DatabaseType to kcenon database_types
 // ---------------------------------------------------------------------------
 
-static ::database::database_types toKcenon(DatabaseType type) {
+static kcenon::database::database_types toKcenon(DatabaseType type) {
     switch (type) {
         case DatabaseType::PostgreSQL:
-            return ::database::database_types::postgres;
+            return kcenon::database::database_types::postgres;
         case DatabaseType::SQLite:
-            return ::database::database_types::sqlite;
+            return kcenon::database::database_types::sqlite;
     }
-    return ::database::database_types::postgres;
+    return kcenon::database::database_types::postgres;
 }
 
 // ---------------------------------------------------------------------------
 // Helper: convert kcenon database_result to CGS QueryResult
 // ---------------------------------------------------------------------------
 
-static QueryResult convertResult(const ::database::core::database_result& kcResult) {
+static QueryResult convertResult(const kcenon::database::core::database_result& kcResult) {
     QueryResult result;
     result.reserve(kcResult.size());
 
@@ -162,8 +162,8 @@ void PreparedStatement::clearBindings() {
 // ---------------------------------------------------------------------------
 
 struct PooledConnection {
-    std::shared_ptr<::database::database_context> context;
-    std::shared_ptr<::database::database_manager> manager;
+    std::shared_ptr<kcenon::database::database_context> context;
+    std::shared_ptr<kcenon::database::database_manager> manager;
     bool inUse = false;
 };
 
@@ -172,9 +172,9 @@ struct PooledConnection {
 // ---------------------------------------------------------------------------
 
 struct Transaction::Impl {
-    std::shared_ptr<::database::database_manager> manager;
+    std::shared_ptr<kcenon::database::database_manager> manager;
     // Callback to return the connection when the transaction ends
-    std::function<void(::database::database_manager*)> returnConnection;
+    std::function<void(kcenon::database::database_manager*)> returnConnection;
     bool active = true;
     bool ownsConnection = true;
 };
@@ -286,7 +286,7 @@ struct GameDatabase::Impl {
     std::atomic<bool> connected{false};
 
     // Checkout a connection from the pool (blocking with timeout)
-    std::shared_ptr<::database::database_manager> checkout() {
+    std::shared_ptr<kcenon::database::database_manager> checkout() {
         std::unique_lock lock(poolMutex);
         auto deadline = std::chrono::steady_clock::now() + config.connectionTimeout;
 
@@ -317,7 +317,7 @@ struct GameDatabase::Impl {
     }
 
     // Return a connection to the pool
-    void checkin(::database::database_manager* mgr) {
+    void checkin(kcenon::database::database_manager* mgr) {
         std::lock_guard lock(poolMutex);
         for (auto& conn : pool) {
             if (conn.manager.get() == mgr) {
@@ -331,8 +331,8 @@ struct GameDatabase::Impl {
     // Create a new pooled connection
     PooledConnection createConnection() {
         PooledConnection conn;
-        conn.context = std::make_shared<::database::database_context>();
-        conn.manager = std::make_shared<::database::database_manager>(conn.context);
+        conn.context = std::make_shared<kcenon::database::database_context>();
+        conn.manager = std::make_shared<kcenon::database::database_manager>(conn.context);
 
         if (!conn.manager->set_mode(toKcenon(config.dbType))) {
             conn.manager.reset();
@@ -549,7 +549,9 @@ GameResult<Transaction> GameDatabase::beginTransaction() {
     txnImpl->ownsConnection = true;
     // Capture raw Impl pointer for the return-to-pool callback
     auto* implPtr = impl_.get();
-    txnImpl->returnConnection = [implPtr](::database::database_manager* m) { implPtr->checkin(m); };
+    txnImpl->returnConnection = [implPtr](kcenon::database::database_manager* m) {
+        implPtr->checkin(m);
+    };
 
     return GameResult<Transaction>::ok(Transaction(std::move(txnImpl)));
 }

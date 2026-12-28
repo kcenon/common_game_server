@@ -4,5 +4,6 @@ add_library(cgs_foundation_container
 )
 target_link_libraries(cgs_foundation_container
     PUBLIC cgs_core
+    PRIVATE container_system::container_system
 )
 add_library(cgs::foundation_container ALIAS cgs_foundation_container)

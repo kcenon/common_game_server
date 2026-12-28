@@ -1,8 +1,13 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.24)
+
+# Read single source of truth version from root VERSION file
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" CGS_VERSION_RAW)
+string(STRIP "${CGS_VERSION_RAW}" CGS_VERSION_RAW)
+string(REGEX REPLACE "[-+].*$" "" CGS_VERSION_CORE "${CGS_VERSION_RAW}")
 
 # Project definition
 project(common_game_server
-    VERSION 0.1.0
+    VERSION ${CGS_VERSION_CORE}
     DESCRIPTION "Unified Game Server Framework with ECS and Plugin Architecture"
     LANGUAGES CXX
 )
@@ -27,7 +32,7 @@ option(CGS_ENABLE_COVERAGE "Enable code coverage instrumentation (gcov)" OFF)
 # Code coverage instrumentation (GCC/Clang only)
 if(CGS_ENABLE_COVERAGE)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
-        message(STATUS "Code coverage enabled — adding --coverage flags")
+        message(STATUS "Code coverage enabled -- adding --coverage flags")
         add_compile_options(--coverage -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
         add_link_options(--coverage)
     else()
@@ -69,10 +74,7 @@ if(CGS_ENABLE_SANITIZERS)
     endif()
 endif()
 
-# External dependencies (via Conan or system packages)
-find_package(yaml-cpp REQUIRED)
-
-# kcenon ecosystem libraries (via FetchContent)
+# Third-party and kcenon 2.0.0 ecosystem libraries (7 stable systems only)
 include(cmake/kcenon_deps.cmake)
 
 # Main library target: cgs_core
@@ -83,7 +85,7 @@ target_include_directories(cgs_core INTERFACE
 )
 target_link_libraries(cgs_core INTERFACE cgs_warnings yaml-cpp::yaml-cpp)
 
-# Layer targets (libraries built as subsequent issues are implemented)
+# Layer targets
 # Layer 1-2: Foundation adapters
 add_subdirectory(src/foundation)
 
@@ -99,24 +101,13 @@ add_subdirectory(src/game)
 # Layer 6: Plugins
 add_subdirectory(src/plugins)
 
-# Testing
-if(CGS_BUILD_TESTS)
+# Testing (includes GTest-based benchmark tests under tests/benchmark/)
+if(CGS_BUILD_TESTS OR CGS_BUILD_BENCHMARKS)
     enable_testing()
-    find_package(GTest QUIET)
-    if(GTest_FOUND)
+    if(TARGET GTest::gtest_main)
         add_subdirectory(tests)
     else()
         message(STATUS "GTest not found - tests will not be built")
-    endif()
-endif()
-
-# Benchmarks
-if(CGS_BUILD_BENCHMARKS)
-    find_package(benchmark QUIET)
-    if(benchmark_FOUND)
-        add_subdirectory(benchmarks)
-    else()
-        message(STATUS "Google Benchmark not found - benchmarks will not be built")
     endif()
 endif()
 
@@ -125,16 +116,18 @@ if(CGS_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
 
-# Install rules
+# Install rules (skipped when dependencies are built in-tree via add_subdirectory/FetchContent)
 include(GNUInstallDirs)
-install(TARGETS cgs_core cgs_warnings
-    EXPORT cgs_targets
-)
-install(DIRECTORY include/cgs
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
-install(EXPORT cgs_targets
-    FILE cgs-config.cmake
-    NAMESPACE cgs::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cgs
-)
+if(NOT CGS_HAS_INTREE_DEPS)
+    install(TARGETS cgs_core cgs_warnings
+        EXPORT cgs_targets
+    )
+    install(DIRECTORY include/cgs
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(EXPORT cgs_targets
+        FILE cgs-config.cmake
+        NAMESPACE cgs::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cgs
+    )
+endif()

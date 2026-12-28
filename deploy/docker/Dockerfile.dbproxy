@@ -1,9 +1,9 @@
-# Dockerfile.dbproxy — Multi-stage build for the DBProxy service executable.
+# Dockerfile.dbproxy -- Multi-stage build for the DBProxy service executable.
 #
 # Build:  docker build -f deploy/docker/Dockerfile.dbproxy -t cgs-dbproxy .
 # Run:    docker run --rm cgs-dbproxy
 
-# ── Stage 1: Build ───────────────────────────────────────────────────────────
+# Stage 1: Build
 FROM ubuntu:24.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -11,48 +11,64 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         cmake \
+        ninja-build \
         git \
-        python3-pip \
-        python3-venv \
+        curl \
+        perl \
+        python3 \
         libpq-dev \
+        libsqlite3-dev \
+        libyaml-cpp-dev \
         pkg-config \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m venv /opt/conan && \
-    /opt/conan/bin/pip install --no-cache-dir conan && \
-    ln -s /opt/conan/bin/conan /usr/local/bin/conan && \
-    conan profile detect --force
+RUN curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz \
+    && echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/openssl.tar.gz -C /tmp \
+    && cd /tmp/openssl-3.5.0 \
+    && ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests \
+    && make -j"$(nproc)" \
+    && make install_sw \
+    && cd /tmp \
+    && rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0 \
+    && git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx \
+    && cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_STANDARD=20 \
+        -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+        -DBUILD_SHARED_LIBS=ON \
+        -DSKIP_BUILD_TEST=ON \
+        -DBUILD_DOC=OFF \
+        -DCMAKE_INSTALL_PREFIX=/opt/cgs-deps \
+    && cmake --build /tmp/libpqxx/build -j"$(nproc)" \
+    && cmake --install /tmp/libpqxx/build \
+    && rm -rf /tmp/libpqxx
 
 WORKDIR /src
-
-COPY conanfile.py CMakeLists.txt ./
-COPY cmake/ cmake/
-
-RUN conan install . \
-        --output-folder=build \
-        --build=missing \
-        -s build_type=Release \
-        -o build_tests=False \
-        -o build_benchmarks=False \
-        -o build_services=True
-
 COPY . .
 
 RUN cmake -S . -B build \
-        -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake \
+        -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+        -DCMAKE_PREFIX_PATH=/opt/cgs-deps \
         -DCGS_BUILD_SERVICES=ON \
         -DCGS_BUILD_TESTS=OFF \
         -DCGS_BUILD_BENCHMARKS=OFF \
     && cmake --build build --target cgs_dbproxy_server -j"$(nproc)"
 
-# ── Stage 2: Runtime ─────────────────────────────────────────────────────────
+# Stage 2: Runtime
 FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libpq5 \
+        libsqlite3-0 \
+        libyaml-cpp0.8 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/cgs-deps/lib /opt/cgs-deps/lib
+RUN echo "/opt/cgs-deps/lib" > /etc/ld.so.conf.d/cgs-deps.conf && ldconfig
 
 RUN groupadd -r cgs && useradd -r -g cgs -d /opt/cgs cgs
 

@@ -6,6 +6,7 @@
 /// @see SDS-MOD-023
 /// @see SRS-GML-004
 
+#include <cstddef>
 #include <cstdint>
 
 namespace cgs::game {

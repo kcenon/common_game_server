@@ -1,6 +1,6 @@
 # Test configuration
 include(GoogleTest)
-find_package(OpenSSL 3.0.0 REQUIRED)  # For auth RS256 tests
+find_package(OpenSSL 3.5 REQUIRED)  # For auth RS256 and TLS 1.3 tests
 
 # Unit tests - core
 add_executable(cgs_unit_tests
@@ -38,7 +38,7 @@ add_executable(cgs_foundation_logger_tests
 )
 target_link_libraries(cgs_foundation_logger_tests PRIVATE
     cgs::foundation_logger
-    common_system
+    kcenon::common_system
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_foundation_logger_tests)
@@ -49,7 +49,7 @@ add_executable(cgs_foundation_json_log_formatter_tests
 )
 target_link_libraries(cgs_foundation_json_log_formatter_tests PRIVATE
     cgs::foundation_logger
-    common_system
+    kcenon::common_system
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_foundation_json_log_formatter_tests)
@@ -440,7 +440,7 @@ add_executable(cgs_foundation_network_integration_tests
 )
 target_link_libraries(cgs_foundation_network_integration_tests PRIVATE
     cgs::foundation_network
-    network_system
+    network_system::network_system
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_foundation_network_integration_tests
@@ -453,7 +453,7 @@ add_executable(cgs_foundation_network_throughput_tests
 )
 target_link_libraries(cgs_foundation_network_throughput_tests PRIVATE
     cgs::foundation_network
-    network_system
+    network_system::network_system
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_foundation_network_throughput_tests

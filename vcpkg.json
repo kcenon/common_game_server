@@ -1,0 +1,35 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "kcenon-common-game-server",
+  "version-semver": "2.0.0",
+  "port-version": 0,
+  "description": "Unified C++20 Game Server Framework built on the kcenon 2.0.0 ecosystem",
+  "homepage": "https://github.com/kcenon/common_game_server",
+  "license": "BSD-3-Clause",
+  "supports": "!(uwp | xbox)",
+  "dependencies": [
+    "kcenon-common-system",
+    "kcenon-thread-system",
+    "kcenon-container-system",
+    "kcenon-logger-system",
+    "kcenon-monitoring-system",
+    {
+      "name": "kcenon-database-system",
+      "default-features": false,
+      "features": ["postgresql", "sqlite"]
+    },
+    "kcenon-network-system",
+    "openssl",
+    "yaml-cpp"
+  ],
+  "features": {
+    "testing": {
+      "description": "Build unit and integration test suites",
+      "dependencies": ["gtest"]
+    },
+    "benchmarks": {
+      "description": "Build performance benchmark suites",
+      "dependencies": ["gtest", "benchmark"]
+    }
+  }
+}

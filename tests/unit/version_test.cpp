@@ -3,13 +3,13 @@
 #include "cgs/cgs.hpp"
 
 TEST(VersionTest, MajorMinorPatch) {
-    EXPECT_EQ(cgs::Version::major, 0);
-    EXPECT_EQ(cgs::Version::minor, 1);
+    EXPECT_EQ(cgs::Version::major, 2);
+    EXPECT_EQ(cgs::Version::minor, 0);
     EXPECT_EQ(cgs::Version::patch, 0);
 }
 
 TEST(VersionTest, VersionString) {
-    EXPECT_STREQ(cgs::Version::string, "0.1.0");
+    EXPECT_STREQ(cgs::Version::string, "2.0.0");
 }
 
 TEST(ResultTest, OkValue) {

@@ -4,5 +4,6 @@ add_library(cgs_foundation_monitoring
 )
 target_link_libraries(cgs_foundation_monitoring
     PUBLIC cgs_core
+    PRIVATE monitoring_system::monitoring_system
 )
 add_library(cgs::foundation_monitoring ALIAS cgs_foundation_monitoring)

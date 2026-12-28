@@ -5,6 +5,6 @@ add_library(cgs_foundation_logger
 )
 target_link_libraries(cgs_foundation_logger
     PUBLIC cgs_core
-    PRIVATE common_system
+    PRIVATE kcenon::common_system logger_system::logger_system
 )
 add_library(cgs::foundation_logger ALIAS cgs_foundation_logger)

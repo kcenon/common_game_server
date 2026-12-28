@@ -1,6 +1,6 @@
 # Auth Service - Authentication Server (SDS-MOD-040)
 # OpenSSL 3.x required for RS256 (RSA-SHA256) JWT signing (SRS-NFR-014).
-find_package(OpenSSL 3.0.0 REQUIRED)
+find_package(OpenSSL 3.5 REQUIRED)
 
 add_library(cgs_service_auth
     password_hasher.cpp

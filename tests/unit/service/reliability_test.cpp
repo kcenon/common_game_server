@@ -6,11 +6,9 @@
 
 #include <chrono>
 #include <kcenon/common/resilience/circuit_breaker.h>
-#include <netinet/in.h>
+#include <kcenon/network/facade/http_facade.h>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -190,158 +188,147 @@ TEST_F(HealthServerTest, DoubleStopIsIdempotent) {
 }
 
 // ===========================================================================
-// Health Server: HTTP endpoint responses
+// Health Server: HTTP endpoint responses (via kcenon::network::core::http_server)
 // ===========================================================================
 
 namespace {
 
-std::string httpGet(uint16_t port, const std::string& path) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return "";
-    }
+kcenon::network::http::http_response httpGetResponse(uint16_t port, const std::string& path) {
+    kcenon::network::facade::http_facade::client_config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = port;
+    cfg.timeout = std::chrono::milliseconds(5000);
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
+    kcenon::network::http::http_request req;
+    req.method = "GET";
+    req.target = path;
 
-    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(fd);
-        return "";
-    }
-
-    std::string request = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    auto written = write(fd, request.data(), request.size());
-    (void)written;
-
-    std::string response;
-    char buf[4096];
-    ssize_t n = 0;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        response.append(buf, static_cast<std::size_t>(n));
-    }
-    close(fd);
-    return response;
+    auto res = kcenon::network::facade::http_facade::send_request(cfg, req);
+    EXPECT_TRUE(res.is_ok()) << (res.is_err() ? res.error().message : "");
+    return res.is_ok() ? std::move(res.value()) : kcenon::network::http::http_response{};
 }
 
 }  // anonymous namespace
 
 TEST_F(HealthServerTest, HealthzEndpoint) {
-    constexpr uint16_t kPort = 19879;
-    HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
+    HealthServerConfig cfg;
+    cfg.port = 0;
+    cfg.serviceName = "test-svc";
+    HealthServer server(cfg, metrics_);
 
     auto result = server.start();
-    if (!result.is_ok()) {
-        GTEST_SKIP() << "Port unavailable";
-    }
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
+    const uint16_t boundPort = server.port();
+    ASSERT_NE(boundPort, 0u);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    auto response = httpGet(kPort, "/healthz");
-    EXPECT_TRUE(response.find("200 OK") != std::string::npos);
-    EXPECT_TRUE(response.find("\"status\":\"healthy\"") != std::string::npos);
-    EXPECT_TRUE(response.find("\"service\":\"test-svc\"") != std::string::npos);
-    EXPECT_TRUE(response.find("\"uptime_seconds\":") != std::string::npos);
+    auto resp = httpGetResponse(boundPort, "/healthz");
+    const auto body = resp.body_string();
+    EXPECT_EQ(resp.status_code, 200);
+    EXPECT_TRUE(body.find("\"status\":\"healthy\"") != std::string::npos);
+    EXPECT_TRUE(body.find("\"service\":\"test-svc\"") != std::string::npos);
+    EXPECT_TRUE(body.find("\"uptime_seconds\":") != std::string::npos);
 
     server.stop();
 }
 
 TEST_F(HealthServerTest, ReadyzEndpointNotReady) {
-    constexpr uint16_t kPort = 19880;
-    HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
+    HealthServerConfig cfg;
+    cfg.port = 0;
+    cfg.serviceName = "test-svc";
+    HealthServer server(cfg, metrics_);
 
     auto result = server.start();
-    if (!result.is_ok()) {
-        GTEST_SKIP() << "Port unavailable";
-    }
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
+    const uint16_t boundPort = server.port();
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    auto response = httpGet(kPort, "/readyz");
-    EXPECT_TRUE(response.find("503") != std::string::npos);
-    EXPECT_TRUE(response.find("not_ready") != std::string::npos);
+    auto resp = httpGetResponse(boundPort, "/readyz");
+    const auto body = resp.body_string();
+    EXPECT_EQ(resp.status_code, 503);
+    EXPECT_TRUE(body.find("not_ready") != std::string::npos);
 
     server.stop();
 }
 
 TEST_F(HealthServerTest, ReadyzEndpointReady) {
-    constexpr uint16_t kPort = 19881;
-    HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
+    HealthServerConfig cfg;
+    cfg.port = 0;
+    cfg.serviceName = "test-svc";
+    HealthServer server(cfg, metrics_);
 
     auto result = server.start();
-    if (!result.is_ok()) {
-        GTEST_SKIP() << "Port unavailable";
-    }
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
+    const uint16_t boundPort = server.port();
 
     server.setReady(true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    auto response = httpGet(kPort, "/readyz");
-    EXPECT_TRUE(response.find("200 OK") != std::string::npos);
-    EXPECT_TRUE(response.find("\"status\":\"healthy\"") != std::string::npos);
+    auto resp = httpGetResponse(boundPort, "/readyz");
+    const auto body = resp.body_string();
+    EXPECT_EQ(resp.status_code, 200);
+    EXPECT_TRUE(body.find("\"status\":\"healthy\"") != std::string::npos);
 
     server.stop();
 }
 
 TEST_F(HealthServerTest, MetricsEndpoint) {
-    constexpr uint16_t kPort = 19882;
-    HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
+    HealthServerConfig cfg;
+    cfg.port = 0;
+    cfg.serviceName = "test-svc";
+    HealthServer server(cfg, metrics_);
 
     metrics_.incrementCounter("test_requests_total", 42);
     metrics_.setGauge("test_ccu", 100.0);
 
     auto result = server.start();
-    if (!result.is_ok()) {
-        GTEST_SKIP() << "Port unavailable";
-    }
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
+    const uint16_t boundPort = server.port();
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    auto response = httpGet(kPort, "/metrics");
-    EXPECT_TRUE(response.find("200 OK") != std::string::npos);
-    EXPECT_TRUE(response.find("text/plain") != std::string::npos);
-    EXPECT_TRUE(response.find("test_requests_total 42") != std::string::npos);
-    EXPECT_TRUE(response.find("test_ccu 100") != std::string::npos);
+    auto resp = httpGetResponse(boundPort, "/metrics");
+    const auto body = resp.body_string();
+    const auto contentType = resp.get_header("Content-Type");
+    EXPECT_EQ(resp.status_code, 200);
+    ASSERT_TRUE(contentType.has_value());
+    EXPECT_TRUE(contentType->find("text/plain") != std::string::npos);
+    EXPECT_TRUE(body.find("test_requests_total 42") != std::string::npos);
+    EXPECT_TRUE(body.find("test_ccu 100") != std::string::npos);
 
     server.stop();
 }
 
 TEST_F(HealthServerTest, UnknownPathReturns404) {
-    constexpr uint16_t kPort = 19883;
-    HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
+    HealthServerConfig cfg;
+    cfg.port = 0;
+    cfg.serviceName = "test-svc";
+    HealthServer server(cfg, metrics_);
 
     auto result = server.start();
-    if (!result.is_ok()) {
-        GTEST_SKIP() << "Port unavailable";
-    }
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
+    const uint16_t boundPort = server.port();
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    auto response = httpGet(kPort, "/unknown");
-    EXPECT_TRUE(response.find("404") != std::string::npos);
+    auto resp = httpGetResponse(boundPort, "/unknown");
+    EXPECT_EQ(resp.status_code, 404);
 
     server.stop();
 }
 
 TEST_F(HealthServerTest, HealthzShowsDegradedComponents) {
-    constexpr uint16_t kPort = 19884;
-    HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
+    HealthServerConfig cfg;
+    cfg.port = 0;
+    cfg.serviceName = "test-svc";
+    HealthServer server(cfg, metrics_);
 
     metrics_.setComponentHealth("database", HealthStatus::Healthy);
     metrics_.setComponentHealth("cache", HealthStatus::Degraded);
 
     auto result = server.start();
-    if (!result.is_ok()) {
-        GTEST_SKIP() << "Port unavailable";
-    }
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
+    const uint16_t boundPort = server.port();
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    auto response = httpGet(kPort, "/healthz");
-    EXPECT_TRUE(response.find("\"status\":\"degraded\"") != std::string::npos);
-    EXPECT_TRUE(response.find("\"database\":\"healthy\"") != std::string::npos);
-    EXPECT_TRUE(response.find("\"cache\":\"degraded\"") != std::string::npos);
+    auto resp = httpGetResponse(boundPort, "/healthz");
+    const auto body = resp.body_string();
+    EXPECT_EQ(resp.status_code, 200);
+    EXPECT_TRUE(body.find("\"status\":\"degraded\"") != std::string::npos);
+    EXPECT_TRUE(body.find("\"database\":\"healthy\"") != std::string::npos);
+    EXPECT_TRUE(body.find("\"cache\":\"degraded\"") != std::string::npos);
 
     server.stop();
 }

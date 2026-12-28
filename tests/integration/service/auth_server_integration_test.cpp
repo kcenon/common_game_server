@@ -5,12 +5,15 @@
 /// @see SRS-SVC-001
 
 #include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_database.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/auth_types.hpp"
 #include "cgs/service/token_store.hpp"
 #include "cgs/service/user_repository.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -224,4 +227,143 @@ TEST_F(AuthServerIntegrationTest, ReLoginAfterLogout) {
 
     auto r = server_->refreshToken(secondSession.refreshToken);
     EXPECT_TRUE(r.is_ok());
+}
+
+// =============================================================================
+// Persistent SQLite Auth Repositories (M9): Restart durability & revocation
+// =============================================================================
+
+class DatabaseAuthPersistenceTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        const auto suffix =
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        dbPath_ = std::filesystem::temp_directory_path() / ("cgs_auth_db_test_" + suffix + ".db");
+        std::error_code ec;
+        std::filesystem::remove(dbPath_, ec);
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove(dbPath_, ec);
+        std::filesystem::remove(dbPath_.string() + "-wal", ec);
+        std::filesystem::remove(dbPath_.string() + "-shm", ec);
+    }
+
+    cgs::foundation::DatabaseConfig makeDbConfig() const {
+        cgs::foundation::DatabaseConfig cfg;
+        cfg.connectionString = dbPath_.string();
+        cfg.dbType = cgs::foundation::DatabaseType::SQLite;
+        cfg.minConnections = 1;
+        cfg.maxConnections = 4;
+        cfg.connectionTimeout = std::chrono::seconds(5);
+        return cfg;
+    }
+
+    AuthConfig makeAuthConfig() const {
+        AuthConfig cfg;
+        cfg.signingKey = "persistent-auth-test-key-at-least-32-bytes!";
+        cfg.accessTokenExpiry = std::chrono::seconds{600};
+        cfg.refreshTokenExpiry = std::chrono::seconds{3600};
+        cfg.minPasswordLength = 8;
+        cfg.rateLimitMaxAttempts = 100;
+        cfg.rateLimitWindow = std::chrono::seconds{60};
+        return cfg;
+    }
+
+    std::filesystem::path dbPath_;
+};
+
+TEST_F(DatabaseAuthPersistenceTest, UsersAndTokensSurviveServerRestart) {
+    std::string aliceActiveRefresh;
+    std::string bobRevokedRefresh;
+
+    // Session 1: register users, update roles, issue and revoke tokens.
+    {
+        auto db = std::make_shared<cgs::foundation::GameDatabase>();
+        ASSERT_TRUE(db->connect(makeDbConfig()).is_ok());
+
+        auto userRepo = std::make_shared<DatabaseUserRepository>(db);
+        auto tokenStore = std::make_shared<DatabaseTokenStore>(db);
+        ASSERT_TRUE(userRepo->initializeSchema().is_ok());
+        ASSERT_TRUE(tokenStore->initializeSchema().is_ok());
+
+        AuthServer auth(makeAuthConfig(), userRepo, tokenStore);
+
+        auto aliceReg = auth.registerUser({"alice", "alice@cgs.dev", "AlicePass1!"});
+        ASSERT_TRUE(aliceReg.is_ok());
+        EXPECT_GT(aliceReg.value().id, 0u);
+
+        auto dupReg = auth.registerUser({"alice", "other@cgs.dev", "AlicePass1!"});
+        EXPECT_TRUE(dupReg.is_err());
+
+        auto aliceLoaded = userRepo->findByUsername("alice");
+        ASSERT_TRUE(aliceLoaded.has_value());
+        aliceLoaded->roles = {"player", "guild_leader"};
+        EXPECT_TRUE(userRepo->update(*aliceLoaded));
+
+        UserRecord missingUser;
+        missingUser.id = 999999;
+        missingUser.username = "nobody";
+        EXPECT_FALSE(userRepo->update(missingUser));
+
+        auto bobReg = auth.registerUser({"bob", "bob@cgs.dev", "BobPass123!"});
+        ASSERT_TRUE(bobReg.is_ok());
+
+        auto aliceLogin = auth.login("alice", "AlicePass1!", "127.0.0.1");
+        ASSERT_TRUE(aliceLogin.is_ok());
+        aliceActiveRefresh = aliceLogin.value().refreshToken;
+
+        auto bobLogin = auth.login("bob", "BobPass123!", "127.0.0.2");
+        ASSERT_TRUE(bobLogin.is_ok());
+        bobRevokedRefresh = bobLogin.value().refreshToken;
+        ASSERT_TRUE(auth.logout(bobRevokedRefresh).is_ok());
+
+        // Revoking a nonexistent token returns false.
+        EXPECT_FALSE(tokenStore->revoke("nonexistent-token"));
+
+        db->disconnect();
+    }
+
+    // Session 2: reopen the same SQLite database file from scratch.
+    {
+        auto db = std::make_shared<cgs::foundation::GameDatabase>();
+        ASSERT_TRUE(db->connect(makeDbConfig()).is_ok());
+
+        auto userRepo = std::make_shared<DatabaseUserRepository>(db);
+        auto tokenStore = std::make_shared<DatabaseTokenStore>(db);
+        ASSERT_TRUE(userRepo->initializeSchema().is_ok());
+        ASSERT_TRUE(tokenStore->initializeSchema().is_ok());
+
+        auto aliceFound = userRepo->findByEmail("alice@cgs.dev");
+        ASSERT_TRUE(aliceFound.has_value());
+        EXPECT_EQ(aliceFound->username, "alice");
+        ASSERT_EQ(aliceFound->roles.size(), 2u);
+        EXPECT_EQ(aliceFound->roles[0], "player");
+        EXPECT_EQ(aliceFound->roles[1], "guild_leader");
+
+        AuthServer restartedAuth(makeAuthConfig(), userRepo, tokenStore);
+
+        // Existing user can log in after restart.
+        auto relogin = restartedAuth.login("alice", "AlicePass1!", "127.0.0.3");
+        ASSERT_TRUE(relogin.is_ok());
+        auto claims = restartedAuth.validateToken(relogin.value().accessToken);
+        ASSERT_TRUE(claims.is_ok());
+        EXPECT_EQ(claims.value().username, "alice");
+
+        // Unrevoked refresh token issued before restart still refreshes cleanly.
+        auto refreshed = restartedAuth.refreshToken(aliceActiveRefresh);
+        ASSERT_TRUE(refreshed.is_ok());
+
+        // Revoked refresh token stays revoked across restart.
+        auto revokedRes = restartedAuth.refreshToken(bobRevokedRefresh);
+        ASSERT_TRUE(revokedRes.is_err());
+        EXPECT_EQ(cgs::foundation::errorCode(revokedRes.error()), ErrorCode::TokenRevoked);
+
+        // removeExpired cleans up revoked/expired records.
+        tokenStore->removeExpired();
+        EXPECT_FALSE(tokenStore->find(bobRevokedRefresh).has_value());
+
+        db->disconnect();
+    }
 }

@@ -9,10 +9,12 @@
 
 | 카테고리 | 기능 | 상태 |
 |---|---|---|
-| **Foundation** | 7개의 kcenon 어댑터 인터페이스 | Stable |
-| | Result<T, E> 오류 처리 (예외 없음) | Stable |
-| | DI 컨테이너 및 이벤트 버스 | Stable |
-| | 상관 ID를 포함한 구조화된 JSON 로깅 | Stable |
+| **Foundation** | 7개의 안정화된 kcenon 2.0.0 어댑터 | Stable |
+| | `GameResult<T>` (`kcenon::common::Result<T>`) + 음수 `ErrorCode` | Stable |
+| | DI 컨테이너 (`di::service_container`), 설정 워처, 이벤트 버스 | Stable |
+| | 구조화된 JSON 로깅, OTel 상관 ID, 감사 및 크래시 안전 플러시 | Stable |
+| | Zero-Asio TCP/UDP/WebSocket/QUIC/DTLS + 바운드 백프레셔 큐 | Stable |
+| | PostgreSQL + SQLite `connection_pool` 및 와이어 바인딩 `PreparedStatement::compile` | Stable |
 | **ECS** | sparse-set 저장소를 사용하는 엔티티 매니저 | Stable |
 | | SoA 레이아웃의 컴포넌트 풀 | Stable |
 | | DAG 의존성을 갖는 시스템 스케줄러 | Stable |
@@ -23,11 +25,11 @@
 | | 플러그인 간 의존성 해결 | Stable |
 | | 이벤트 버스를 통한 플러그인 통신 | Stable |
 | | MMORPG 샘플 플러그인 | Reference |
-| **마이크로서비스** | AuthServer (JWT RS256) | Stable |
-| | GatewayServer (라우팅, 속도 제한) | Stable |
-| | GameServer (월드 시뮬레이션, 20 Hz 틱) | Stable |
-| | LobbyServer (ELO 매치메이킹, 파티) | Stable |
-| | DBProxy (연결 풀링, 준비된 명령문) | Stable |
+| **마이크로서비스** | AuthServer (JWT HS256/RS256, SQLite/PostgreSQL, gRPC `9001`) | Stable |
+| | GatewayServer + `GatewayNetworkRuntime` (TCP/WS/QUIC/DTLS, 원격 gRPC) | Stable |
+| | GameServer (20 Hz ECS 월드 시뮬레이션, gRPC `9010`, RoundRobin LB) | Stable |
+| | LobbyServer (ELO 매치메이킹, 파티, gRPC `9002`) | Stable |
+| | DBProxyServer (`connection_pool`, LRU 캐시, 읽기 복제본, gRPC `9003`) | Stable |
 | **게임 로직** | Object 시스템 | Stable |
 | | Combat 시스템 | Stable |
 | | World 시스템 | Stable |
@@ -48,10 +50,10 @@
 | | Prometheus 메트릭 엔드포인트 | Stable |
 | | Grafana 대시보드 | Stable |
 | | Health 및 readiness probe | Stable |
-| **관측성** | 구조화된 로깅 (JSON) | Stable |
-| | 상관 ID 전파 | Stable |
-| | 메트릭: counters, gauges, histograms | Stable |
-| | 분산 트레이싱 훅 | Beta |
+| **관측성** | 구조화된 로깅 (JSON + OTel 컨텍스트) | Stable |
+| | 상관 ID 및 gRPC 구간 W3C `traceparent` 전파 | Stable |
+| | 메트릭: counters, gauges, histograms (라벨 카디널리티 제한) | Stable |
+| | 분산 트레이싱 (`distributed_tracer` + `zipkin_exporter`) | Stable |
 | **문서화** | Doxygen API 문서 | Stable |
 | | 이중 언어 (영어 / 한국어) 핵심 문서 | Stable |
 | | ADR 기록 | Stable |
@@ -64,21 +66,21 @@
 
 ## Foundation 어댑터 (상세)
 
-`common_game_server`는 7개의 kcenon foundation 시스템을 얇은 어댑터
-인터페이스로 사용합니다:
+`common_game_server` v2.0.0은 7개의 안정화된 kcenon 2.0.0 foundation 시스템을
+얇은 PIMPL 퍼사드로 감싸 사용합니다:
 
-| 어댑터 | 래핑 대상 | 목적 |
-|--------|---------|------|
-| `IGameLogger` | logger_system | 구조화된 JSON 로깅, 상관 ID |
-| `IGameNetwork` | network_system | TCP/WebSocket 서버, 클라이언트 라우팅 |
-| `IGameDatabase` | database_system | PostgreSQL 풀, 준비된 명령문 |
-| `IGameThreadPool` | thread_system | 비동기 작업 실행, DAG 스케줄링 |
-| `IGameMonitor` | monitoring_system | 메트릭, Prometheus 노출 |
-| `IGameContainer` | container_system | 타입 안전 상태, SIMD 직렬화 |
-| `IGameCommon` | common_system | Result<T>, 오류 코드, DI |
+| 어댑터 | 래핑 대상 (kcenon 2.0.0) | 목적 |
+|--------|--------------------------|------|
+| `GameLogger` | `logger_system` | 구조화된 JSON 로깅, OTel 상관 ID, 크래시 안전 플러시, 인증 감사 로그 |
+| `GameNetworkManager` | `network_system` | Zero-Asio TCP/UDP/WebSocket/QUIC/DTLS, 6바이트 프레이밍, 백프레셔 |
+| `GameDatabase` | `database_system` | `connection_pool`, PostgreSQL + SQLite 와이어 바인딩 준비된 명령문 |
+| `GameJobScheduler` | `thread_system` | `typed_thread_pool`, `cancellation_token`, 논블로킹 DAG 연속 실행 |
+| `GameMetrics` | `monitoring_system` | `performance_monitor`, `health_monitor`, `distributed_tracer`, Prometheus |
+| `GameSerializer` | `container_system` | `value_container` MessagePack/JSON 직렬화, `container_schema` |
+| `ConfigManager` / `ServiceLocator` | `common_system` | `GameResult<T>`, 음수 `ErrorCode`, DI 컨테이너, 설정 워처, 회로 차단기 |
 
-모든 어댑터는 오류 처리에 `cgs::core::Result<T, E>`를 사용합니다 — 예외는
-어댑터 경계를 넘지 않습니다.
+모든 어댑터는 오류 처리에 `cgs::foundation::GameResult<T>`(`kcenon::common::Result<T>`)를
+사용하며, 예외는 어댑터 경계를 넘지 않습니다.
 
 ## ECS (상세)
 
@@ -114,15 +116,15 @@ public:
 
 | 서비스 | 기본 포트 | 핵심 기능 |
 |--------|----------|----------|
-| AuthServer | 8000 | JWT RS256, refresh 토큰, 세션 저장, 속도 제한 |
-| GatewayServer | 8080 (HTTP), 8081 (WebSocket) | 클라이언트 라우팅, 로드 밸런싱, token bucket 속도 제한 |
-| GameServer | 9000 | 월드 시뮬레이션, 게임 루프 @ 20 Hz, 맵 인스턴스 |
-| LobbyServer | 9100 | ELO 매치메이킹, 파티 관리, 지역 큐 |
-| DBProxy | 5432 | PostgreSQL 연결 풀, 준비된 명령문, 쿼리 라우팅 |
+| GatewayServer | 8080 (TCP), 8081 (WS), 9100 (헬스), QUIC/DTLS 선택 | 클라이언트 라우팅, token bucket 속도 제한, 원격 gRPC 포워딩 |
+| AuthServer | 9001 (gRPC), 9101 (헬스) | JWT HS256/RS256, refresh 토큰, SQLite/PostgreSQL 저장소, 감사 로그 |
+| LobbyServer | 9002 (gRPC), 9102 (헬스) | ELO 매치메이킹, 파티 관리, 지역 큐 |
+| DBProxyServer | 9003 (gRPC), 9103 (헬스) | PostgreSQL + SQLite 연결 풀, LRU 캐시, 와이어 바인딩 SQL |
+| GameServer | 9010 (gRPC), 9110 (헬스) | 20 Hz ECS 월드 시뮬레이션, 맵 인스턴스, RoundRobin 분산 노드 |
 
 각 서비스는 YAML로 설정 가능한 독립형 바이너리입니다
 ([`guides/CONFIGURATION_GUIDE.md`](guides/CONFIGURATION_GUIDE.md)). 5개 서비스
-모두 `src/services/shared/`에 정의된 `service_runner` 템플릿을 공유합니다.
+모두 `src/services/runner/`의 `cgs_service_runner`를 공유합니다.
 
 ## 성능 목표
 

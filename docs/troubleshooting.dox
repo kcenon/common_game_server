@@ -5,18 +5,21 @@
  *
  * @section trouble_build Build Issues
  *
- * @subsection trouble_yaml_cpp yaml-cpp not found
+ * @subsection trouble_yaml_cpp OpenSSL 3.5+ or yaml-cpp not found
  *
- * **Symptom**: CMake fails with `Could not find a package configuration file
- * provided by "yaml-cpp"`.
+ * **Symptom**: CMake fails to locate OpenSSL 3.5+ or `yaml-cpp`.
  *
- * **Cause**: Conan dependencies were not installed into the build folder
- * before running CMake.
+ * **Cause**: OpenSSL 3.5+ is not on `CMAKE_PREFIX_PATH` / `OPENSSL_ROOT_DIR`,
+ * or offline mode prevented `yaml-cpp` FetchContent fallback.
  *
  * **Fix**:
  * @code{.bash}
- * conan install . --output-folder=build --build=missing -s build_type=Release
- * cmake --preset conan-release
+ * # macOS (Homebrew openssl@3 is auto-detected)
+ * brew install openssl@3 yaml-cpp
+ * cmake --preset default
+ *
+ * # Linux with custom OpenSSL 3.5+ prefix
+ * cmake -S . -B build -G Ninja -DOPENSSL_ROOT_DIR=/opt/cgs-deps -DCMAKE_PREFIX_PATH=/opt/cgs-deps
  * @endcode
  *
  * @subsection trouble_kcenon_fetch kcenon dependencies fail to fetch
@@ -115,9 +118,9 @@
  *
  * **Fix**:
  * @code{.bash}
- * cmake --preset conan-release -DCGS_BUILD_TESTS=ON
- * cmake --build --preset conan-release
- * ctest --preset conan-release --output-on-failure
+ * cmake --preset default -DCGS_BUILD_TESTS=ON
+ * cmake --build --preset default
+ * ctest --preset default --output-on-failure -LE benchmark
  * @endcode
  *
  * @section trouble_more Still Stuck?

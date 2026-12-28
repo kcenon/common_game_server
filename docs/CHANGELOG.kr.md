@@ -31,8 +31,7 @@ https://github.com/kcenon/common_game_server/releases
 
 ## 버전 정책
 
-Pre-1.0: minor 릴리스에서 호환성 깨는 변경이 발생할 수 있습니다.
-1.0+: 완전한 SemVer 보장이 적용됩니다.
+`common_game_server` v2.0.0 이상은 완전한 Semantic Versioning 2.0.0 정책을 따릅니다.
 
 상세: [`../VERSIONING.md`](../VERSIONING.md)
 

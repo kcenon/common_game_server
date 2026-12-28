@@ -6,66 +6,57 @@
 1페이지 치트시트는 [`API_QUICK_REFERENCE.md`](API_QUICK_REFERENCE.md)를,
 자동 생성되는 코드 기반 문서는 Doxygen 출력을 참조하세요.
 
-> **안정성**: Pre-1.0 (v0.1.0). API는 minor 버전 사이에 변경될 수 있습니다.
+> **안정성**: v2.0.0 (SemVer 2.0.0; kcenon 2.0.0 기반).
 > [`../VERSIONING.md`](../VERSIONING.md) 참조.
 
 ## 네임스페이스
 
 | 네임스페이스 | 목적 | 헤더 |
 |------------|------|------|
-| `cgs::core` | Result, error codes, 공통 타입 | `<cgs/core/...>` |
-| `cgs::foundation` | Foundation 어댑터 인터페이스 | `<cgs/foundation/...>` |
-| `cgs::ecs` | Entity-Component System | `<cgs/ecs/...>` |
-| `cgs::game` | 게임 로직 시스템 | `<cgs/game/...>` |
-| `cgs::plugin` | 플러그인 인터페이스 | `<cgs/plugin/...>` |
-| `cgs::service` | 서비스 타입 및 설정 | `<cgs/service/...>` |
+| `cgs::foundation` | `GameResult<T>`, 음수 `ErrorCode`, 7개 kcenon 2.0.0 어댑터 | `<cgs/foundation/...>` |
+| `cgs::ecs` | Entity-Component System (`EntityManager`, `ComponentStorage`, `SystemScheduler`, `Query`) | `<cgs/ecs/...>` |
+| `cgs::game` | 게임 로직 시스템 (Object, Combat, World, AI, Quest, Inventory) | `<cgs/game/...>` |
+| `cgs::plugin` | `IPlugin`, `PluginManager`, `EventBus`, 핫 리로드 | `<cgs/plugin/...>` |
+| `cgs::service` | 마이크로서비스, `ServiceRpcServer`/`ServiceRpcClient`, `GatewayNetworkRuntime`, `HealthServer` | `<cgs/service/...>` |
 
-## `cgs::core::Result<T, E>`
+## `cgs::foundation::GameResult<T>` 및 `ErrorCode`
 
-Monadic 오류 처리 타입. `kcenon::common::Result<T>`에서 의미를 상속합니다.
+`GameResult<T>`는 `kcenon::common::Result<T>`의 직접 별칭이며, 모든 CGS 오류는
+`cgs_error_category`에 연결된 음수 100-코드 블록(`[-2599, -1000]`)을 사용합니다.
 
 ```cpp
-template<typename T, typename E = error_code>
-class Result {
-public:
-    Result(T value);                       // 성공
-    Result(error<E> err);                  // 오류
+using cgs::foundation::ErrorCode;
+using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
-    bool has_value() const;
-    explicit operator bool() const;
-    const T& value() const&;
-    const E& error() const&;
-
-    template<typename F> auto and_then(F&& f);
-    template<typename F> auto or_else(F&& f);
-    template<typename F> auto map(F&& f);
-};
+GameResult<int> parsePort(int value) {
+    if (value <= 0 || value > 65535) {
+        return GameResult<int>::err(makeError(ErrorCode::InvalidArgument, "port out of range"));
+    }
+    return GameResult<int>::ok(value);
+}
 ```
 
 전체 API 표면은 영문 [`API_REFERENCE.md`](API_REFERENCE.md)와 동일합니다.
 번역 노력 절약을 위해 본 문서는 핵심 타입과 사용 예시만 한국어로 제공하고,
 시그니처 자체는 영문판을 정본으로 합니다.
 
-## `cgs::foundation` 핵심 어댑터
+## `cgs::foundation` 및 `cgs::service` 핵심 퍼사드
 
 ```cpp
-// 게임 서버 친화적 로거 인터페이스
-class IGameLogger {
-public:
-    virtual void info(std::string_view msg) = 0;
-    virtual IGameLogger& with_correlation(std::string_view id) = 0;
-};
+// 네트워크 매니저 (TCP/UDP/WebSocket/QUIC/DTLS + 백프레셔)
+cgs::foundation::GameNetworkManager net;
+auto res = net.listen(8080, cgs::foundation::Protocol::TCP);
 
-// 모든 어댑터를 결합한 facade
-class GameFoundation {
-public:
-    static GameFoundation create_default();
-    IGameLogger& logger();
-    IGameNetwork& network();
-    IGameDatabase& database();
-    IGameThreadPool& thread_pool();
-    IGameMonitor& monitor();
-};
+// 데이터베이스 (PostgreSQL + SQLite 커넥션 풀 및 와이어 바인딩 준비된 명령문)
+cgs::foundation::GameDatabase db;
+cgs::foundation::DatabaseConfig dbCfg;
+dbCfg.connectionString = ":memory:";
+dbCfg.dbType = cgs::foundation::DatabaseType::SQLite;
+(void)db.connect(dbCfg);
+
+// 서비스 간 gRPC/HTTP2+TLS 클라이언트/서버
+cgs::service::ServiceRpcServer rpcServer;
 ```
 
 ## `cgs::ecs` 사용 예시
@@ -104,8 +95,8 @@ extern "C" GamePlugin* cgs_create_plugin() { return new MyPlugin(); }
 ```cpp
 #include <cgs/version.hpp>
 
-#if CGS_VERSION_MAJOR >= 1
-    // 1.x+ 동작
+#if CGS_VERSION_MAJOR >= 2
+    // v2.0.0+ kcenon 2.0.0 ecosystem API
 #endif
 ```
 

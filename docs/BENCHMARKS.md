@@ -2,106 +2,94 @@
 
 > **English** · [한국어](BENCHMARKS.kr.md)
 
-This document tracks performance characteristics of `common_game_server`. For
-detailed methodology, see [`performance/BENCHMARKS_METHODOLOGY.md`](performance/BENCHMARKS_METHODOLOGY.md).
+This document tracks verified performance characteristics of
+`common_game_server` **v2.0.0** (built on the 7 stable kcenon 2.0.0 systems).
+For detailed methodology, see
+[`performance/BENCHMARKS_METHODOLOGY.md`](performance/BENCHMARKS_METHODOLOGY.md).
 
-## Performance Targets vs. Measured
+## Performance Targets vs. Measured (v2.0.0 Release)
 
-| Metric | Target | Measured | Status |
-|--------|--------|----------|--------|
-| Concurrent users (CCU) | 10,000+ per cluster | TBD | Validated by load test |
-| Message throughput | 300,000+ msg/sec | TBD | Validated by benchmark |
-| World tick rate | 20 Hz (50 ms budget) | Holds at <10K entities | Continuous |
-| Entity processing | 10,000 entities <5 ms | TBD | Benchmark |
-| Database p99 latency | <50 ms | TBD | Load test |
-| Plugin load time | <100 ms | TBD | Benchmark |
+Measured on **macOS Apple Silicon (Release, Ninja, AppleClang 21, `-O3`)**
+against `common_game_server` v2.0.0 (`develop` @ `d0a92c0`):
 
-> **Note**: TBD = to be filled in by the next CI benchmark run. Numbers will
-> be updated automatically by the `benchmarks.yml` workflow.
+| Metric | Target | Measured (v2.0.0 Release) | Status |
+|--------|--------|---------------------------|--------|
+| World tick rate (6 systems x 10K entities) | 20 Hz (50 ms budget) | 0.1085 ms median / 0.1312 ms p99 (**9,216.6 Hz**) | PASS |
+| Sustained tick stability (1,000 ticks) | 0% over 50 ms budget | 0.1080 ms median / 0.1340 ms p99 / 0.1680 ms max (**0.0% over budget**) | PASS |
+| ECS component iteration (10K entities) | <= 5.0 ms (SRS-NFR-003) | 0.0100 ms median / 0.0155 ms p99 | PASS |
+| ECS component add (10K entities) | -- | 0.0735 ms median (**135.98M adds/sec**) | PASS |
+| ECS entity lifecycle (10K create + 2 comps + destroy) | -- | 1.8282 ms median (**10.94M/sec**) | PASS |
+| Message serialization (64-byte wire frame) | >= 300,000 msg/sec (SRS-NFR-001) | **85.34M msg/sec** serialize / **85.74M msg/sec** deserialize / **42.70M msg/sec** round-trip | PASS |
+| DBProxy LRU cache latency (8 threads, 80K ops) | < 50.0 ms p99 | **0.0897 ms** p99 read (74,052 ops/sec, 100% hit) / **0.1150 ms** p99 write / **0.1003 ms** p99 80/20 mixed | PASS |
+| Plugin full startup (`MMORPGPlugin`) | < 100.0 ms (SRS-NFR-006) | **0.0024 ms** median / **0.0039 ms** p99 | PASS |
+| ECS memory footprint (1,000 players) | <= 100.0 MB / 1K players (SRS-NFR-005) | **1.19 MB** theoretical / **4.14 MB** RSS delta | PASS |
+| GameServer 1K CCU (10 instances) | < 50.0 ms P95 tick | **0.031 ms** P95 tick / **2.02M players/sec** join / **7.41M players/sec** leave (8.98x sub-linear scaling for 10x instances) | PASS |
+
+### Payload Size Impact on Message Round-Trip Throughput
+
+| Profile | Wire Size | Measured Throughput | Status |
+|---------|-----------|---------------------|--------|
+| Heartbeat | 10 B | 41.85M msg/sec | PASS |
+| SpellCast | 30 B | 38.01M msg/sec | PASS |
+| Movement | 38 B | 35.49M msg/sec | PASS |
+| Chat | 134 B | 40.01M msg/sec | PASS |
+| InventoryUpdate | 262 B | 28.14M msg/sec | PASS |
+| WorldState | 518 B | 19.91M msg/sec | PASS |
 
 ## Benchmark Suite
 
-The benchmark suite lives under [`tests/benchmark/`](../tests/benchmark/) and
-uses Google Benchmark 1.9.1.
+All benchmark suites live under [`tests/benchmark/`](../tests/benchmark/) as
+GoogleTest executables tagged with the CTest `benchmark` label:
 
-### ECS Benchmarks
-
-| Benchmark | What it measures |
-|-----------|------------------|
-| `ECS_CreateDestroy` | Entity create/destroy throughput |
-| `ECS_AddRemoveComponent` | Component add/remove on existing entity |
-| `ECS_Query2Components` | Iteration over 2-component query |
-| `ECS_Query5Components` | Iteration over 5-component query |
-| `ECS_ParallelTick` | Parallel system execution at 10K entities |
-
-### Foundation Benchmarks
-
-| Benchmark | What it measures |
-|-----------|------------------|
-| `Logger_StructuredJson` | JSON log encoding throughput |
-| `Network_TcpEcho` | TCP echo server throughput |
-| `Database_PreparedQuery` | Prepared statement execution latency |
-| `ThreadPool_TaskSubmit` | Task submission overhead |
-
-### Service Benchmarks
-
-| Benchmark | What it measures |
-|-----------|------------------|
-| `Auth_JwtIssue` | JWT issuance per second |
-| `Auth_JwtVerify` | JWT verification per second |
-| `Gateway_Routing` | Request routing overhead |
-| `Lobby_EloMatch` | ELO matchmaking latency |
+| CMake Target | Coverage |
+|--------------|----------|
+| `cgs_ecs_component_storage_benchmark_tests` | SparseSet add, iteration (10K), random access, remove, entity lifecycle |
+| `cgs_ecs_system_scheduler_benchmark_tests` | 6-system 10K-entity world tick, topological sort build, 1,000-tick stability |
+| `cgs_ecs_memory_profiling_benchmark_tests` | Per-component breakdown, RSS delta, linear scaling, reclamation |
+| `cgs_plugin_load_benchmark_tests` | `MMORPGPlugin` startup, construction overhead, 100x load/unload cycles |
+| `cgs_message_serialization_benchmark_tests` | 6-byte `NetworkMessage` serialize, deserialize, round-trip, payload scaling |
+| `cgs_service_dbproxy_benchmark_tests` | Multi-threaded LRU cache read, write, and 80/20 mixed p99 latency |
+| `cgs_game_ccu_benchmark_tests` | 1K CCU join/leave throughput, tick latency under load, scaling linearity |
+| `cgs_foundation_network_throughput_tests` | Live loopback TCP message throughput |
 
 ## Running Benchmarks Locally
 
 ```bash
-# Configure with benchmarks enabled
-cmake --preset conan-release -DCGS_BUILD_BENCHMARKS=ON
-cmake --build --preset conan-release
+# Configure a Release build with benchmarks enabled
+cmake -S . -B build-bench -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCGS_BUILD_BENCHMARKS=ON
+cmake --build build-bench -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-# Run all benchmarks
-./build/Release/bin/cgs_benchmarks
+# Run all benchmark suites via CTest
+ctest --test-dir build-bench -L benchmark --verbose
 
-# Run a specific benchmark
-./build/Release/bin/cgs_benchmarks --benchmark_filter=ECS_
-
-# Output as JSON
-./build/Release/bin/cgs_benchmarks --benchmark_format=json > results.json
+# Run an individual benchmark binary
+./build-bench/tests/cgs_ecs_system_scheduler_benchmark_tests
+./build-bench/tests/cgs_message_serialization_benchmark_tests
 ```
 
 ## Hardware Reference
 
-Reported numbers (when filled in) are measured on the following CI hardware:
-
 | Environment | Spec |
 |-------------|------|
-| GitHub Actions Linux | ubuntu-24.04, 4 vCPU, 16 GB RAM |
-| GitHub Actions macOS | macos-14, M1, 8 GB RAM |
+| Local Reference (above table) | macOS Apple Silicon, AppleClang 21, Ninja Release |
+| GitHub Actions Linux | `ubuntu-24.04`, 4 vCPU, 16 GB RAM, GCC 13 |
+| GitHub Actions macOS | `macos-15`, Apple Silicon |
 
 For production hardware sizing, see [`PRODUCTION_QUALITY.md`](PRODUCTION_QUALITY.md).
 
 ## Continuous Tracking
 
-Benchmark results are tracked over time via the `benchmarks.yml` workflow.
-Regressions exceeding 10% on any benchmark trigger a CI failure.
-
-To trigger a benchmark run manually:
+Manual benchmark runs can be triggered via GitHub Actions:
 
 ```bash
 gh workflow run benchmarks.yml -R kcenon/common_game_server
 ```
 
-## Reproducibility Notes
-
-- All benchmarks use a fixed random seed where applicable
-- Entity counts are exactly 10,000 unless otherwise noted
-- Tick rate measurements are averaged over 1,000 ticks
-- Latency percentiles use 1,000,000 samples
-- All measurements are taken in `Release` build with `-O3 -march=native`
-
 ## See Also
 
-- [`performance/BENCHMARKS_METHODOLOGY.md`](performance/BENCHMARKS_METHODOLOGY.md) — How measurements are taken
-- [`PRODUCTION_QUALITY.md`](PRODUCTION_QUALITY.md) — SLA targets
-- [`FEATURES.md`](FEATURES.md) — Feature performance characteristics
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Why the architecture supports these targets
+- [`performance/BENCHMARKS_METHODOLOGY.md`](performance/BENCHMARKS_METHODOLOGY.md) -- Measurement methodology
+- [`PRODUCTION_QUALITY.md`](PRODUCTION_QUALITY.md) -- SLA targets
+- [`FEATURES.md`](FEATURES.md) -- Feature summary
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) -- Architectural rationale

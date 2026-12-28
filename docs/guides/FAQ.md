@@ -20,9 +20,9 @@ and a clear extension model via plugins.
 
 ### Is it production-ready?
 
-The project is **pre-1.0** (currently v0.1.0). Core features are stable, but
-APIs may change between minor versions. See [`../VERSIONING.md`](../VERSIONING.md)
-for the stability promise.
+`common_game_server` **v2.0.0** is a clean redesign built exclusively on the
+7 stable kcenon 2.0.0 systems and follows full Semantic Versioning 2.0.0. See
+[`../VERSIONING.md`](../VERSIONING.md).
 
 ### What license is it under?
 
@@ -33,20 +33,20 @@ See [`../LICENSE`](../LICENSE) and [`../LICENSE-THIRD-PARTY`](../LICENSE-THIRD-P
 
 ### Which compilers are supported?
 
-GCC 11+, Clang 14+, Apple Clang 14+, MSVC 2022+. C++20 is required.
-See [`../COMPATIBILITY.md`](../COMPATIBILITY.md).
+GCC 13+, Clang 16+, Apple Clang 15+, MSVC 2022+. C++20 and OpenSSL 3.5+ are
+required. See [`../COMPATIBILITY.md`](../COMPATIBILITY.md).
 
-### Conan or vcpkg?
+### How are dependencies resolved (CMake / vcpkg / sibling checkouts)?
 
-Conan 2 is the primary package manager via the `conan-release` and `conan-debug`
-presets. vcpkg is supported via the `vcpkg` preset. Both work; pick whichever
-fits your existing toolchain.
+Conan 2 was removed in v2.0.0. `cmake/kcenon_deps.cmake` resolves the 7 stable
+kcenon 2.0.0 libraries via installed CMake packages, local sibling checkouts,
+vcpkg manifest mode (`vcpkg.json`), or pinned 2.0.0 `FetchContent` commits.
 
 ### Can I build without a package manager?
 
-Yes. Use the `default` CMake preset, which uses `FetchContent` to clone
-kcenon dependencies from GitHub directly. Slower than Conan but requires no
-external tools.
+Yes. Use the `default` CMake preset (with system OpenSSL 3.5+ installed),
+which automatically resolves kcenon dependencies via local sibling checkouts
+or `FetchContent`.
 
 ### How do I enable plugin hot reload?
 

@@ -7,18 +7,21 @@ Licensed under the BSD 3-Clause License. See LICENSE for the full text.
 
 This product bundles or depends on the following third-party software, each
 licensed under its respective terms. See LICENSE-THIRD-PARTY for the complete
-list and SOUP.md for the structured Bill of Materials.
+list and docs/SOUP.md for the structured Bill of Materials.
 
-## Apache-2.0 Notices
+## Apache-2.0 / Apache-2.0 WITH LLVM-exception Notices
 
-The following dependencies are licensed under the Apache License, Version 2.0:
+The following dependencies are licensed under the Apache License, Version 2.0
+(with LLVM Exceptions where noted). Their upstream NOTICE attributions are
+preserved below pursuant to Section 4(d) of the Apache License, Version 2.0.
 
-### google-benchmark (1.9.1)
-   Copyright 2015 Google Inc.
-   https://github.com/google/benchmark
+### kcenon Ecosystem Libraries (v2.0.0)
 
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not obtain a copy of the License at:
+Each of the following 7 libraries is:
+
+   Copyright (c) 2021-2026, kcenon
+   Licensed under the Apache License, Version 2.0 with LLVM Exceptions
+   (SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception).
    http://www.apache.org/licenses/LICENSE-2.0
 
    Unless required by applicable law or agreed to in writing, software
@@ -27,22 +30,50 @@ The following dependencies are licensed under the Apache License, Version 2.0:
    See the License for the specific language governing permissions and
    limitations under the License.
 
+Included kcenon 2.0.0 products:
+
+- common_system (https://github.com/kcenon/common_system)
+  "This product includes software developed by kcenon (https://github.com/kcenon/common_system)."
+- thread_system (https://github.com/kcenon/thread_system)
+  "This product includes software developed by kcenon (https://github.com/kcenon/thread_system)."
+- container_system (https://github.com/kcenon/container_system)
+  "This product includes software developed by kcenon (https://github.com/kcenon/container_system)."
+- logger_system (https://github.com/kcenon/logger_system)
+  "This product includes software developed by kcenon (https://github.com/kcenon/logger_system)."
+- monitoring_system (https://github.com/kcenon/monitoring_system)
+  "This product includes software developed by kcenon (https://github.com/kcenon/monitoring_system)."
+- database_system (https://github.com/kcenon/database_system)
+  "This product includes software developed by kcenon (https://github.com/kcenon/database_system)."
+- network_system (https://github.com/kcenon/network_system)
+  "This product includes software developed by kcenon (https://github.com/kcenon/network_system)."
+
+### OpenSSL (3.5.0+)
+   Copyright (c) 1998-2026 The OpenSSL Project Authors
+   https://github.com/openssl/openssl
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at:
+   https://www.apache.org/licenses/LICENSE-2.0
+
 ## BSD-3-Clause Notices
 
 The following dependencies are licensed under the BSD 3-Clause License:
 
-- googletest (1.15.0) — Copyright 2008, Google Inc.
-- All kcenon ecosystem libraries (common_system, thread_system, logger_system,
-  network_system, database_system, monitoring_system, container_system) —
-  Copyright 2025-2026 kcenon
+- googletest (1.15.2) -- Copyright 2008, Google Inc.
+- libpqxx (7.9.2) -- Copyright (c) 2000-2024, Jeroen T. Vermeulen
 
-## MIT Notices
+## MIT / Dual-Licensed Notices
 
-The following dependencies are licensed under the MIT License:
+- yaml-cpp (0.8.0) -- MIT License, Copyright (c) 2008-2015 Jesse Beder
+- simdutf (transitive via thread_system) -- Apache-2.0 OR MIT License
 
-- yaml-cpp (0.8.0) — Copyright (c) 2008-2015 Jesse Beder
+## PostgreSQL & Public Domain Notices
+
+- libpq (PostgreSQL client library) -- PostgreSQL License
+- SQLite 3 -- Public Domain
 
 ---
 
 Full license texts are reproduced in each upstream project's LICENSE file
-and are accessible via the package manager (Conan/vcpkg) used to fetch them.
+and are accessible via the CMake/vcpkg/system dependency resolution paths.

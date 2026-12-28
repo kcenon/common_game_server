@@ -6,25 +6,33 @@ see [`../troubleshooting.dox`](../troubleshooting.dox).
 
 ## Build Issues
 
-### `yaml-cpp not found` during CMake configure
+### OpenSSL 3.5+ or `yaml-cpp` not found during CMake configure
 
-**Cause**: Conan dependencies were not installed before running CMake.
+**Cause**: OpenSSL 3.5+ is not installed or not visible on `OPENSSL_ROOT_DIR`
+/ `CMAKE_PREFIX_PATH`, or offline mode blocked the `yaml-cpp` FetchContent
+fallback.
 
 **Fix**:
 ```bash
-conan install . --output-folder=build --build=missing -s build_type=Release
-cmake --preset conan-release
+# macOS (Homebrew openssl@3 is auto-detected)
+brew install openssl@3 yaml-cpp
+cmake --preset default
+
+# Linux with custom OpenSSL 3.5+ prefix
+cmake -S . -B build -G Ninja \
+  -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+  -DCMAKE_PREFIX_PATH=/opt/cgs-deps
 ```
 
-### `kcenon::common_system not found`
+### `kcenon::common_system` not found
 
-**Cause**: kcenon ecosystem dependencies are not available — neither via
-package manager nor FetchContent.
+**Cause**: kcenon 2.0.0 ecosystem dependencies are not available locally and
+GitHub access is blocked.
 
 **Fix options**:
-- Use the `default` preset, which fetches via `FetchContent` from GitHub
-- Use the `conan-release` preset and configure Conan to find kcenon packages
-- Pre-clone the kcenon repos and set `FETCHCONTENT_SOURCE_DIR_*` env vars
+- Use the `default` preset, which resolves local siblings or fetches pinned 2.0.0 commits via `FetchContent`
+- Pre-clone the 7 kcenon 2.0.0 repos alongside `common_game_server/` or set `COMMON_SYSTEM_ROOT`, `THREAD_SYSTEM_ROOT`, etc.
+- Install via vcpkg manifest mode (`vcpkg.json`)
 
 ### `clang-format` mismatch in CI
 
@@ -124,9 +132,9 @@ exact error.
 
 **Fix**:
 ```bash
-cmake --preset conan-release -DCGS_BUILD_TESTS=ON
-cmake --build --preset conan-release
-ctest --preset conan-release
+cmake --preset default -DCGS_BUILD_TESTS=ON
+cmake --build --preset default
+ctest --preset default --output-on-failure -LE benchmark
 ```
 
 ### Tests pass locally but fail in CI

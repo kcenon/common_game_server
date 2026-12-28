@@ -29,41 +29,44 @@
 |  Layer 3: 서비스 계층                                               |
 |  ----------------------------------------------------------------- |
 |  AuthServer · GatewayServer · GameServer · LobbyServer · DBProxy   |
-|  공유 service_runner 템플릿, YAML 설정                              |
+|  HTTP/2+TLS gRPC 메시, GatewayNetworkRuntime, cgs_service_runner   |
 +-------------------------------------------------------------------+
 |  Layer 2: FOUNDATION 어댑터 계층                                   |
 |  ----------------------------------------------------------------- |
-|  IGameLogger · IGameNetwork · IGameDatabase · IGameThreadPool      |
-|  IGameMonitor · IGameContainer · IGameCommon                       |
-|  Result<T, E> 오류 모델, 경계를 넘는 예외 없음                      |
+|  GameLogger · GameNetworkManager · GameDatabase · GameJobScheduler |
+|  GameMetrics · GameSerializer · ConfigManager · ServiceLocator     |
+|  GameResult<T> (kcenon::common::Result<T>), ErrorCode [-2599..-1000]|
 +-------------------------------------------------------------------+
-|  Layer 1: KCENON FOUNDATION 시스템                                  |
+|  Layer 1: 7개의 안정화된 KCENON 2.0.0 FOUNDATION 시스템             |
 |  ----------------------------------------------------------------- |
 |  common_system (Tier 0) · thread_system · container_system         |
-|  logger_system · monitoring_system · database_system               |
-|  network_system                                                    |
+|  logger_system · monitoring_system · database_system (PG + SQLite) |
+|  network_system (Zero-Asio, OpenSSL 3.5+)                          |
 +-------------------------------------------------------------------+
 ```
 
 ## 계층별 책임
 
-### Layer 1 — kcenon Foundation 시스템
+### Layer 1 — 7개의 안정화된 kcenon 2.0.0 Foundation 시스템
 
-FetchContent 또는 vcpkg로 가져오는 외부 의존성. `common_game_server`는 릴리스
-태그(현재 v0.2.0+)에 고정합니다. [`../DEPENDENCY_MATRIX.md`](../DEPENDENCY_MATRIX.md) 참조.
+`cmake/kcenon_deps.cmake`(설치된 패키지, 로컬 형제 체크아웃, vcpkg 또는 고정된
+2.0.0 FetchContent SHA)를 통해 해결되는 외부 의존성입니다. 알파/베타/실험 모듈
+(`messaging_system`, `file_trans_system`, Redis, MongoDB)은 엄격히 제외됩니다.
+[`../DEPENDENCY_MATRIX.md`](../DEPENDENCY_MATRIX.md) 참조.
 
 **핵심 원칙**: `common_game_server`는 foundation 시스템을 수정하거나 fork하지
 않습니다. 모든 생태계 개선 사항은 해당 저장소로 upstream 합니다.
 
 ### Layer 2 — Foundation 어댑터 계층
 
-kcenon API를 게임 서버 친화적인 인터페이스로 번역하는 얇은 래퍼.
+kcenon 2.0.0 API를 게임 서버 친화적 퍼사드로 감싸는 얇은 PIMPL 래퍼 계층으로,
+공개 헤더에 네트워크/OpenSSL 헤더가 노출되지 않도록 격리합니다.
 
 **왜 래퍼 계층이 필요한가?**
-1. 게임 특화 명명 (`IGameLogger` vs `kcenon::logger::ILogger`)
-2. 일관된 오류 모델 (`cgs::core::Result<T, E>` 전역 사용)
-3. 테스트 모킹 — 어댑터를 단위 테스트용으로 교체 가능
-4. 상위 API 변경으로부터의 절연
+1. 게임 도메인 특화 퍼사드 (`GameLogger`, `GameNetworkManager`, `GameDatabase`, `GameMetrics`, `GameSerializer`)
+2. 일관된 오류 모델 (`cgs::foundation::GameResult<T>` = `kcenon::common::Result<T>`, 음수 `ErrorCode` 대역 `[-2599, -1000]`)
+3. 6바이트 `[4B length][2B opcode]` 와이어 프레이밍 및 백프레셔 제어
+4. 상위 ABI/헤더 변경으로부터의 절연
 
 헤더: [`include/cgs/foundation/`](../include/cgs/foundation/)
 구현: [`src/foundation/`](../src/foundation/)
@@ -71,23 +74,24 @@ kcenon API를 게임 서버 친화적인 인터페이스로 번역하는 얇은 
 
 ### Layer 3 — 서비스 계층
 
-5개의 마이크로서비스, 각각 독립형 실행 파일:
+영구 멀티플렉싱 **HTTP/2+TLS gRPC 메시**(`ServiceRpcServer`/`ServiceRpcClient`)로
+통신하는 5개의 독립형 마이크로서비스:
 
-| 서비스 | 역할 |
-|--------|------|
-| AuthServer | 인증, JWT 발급, 세션 저장소 |
-| GatewayServer | 클라이언트 라우팅, 로드 밸런싱, 속도 제한 |
-| GameServer | 월드 시뮬레이션, 게임 틱 루프 |
-| LobbyServer | 매치메이킹, 파티 관리 |
-| DBProxy | 연결 풀링, 준비된 명령문 |
+| 서비스 | gRPC / 클라이언트 포트 | 헬스 포트 | 역할 |
+|--------|------------------------|-----------|------|
+| GatewayServer | TCP `8080`, WS `8081` (QUIC/DTLS 선택) | `9100` | 클라이언트 라우팅, 속도 제한, `GatewayNetworkRuntime` 기반 원격 gRPC 위임 |
+| AuthServer | gRPC `9001` | `9101` | JWT HS256/RS256 인증, SQLite/PostgreSQL 영속 저장소, 감사 로깅 |
+| LobbyServer | gRPC `9002` | `9102` | ELO 매치메이킹, 파티 관리, 지역 큐 |
+| DBProxyServer | gRPC `9003` | `9103` | `database_system` 커넥션 풀, LRU 캐시, 읽기 복제본, 와이어 바인딩 SQL |
+| GameServer | gRPC `9010` | `9110` | 20 Hz ECS 월드 시뮬레이션, 맵 인스턴스, RoundRobin 분산 노드 |
 
-모든 서비스는 `service_runner` 템플릿([`src/services/shared/`](../src/services/shared/))을
+모든 서비스는 `cgs_service_runner`([`src/services/runner/`](../src/services/runner/))를
 공유하며, 다음을 처리합니다:
-- YAML 설정 로딩
-- Foundation 어댑터 와이어링
-- 시그널 처리 (SIGINT, SIGTERM)
-- 우아한 종료
-- Health/readiness probe 엔드포인트
+- YAML 설정 로딩 (`kcenon::common::config`)
+- 시그널 처리 (SIGINT, SIGTERM) 및 LIFO 우아한 종료 훅
+- HTTP 헬스/레디니스/메트릭 엔드포인트 (`/healthz`, `/readyz`, `/metrics`, `kcenon::network::core::http_server`)
+- 공용 서비스 간 HTTP/2+TLS gRPC 전송 (`ServiceRpcServer`/`ServiceRpcClient`, W3C `traceparent` 전파)
+- WAL + MessagePack 스냅샷 (`PersistenceManager`)
 
 구현: [`src/services/`](../src/services/)
 상세: [`adr/ADR-004-microservice-decomposition.md`](adr/ADR-004-microservice-decomposition.md)
@@ -155,31 +159,28 @@ kcenon API를 게임 서버 친화적인 인터페이스로 번역하는 얇은 
 
 ### 오류 처리
 
-모든 실패 가능한 작업은 `cgs::core::Result<T, E>`를 반환합니다. 계층 경계를 넘는
-예외는 금지됩니다. 오류 타입 `E`는 일반적으로 `cgs::core::error_code` 또는 도메인
-특화 enum입니다.
+모든 실패 가능한 작업은 `cgs::foundation::GameResult<T>`(`kcenon::common::Result<T>`
+별칭)를 반환합니다. 계층 경계를 넘는 예외는 금지되며, 오류는 `cgs_error_category`에
+연결된 음수 `ErrorCode`(`[-2599, -1000]`)로 표현되고 gRPC `cgs-error-code`
+트레일러를 통해 서비스 경계 너머까지 정확히 보존됩니다.
 
-왜 예외를 사용하지 않는가?
-- 예측 가능한 성능 (핫 패스에서 스택 언와인딩 비용 없음)
-- 플러그인 ABI 안전성 (예외는 공유 라이브러리 경계를 안정적으로 넘지 못함)
-- kcenon 생태계와의 일관성 (`common_system::Result<T>`)
+### 로깅 및 분산 추적
 
-### 로깅
+모든 로깅은 `GameLogger`(`kcenon::logger::logger` + `json_formatter` +
+`otel_context_storage` + `signal_manager`)를 통해 처리됩니다. W3C `traceparent`
+헤더는 `ServiceRpcClient`에서 `ServiceRpcServer`로 자동 전파되어 `GameMetrics`
+(`distributed_tracer` + `zipkin_exporter`) 및 `CorrelationScope`에 기록됩니다.
 
-모든 로깅은 `IGameLogger`를 통해 흐릅니다. 로그는 필수 필드 `timestamp`,
-`level`, `service`, `correlation_id`, `message`와 함께 구조화된 JSON으로 발행됩니다.
-상관 ID는 게이트웨이에서 생성되어 모든 서비스 hop과 ECS 시스템 호출을 통해 전파됩니다.
+### 메트릭 및 헬스 프로브
 
-### 메트릭
-
-모든 서비스는 포트 9090에서 Prometheus 메트릭을 노출합니다 (`/metrics`). 표준
-메트릭: 요청 수, 요청 지속 시간 히스토그램, 오류 수, 활성 연결, 월드 틱 지속 시간.
+각 서비스는 `HealthServer`(`kcenon::network::core::http_server`)를 통해 포트
+`9100..9110`에서 `/healthz`, `/readyz`, Prometheus `/metrics`를 노출하며, RPC
+포트에서 표준 gRPC 헬스 체크(`grpc.health.v1.Health/Check`)를 제공합니다.
 
 ### 설정
 
-각 서비스는 YAML 설정 파일을 로드합니다. 스키마는
-[`guides/CONFIGURATION_GUIDE.md`](guides/CONFIGURATION_GUIDE.md)에 문서화되어 있습니다.
-설정 핫 리로드는 SIGHUP을 통해 지원됩니다.
+각 서비스는 YAML 설정 파일(`deploy/config/*.yaml` 또는 Kubernetes ConfigMap)을
+로드하며, `kcenon::common::config::config_watcher` 기반 핫 리로드를 지원합니다.
 
 ## 배포 토폴로지
 

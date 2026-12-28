@@ -9,21 +9,22 @@
 
 > English: [README.md](README.md)
 
-여러 게임 서버 구현체에서 검증된 패턴을 통합한 프로덕션 준비 C++20 게임 서버
-프레임워크입니다. [kcenon 생태계](docs/ECOSYSTEM.md)의 **Tier 3 애플리케이션
-계층**으로 설계되었습니다.
+7개의 안정화된 [kcenon 2.0.0](docs/ECOSYSTEM.md) 생태계 모듈(`common_system`,
+`thread_system`, `container_system`, `logger_system`, `monitoring_system`,
+`database_system`, `network_system`) 위에 구축된 프로덕션 준비 C++20 게임 서버
+프레임워크(v2.0.0)입니다.
 
 ## 주요 기능
 
-- **Entity-Component System (ECS)** — 데이터 지향 설계, 병렬 실행, 컴포넌트 쿼리
-- **플러그인 아키텍처** — 핫 리로드 가능한 플러그인, 의존성 해결, 이벤트 통신
-- **마이크로서비스** — 5개의 수평 확장 가능한 서비스 (Auth, Gateway, Game, Lobby, DBProxy)
-- **7개의 Foundation 어댑터** — 로깅, 네트워킹, 데이터베이스, 스레딩, 모니터링, 직렬화, 공통 유틸리티
+- **Entity-Component System (ECS)** — 데이터 지향 `SparseSet` 설계, 병렬 실행, 컴파일 타임 컴포넌트 쿼리
+- **플러그인 아키텍처** — `IPlugin` 경계, 핫 리로드(개발용), 의존성 해결, 이벤트 통신
+- **분산 마이크로서비스** — HTTP/2+TLS gRPC 메시로 연결된 5개의 수평 확장 서비스 (Auth, Gateway, Game, Lobby, DBProxy)
+- **7개의 kcenon 2.0.0 Foundation 어댑터** — 로깅, Zero-Asio 네트워킹(TCP/UDP/WebSocket/QUIC/DTLS/gRPC), PostgreSQL + SQLite 커넥션 풀, 스레딩, 모니터링, MessagePack/JSON 직렬화, DI/설정/복원력
 - **게임 로직 시스템** — Object, Combat, World, AI (BehaviorTree), Quest, Inventory
-- **보안** — JWT RS256 서명, TLS 1.3, 입력 검증, SQL 매개변수화
-- **신뢰성** — WAL + 스냅샷, 회로 차단기, 우아한 종료, 카오스 테스트
+- **보안** — JWT HS256/RS256 서명, TLS 1.3(gRPC/QUIC/DTLS 필수), 토큰 버킷 속도 제한, 와이어 바인딩 SQL 준비된 명령문, 감사 로깅
+- **신뢰성** — WAL + MessagePack 스냅샷, 회로 차단기, 우아한 종료, `http_server` 기반 헬스/메트릭 엔드포인트(`/healthz`, `/readyz`, `/metrics`)
 - **클라우드 네이티브** — Kubernetes 지원 (HPA, StatefulSet, PDB, Prometheus/Grafana)
-- **구조화된 로깅** — 상관 ID를 포함한 JSON 출력
+- **관측성** — OTel 상관 ID 포함 JSON 로깅, Prometheus 메트릭, gRPC 구간 W3C `traceparent` 분산 추적
 - **Doxygen API 문서** — 소스 주석에서 자동 생성
 
 전체 기능 매트릭스: [`docs/FEATURES.kr.md`](docs/FEATURES.kr.md)
@@ -59,29 +60,32 @@
 
 ## 생태계 위치
 
-`common_game_server`는 kcenon 생태계의 **Tier 3 애플리케이션 계층**이며,
-kcenon foundation 스택 전체를 사용합니다.
+`common_game_server` v2.0.0은 안정화된 7개 kcenon 2.0.0 모듈을 소비하는
+**애플리케이션 계층 프레임워크**입니다(알파/베타/실험 모듈인
+`messaging_system`, `file_trans_system`, Redis, MongoDB는 제외).
 
 ```
-Tier 0  common_system        ◀── foundation 인터페이스
+Tier 0  common_system        ◀── Result<T>, DI, 설정, 회로 차단기, 이벤트 버스
 Tier 1  thread_system, container_system
-Tier 2  logger_system, monitoring_system, database_system, network_system
-Tier 3  common_game_server   ◀── 본 프로젝트
+Tier 2  logger_system
+Tier 3  monitoring_system, database_system (PostgreSQL + SQLite)
+Tier 4  network_system (Zero-Asio TCP/UDP/WS/QUIC/DTLS, HTTP, gRPC/HTTP2+TLS)
+App     common_game_server   ◀── 본 프로젝트 (v2.0.0)
 ```
 
 전체 생태계 맵: [`docs/ECOSYSTEM.md`](docs/ECOSYSTEM.md) ·
 의존성 매트릭스: [`DEPENDENCY_MATRIX.md`](DEPENDENCY_MATRIX.md)
 
-## 성능 목표
+## 성능 목표 vs 실측 (v2.0.0)
 
-| 지표 | 목표 |
-|------|------|
-| 동시 접속자 | 클러스터당 10,000+ |
-| 메시지 처리량 | 300K+ msg/sec |
-| 월드 틱 레이트 | 20 Hz (50ms) |
-| 엔티티 처리 | 10K 엔티티를 5ms 미만에 |
-| 데이터베이스 지연 | <50ms p99 |
-| 플러그인 로드 시간 | <100ms |
+| 지표 | 목표 | 실측 (Release) |
+|------|------|----------------|
+| 월드 틱 레이트 (10K 엔티티, 6개 시스템) | 20 Hz (50 ms 예산) | 0.11 ms 중앙값 / 0.13 ms p99 (9,216 Hz) |
+| 엔티티 컴포넌트 순회 (10K) | <5 ms | 0.010 ms 중앙값 / 0.016 ms p99 |
+| 메시지 직렬화 (64 B 프레임) | 300K+ msg/sec | 85.3M msg/sec (왕복 42.7M) |
+| DBProxy 캐시 지연 (p99) | <50 ms | 읽기 0.090 ms / 쓰기 0.115 ms |
+| 플러그인 로드 시간 | <100 ms | 0.0024 ms 중앙값 / 0.0039 ms p99 |
+| 1K CCU 틱 지연 (10 인스턴스) | <50 ms P95 | 0.031 ms P95 (RSS 증가 4.14 MB) |
 
 상세 벤치마크: [`docs/BENCHMARKS.kr.md`](docs/BENCHMARKS.kr.md)
 
@@ -90,12 +94,13 @@ Tier 3  common_game_server   ◀── 본 프로젝트
 | 컴포넌트 | 기술 |
 |---------|------|
 | 언어 | C++20 |
-| 빌드 시스템 | CMake 3.20+ (presets 사용) |
-| 패키지 매니저 | Conan 2 (또는 vcpkg) |
-| 데이터베이스 | PostgreSQL 14+ |
+| 빌드 시스템 | CMake 3.24+ (presets 사용, Ninja 권장) |
+| 의존성 해결 | `cmake/kcenon_deps.cmake` (패키지 / 로컬 형제 체크아웃 / FetchContent / vcpkg) |
+| TLS 및 QUIC | OpenSSL 3.5.0+ |
+| 데이터베이스 | PostgreSQL 14+ (`libpqxx` 7.9.2) 및 SQLite 3 |
 | 컨테이너 | Docker + Docker Compose |
 | 오케스트레이션 | Kubernetes (HPA, StatefulSet, PDB) |
-| 모니터링 | Prometheus + Grafana |
+| 모니터링 | Prometheus + Grafana + Zipkin/OTel W3C 분산 추적 |
 | 코드 스타일 | clang-format 21 (Google 기반) |
 | 문서화 | Doxygen 1.12.0 |
 
@@ -103,10 +108,10 @@ Tier 3  common_game_server   ◀── 본 프로젝트
 
 ### 사전 요구 사항
 
-- C++20 컴파일러 (GCC 11+, Clang 14+, MSVC 2022+, Apple Clang 14+)
-- CMake 3.20 이상
-- Conan 2 패키지 매니저
-- PostgreSQL 14+ (데이터베이스 기능용)
+- C++20 컴파일러 (GCC 13+, Clang 16+, Apple Clang 15+, MSVC 2022+)
+- CMake 3.24 이상 (Ninja 권장)
+- OpenSSL 3.5.0 이상 (TLS 1.3, HTTP/2 gRPC, 네이티브 QUIC 필수)
+- SQLite 3 (임베디드/테스트용 기본 지원) 및 PostgreSQL 14+ / `libpqxx` 7.9.2
 - Docker (선택 사항, 컨테이너 배포용)
 
 ### 소스에서 빌드
@@ -115,15 +120,12 @@ Tier 3  common_game_server   ◀── 본 프로젝트
 git clone https://github.com/kcenon/common_game_server.git
 cd common_game_server
 
-# Conan으로 의존성 설치
-conan install . --output-folder=build --build=missing -s build_type=Release
-
 # CMake 프리셋으로 구성 및 빌드
-cmake --preset conan-release
-cmake --build --preset conan-release -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+cmake --preset default
+cmake --build --preset default -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-# 테스트 실행
-ctest --preset conan-release --output-on-failure
+# 단위 및 통합 테스트 실행
+ctest --preset default --output-on-failure -LE benchmark
 ```
 
 단계별 튜토리얼: [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) ·
@@ -132,9 +134,12 @@ ctest --preset conan-release --output-on-failure
 ### 서비스 실행
 
 ```bash
-./build/bin/auth_server --config config/auth.yaml
-./build/bin/gateway_server --config config/gateway.yaml
-./build/bin/game_server --config config/game.yaml
+cmake --preset ci
+cmake --build --preset ci -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+
+./build-ci/src/services/auth/cgs_auth_server --config deploy/config/auth.yaml
+./build-ci/src/services/gateway/cgs_gateway_server --config deploy/config/gateway.yaml
+./build-ci/src/services/game/cgs_game_server --config deploy/config/game.yaml
 ```
 
 ### Docker 배포
@@ -154,13 +159,13 @@ kubectl apply -f deploy/k8s/base/
 
 ## 마이크로서비스
 
-| 서비스 | 설명 | 기본 포트 |
-|--------|------|----------|
-| AuthServer | JWT RS256 인증, 세션 관리, 속도 제한 | 8000 |
-| GatewayServer | 클라이언트 라우팅, 로드 밸런싱, 토큰 버킷 속도 제한 | 8080/8081 |
-| GameServer | 월드 시뮬레이션, 게임 루프, 맵 인스턴스 관리 | 9000 |
-| LobbyServer | 매치메이킹 (ELO), 파티 관리, 지역 기반 큐 | 9100 |
-| DBProxy | 연결 풀링, 준비된 명령문, SQL 인젝션 방지 | 5432 |
+| 서비스 | 설명 | gRPC / 클라이언트 포트 | 헬스 포트 |
+|--------|------|------------------------|-----------|
+| GatewayServer | 클라이언트 TCP/WS/QUIC/DTLS 라우팅, 속도 제한, 원격 gRPC 포워딩 | 8080 (TCP) / 8081 (WS) | 9100 |
+| AuthServer | JWT HS256/RS256 인증, SQLite/PostgreSQL 저장소, 감사 로깅 | 9001 (gRPC) | 9101 |
+| LobbyServer | ELO 매치메이킹, 파티 관리, 지역 기반 큐 | 9002 (gRPC) | 9102 |
+| DBProxyServer | `connection_pool`, LRU 캐시, 읽기 복제본 라우팅, 와이어 바인딩 SQL | 9003 (gRPC) | 9103 |
+| GameServer | 20 Hz ECS 월드 시뮬레이션, 맵 인스턴스, RoundRobin 분산 노드 | 9010 (gRPC) | 9110 |
 
 ## 문서
 

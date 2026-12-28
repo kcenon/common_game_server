@@ -27,14 +27,14 @@
  *
  * @subsection faq_compiler Which compilers are supported?
  *
- * GCC 11+, Clang 14+, Apple Clang 14+, MSVC 2022+. C++20 is required.
- * See COMPATIBILITY.md for the full matrix.
+ * GCC 13+, Clang 16+, Apple Clang 15+, MSVC 2022+. C++20 and OpenSSL 3.5+ are
+ * required. See COMPATIBILITY.md for the full matrix.
  *
- * @subsection faq_conan_or_vcpkg Conan or vcpkg?
+ * @subsection faq_conan_or_vcpkg How are dependencies resolved?
  *
- * Conan 2 is the primary package manager. vcpkg is supported via the
- * `conan-release` and `vcpkg` CMake presets. Pick whichever fits your
- * existing toolchain.
+ * Conan 2 was removed in v2.0.0. Dependencies are resolved natively via CMake
+ * (`cmake/kcenon_deps.cmake`: installed packages, sibling local checkouts,
+ * vcpkg manifest mode via `vcpkg.json`, or pinned 2.0.0 FetchContent SHAs).
  *
  * @subsection faq_hot_reload How do I enable plugin hot reload?
  *

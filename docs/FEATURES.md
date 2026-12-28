@@ -10,10 +10,12 @@ performance numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 | Category | Feature | Status |
 |---|---|---|
-| **Foundation** | 7 kcenon adapter interfaces | Stable |
-| | Result<T, E> error handling (no exceptions) | Stable |
-| | DI container & event bus | Stable |
-| | Structured JSON logging with correlation IDs | Stable |
+| **Foundation** | 7 stable kcenon 2.0.0 adapters | Stable |
+| | `GameResult<T>` (`kcenon::common::Result<T>`) + negative `ErrorCode` | Stable |
+| | DI container (`di::service_container`), config watcher, event bus | Stable |
+| | Structured JSON logging, OTel correlation, audit & crash-safe signal flush | Stable |
+| | Zero-Asio TCP/UDP/WebSocket/QUIC/DTLS + bounded outbound backpressure | Stable |
+| | PostgreSQL + SQLite `connection_pool` & wire-bound `PreparedStatement::compile` | Stable |
 | **ECS** | Entity manager with sparse-set storage | Stable |
 | | Component pool with SoA layout | Stable |
 | | System scheduler with DAG dependencies | Stable |
@@ -24,11 +26,11 @@ performance numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 | | Dependency resolution between plugins | Stable |
 | | Plugin event communication via event bus | Stable |
 | | Sample MMORPG plugin | Reference |
-| **Microservices** | AuthServer (JWT RS256) | Stable |
-| | GatewayServer (routing, rate limiting) | Stable |
-| | GameServer (world simulation, 20 Hz tick) | Stable |
-| | LobbyServer (ELO matchmaking, parties) | Stable |
-| | DBProxy (connection pooling, prepared statements) | Stable |
+| **Microservices** | AuthServer (JWT HS256/RS256, SQLite/PostgreSQL, gRPC `9001`) | Stable |
+| | GatewayServer + `GatewayNetworkRuntime` (TCP/WS/QUIC/DTLS, remote gRPC) | Stable |
+| | GameServer (20 Hz ECS world simulation, gRPC `9010`, RoundRobin LB) | Stable |
+| | LobbyServer (ELO matchmaking, parties, gRPC `9002`) | Stable |
+| | DBProxyServer (`connection_pool`, LRU cache, read replicas, gRPC `9003`) | Stable |
 | **Game Logic** | Object system | Stable |
 | | Combat system | Stable |
 | | World system | Stable |
@@ -49,10 +51,10 @@ performance numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 | | Prometheus metrics endpoint | Stable |
 | | Grafana dashboards | Stable |
 | | Health & readiness probes | Stable |
-| **Observability** | Structured logging (JSON) | Stable |
-| | Correlation ID propagation | Stable |
-| | Metrics: counters, gauges, histograms | Stable |
-| | Distributed tracing hooks | Beta |
+| **Observability** | Structured logging (JSON + OTel context) | Stable |
+| | Correlation ID & W3C `traceparent` propagation across gRPC | Stable |
+| | Metrics: counters, gauges, histograms (bounded cardinality) | Stable |
+| | Distributed tracing (`distributed_tracer` + `zipkin_exporter`) | Stable |
 | **Documentation** | Doxygen API docs | Stable |
 | | Bilingual (English / Korean) core docs | Stable |
 | | ADR records | Stable |
@@ -65,21 +67,21 @@ performance numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Foundation Adapters (Detail)
 
-`common_game_server` consumes 7 kcenon foundation systems through thin adapter
-interfaces:
+`common_game_server` v2.0.0 consumes all 7 stable kcenon 2.0.0 foundation
+systems through thin PIMPL facades:
 
-| Adapter | Wraps | Purpose |
-|---------|-------|---------|
-| `IGameLogger` | logger_system | Structured JSON logging, correlation IDs |
-| `IGameNetwork` | network_system | TCP/WebSocket server, client routing |
-| `IGameDatabase` | database_system | PostgreSQL pool, prepared statements |
-| `IGameThreadPool` | thread_system | Async task execution, DAG scheduling |
-| `IGameMonitor` | monitoring_system | Metrics, Prometheus exposition |
-| `IGameContainer` | container_system | Type-safe state, SIMD serialization |
-| `IGameCommon` | common_system | Result<T>, error codes, DI |
+| Adapter | Wraps (kcenon 2.0.0) | Purpose |
+|---------|----------------------|---------|
+| `GameLogger` | `logger_system` | Structured JSON logging, OTel correlation, crash-safe flush, auth audit log |
+| `GameNetworkManager` | `network_system` | Zero-Asio TCP/UDP/WebSocket/QUIC/DTLS, 6-byte framing, backpressure |
+| `GameDatabase` | `database_system` | `connection_pool`, PostgreSQL + SQLite wire-bound prepared statements |
+| `GameJobScheduler` | `thread_system` | `typed_thread_pool`, `cancellation_token`, non-blocking DAG continuations |
+| `GameMetrics` | `monitoring_system` | `performance_monitor`, `health_monitor`, `distributed_tracer`, Prometheus |
+| `GameSerializer` | `container_system` | `value_container` MessagePack/JSON serialization, `container_schema` |
+| `ConfigManager` / `ServiceLocator` | `common_system` | `GameResult<T>`, negative `ErrorCode`, DI container, config watcher, circuit breaker |
 
-All adapters use `cgs::core::Result<T, E>` for error handling — no exceptions
-cross adapter boundaries.
+All adapters return `cgs::foundation::GameResult<T>` (`kcenon::common::Result<T>`)
+-- no exceptions cross adapter boundaries.
 
 ## ECS (Detail)
 
@@ -113,17 +115,17 @@ demonstrating ECS systems, foundation adapters, and event communication.
 
 ## Microservices (Detail)
 
-| Service | Default Port | Key Capabilities |
-|---------|--------------|------------------|
-| AuthServer | 8000 | JWT RS256, refresh tokens, session store, rate limit |
-| GatewayServer | 8080 (HTTP), 8081 (WebSocket) | Client routing, load balancing, token bucket rate limit |
-| GameServer | 9000 | World simulation, game loop @ 20 Hz, map instances |
-| LobbyServer | 9100 | ELO matchmaking, party management, region queues |
-| DBProxy | 5432 | PostgreSQL connection pool, prepared statements, query routing |
+| Service | Default Ports | Key Capabilities |
+|---------|---------------|------------------|
+| GatewayServer | 8080 (TCP), 8081 (WS), 9100 (health), optional QUIC/DTLS | Client routing, token bucket rate limit, remote gRPC forwarding |
+| AuthServer | 9001 (gRPC), 9101 (health) | JWT HS256/RS256, refresh tokens, SQLite/PostgreSQL stores, audit log |
+| LobbyServer | 9002 (gRPC), 9102 (health) | ELO matchmaking, party management, region queues |
+| DBProxyServer | 9003 (gRPC), 9103 (health) | PostgreSQL + SQLite connection pool, LRU cache, wire-bound SQL |
+| GameServer | 9010 (gRPC), 9110 (health) | 20 Hz ECS world simulation, map instances, RoundRobin-balanced nodes |
 
 Each service is a standalone binary configurable via YAML
 ([`guides/CONFIGURATION_GUIDE.md`](guides/CONFIGURATION_GUIDE.md)). All five
-services share the `service_runner` template defined in `src/services/shared/`.
+services share `cgs_service_runner` (`src/services/runner/`).
 
 ## Performance Targets
 

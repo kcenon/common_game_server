@@ -8,33 +8,33 @@
  *
  * @section tut_service_overview Overview
  *
- * The framework provides 5 microservices:
+ * The framework provides 5 microservices communicating over an HTTP/2+TLS gRPC mesh:
  *
- * | Service | Purpose | Default Port |
- * | --- | --- | --- |
- * | AuthServer | JWT authentication, sessions | 8000 |
- * | GatewayServer | Client routing, load balancing | 8080 |
- * | GameServer | World simulation, game tick loop | 9000 |
- * | LobbyServer | Matchmaking, parties | 9100 |
- * | DBProxy | DB connection pool | 5432 |
+ * | Service | Purpose | gRPC / Client Port | Health Port |
+ * | --- | --- | --- | --- |
+ * | GatewayServer | Client TCP/WS/QUIC/DTLS routing, remote gRPC forwarding | 8080 / 8081 | 9100 |
+ * | AuthServer | JWT authentication, SQLite/PostgreSQL stores, audit log | 9001 | 9101 |
+ * | LobbyServer | Matchmaking (ELO), party management | 9002 | 9102 |
+ * | DBProxyServer | Connection pool, LRU cache, wire-bound SQL | 9003 | 9103 |
+ * | GameServer | 20 Hz ECS world simulation, map instances | 9010 | 9110 |
  *
  * Each service is a standalone executable.
  *
  * @section tut_service_build Building Services
  *
- * Configure with `CGS_BUILD_SERVICES=ON`:
+ * Configure with `CGS_BUILD_SERVICES=ON` (enabled by default in the `ci` preset):
  *
  * @code{.bash}
- * cmake --preset conan-release -DCGS_BUILD_SERVICES=ON
- * cmake --build --preset conan-release -j$(nproc)
+ * cmake --preset ci
+ * cmake --build --preset ci -j$(nproc)
  * @endcode
  *
- * Output (under `build/Release/bin/`):
- * - `auth_server`
- * - `gateway_server`
- * - `game_server`
- * - `lobby_server`
- * - `dbproxy`
+ * Output (under `build-ci/src/services/<name>/`):
+ * - `cgs_auth_server`
+ * - `cgs_gateway_server`
+ * - `cgs_game_server`
+ * - `cgs_lobby_server`
+ * - `cgs_dbproxy_server`
  *
  * @section tut_service_config Configuration
  *

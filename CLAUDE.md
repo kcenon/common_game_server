@@ -2,113 +2,117 @@
 
 ## Overview
 
-Unified C++20 game server framework that integrates the entire kcenon ecosystem.
-Tier 3 application layer combining an Entity-Component System (ECS), a hot-reloadable
+Unified C++20 game server framework (v2.0.0) built directly on the **7 stable
+kcenon 2.0.0 ecosystem systems** (`common_system`, `thread_system`,
+`container_system`, `logger_system`, `monitoring_system`, `database_system`
+[PostgreSQL + SQLite], and `network_system` [Zero-Asio, OpenSSL 3.5+]).
+Combines a 20 Hz real-time Entity-Component System (ECS), a hot-reloadable
 plugin architecture, and 5 horizontally scalable microservices (Auth, Gateway,
-Game, Lobby, DBProxy). Built on top of the 7 kcenon foundation systems via thin
-adapter interfaces.
+Game, Lobby, DBProxy) connected over an HTTP/2+TLS gRPC service mesh.
+
+Alpha/beta/experimental modules (`messaging_system`, `file_trans_system`,
+`USE_REDIS`, `USE_MONGODB`) are strictly excluded.
 
 ## Architecture
 
 ```
 include/cgs/
-  core/        - Core types and utilities
-  ecs/         - Entity-Component System (entity, component, scheduler, query)
-  foundation/  - Foundation adapter interfaces (IGameLogger, IGameNetwork,
-                 IGameDatabase, IGameThreadPool, IGameMonitor, ...)
-  game/        - Game logic systems (Object, Combat, World, AI, Quest, Inventory)
-  plugin/      - Plugin interfaces and hot-reload manager
-  service/     - Microservice types (Auth, Gateway, Game, Lobby, DBProxy)
+  core/        - Core utility types and result re-exports
+  ecs/         - Entity-Component System (EntityManager, SparseSet ComponentStorage,
+                 SystemScheduler, Query, Parallel execution)
+  foundation/  - Thin adapters over the 7 stable kcenon 2.0.0 systems
+                 (GameResult<T>, ErrorCode [-2599..-1000], GameLogger,
+                  GameNetworkManager, GameDatabase, GameJobScheduler,
+                  GameMetrics, GameSerializer, ConfigManager, ServiceLocator)
+  game/        - 6 game logic systems (Object, Combat, World, AI, Quest, Inventory)
+  plugin/      - IPlugin boundary, PluginManager, dependency resolution, EventBus
+  service/     - Microservices (Auth, Gateway, Game, Lobby, DBProxy),
+                 ServiceRpcServer/ServiceRpcClient, GatewayNetworkRuntime,
+                 HealthServer, PersistenceManager (WAL + Snapshots)
   cgs.hpp      - Umbrella header
-  version.hpp  - Compile-time version macros
+  version.hpp  - Compile-time version macros (2.0.0)
 ```
 
 Layer model (bottom to top):
-1. **Foundation systems** — common, thread, logger, network, database, container, monitoring
-2. **Foundation adapters** — `Result<T, E>` based wrappers, no exceptions
-3. **Service layer** — Auth, Gateway, Game, Lobby, DBProxy microservices
-4. **Core ECS** — Entity manager, component pool, system scheduler, query, parallel execution
-5. **Game logic** — Object, Combat, World, AI (BehaviorTree), Quest, Inventory
-6. **Plugin layer** — MMORPG, Battle Royale, RTS, custom plugins with hot reload
+1. **7 Stable kcenon 2.0.0 Systems** -- common, thread, container, logger, monitoring, database, network
+2. **Foundation Adapter Layer** -- `GameResult<T>` (`kcenon::common::Result<T>`), negative `ErrorCode`, PIMPL hiding kcenon/OpenSSL headers
+3. **Service Layer** -- Auth (`9001`), Lobby (`9002`), DBProxy (`9003`), Game (`9010`), Gateway (`8080`/`8081` + optional QUIC/DTLS), shared `cgs_service_runner` (`http_server` health `9100..9110`, gRPC/HTTP2+TLS transport)
+4. **Core ECS Layer** -- `EntityManager`, `ComponentStorage` (`SparseSet`), `SystemScheduler`, `Query`, parallel execution
+5. **Game Logic Layer** -- Object, Combat, World, AI (BehaviorTree), Quest, Inventory
+6. **Plugin Layer** -- `IPlugin` boundary, MMORPG reference plugin, dev-only hot reload
 
 Key abstractions:
-- `Result<T, E>` — Inherited from `kcenon::common::Result<T>`, no exceptions
-- `IGameLogger` / `IGameNetwork` / `IGameDatabase` / `IGameThreadPool` / `IGameMonitor` — Foundation adapter interfaces
-- `GameFoundation` — Facade combining all foundation adapters
-- `EntityManager` / `ComponentPool` / `SystemScheduler` — ECS core
-- `GamePlugin` — Plugin lifecycle interface (`load`, `unload`, `tick`)
-- `PluginManager` — Hot-reload-aware plugin loader
+- `cgs::foundation::GameResult<T>` -- Alias for `kcenon::common::Result<T>` (no exceptions across boundaries)
+- `cgs::foundation::ErrorCode` -- Categorized negative 100-code blocks in `[-2599, -1000]` backed by `cgs_error_category`
+- `GameNetworkManager` -- Compact 6-byte `[4B length][2B opcode]` framing over TCP, UDP, WebSocket, QUIC, and DTLS with backpressure queues
+- `ServiceRpcServer` / `ServiceRpcClient` -- Persistent multiplexed HTTP/2+TLS gRPC mesh with W3C `traceparent` and exact `ErrorCode` trailer restoration
+- `GatewayNetworkRuntime` -- Connects client TCP/WebSocket/QUIC/DTLS sessions to `GatewayServer` and remote Auth/Lobby/Game gRPC services
+- `GameDatabase` / `PreparedStatement::compile` -- `database_system` `connection_pool` + wire-bound SQL (`$1..$N` PostgreSQL, `?` SQLite)
+- `GameMetrics` / `GameLogger` -- `monitoring_system` metrics/health/distributed tracing + `logger_system` JSON/OTel/audit/crash-safe logging
 
 ## Build & Test
 
 ```bash
-# Conan-based build (recommended)
-conan install . --output-folder=build --build=missing -s build_type=Release
-cmake --preset conan-release
-cmake --build --preset conan-release -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-ctest --preset conan-release --output-on-failure
-
-# Direct CMake (with kcenon FetchContent)
+# Configure and build (CMake 3.24+, Ninja recommended, OpenSSL 3.5+ required)
 cmake --preset default
-cmake --build build
+cmake --build --preset default -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+ctest --preset default --output-on-failure -LE benchmark
+
+# Full CI-style build (tests, benchmarks, services, and 11 tutorial examples)
+cmake --preset ci
+cmake --build --preset ci -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+ctest --test-dir build-ci --output-on-failure -LE benchmark
 ```
 
 Key CMake options:
-- `CGS_BUILD_TESTS` (ON) — Unit and integration tests (Google Test 1.15.0)
-- `CGS_BUILD_BENCHMARKS` (OFF) — Performance benchmarks (Google Benchmark 1.9.1)
-- `CGS_BUILD_SERVICES` (OFF) — Service executables
-- `CGS_HOT_RELOAD` (OFF) — Plugin hot reload (development only)
-- `CGS_ENABLE_SANITIZERS` (OFF) — ASan + UBSan
-- `CGS_ENABLE_COVERAGE` (OFF) — gcov instrumentation
+- `CGS_BUILD_TESTS` (ON) -- Unit and integration tests (GoogleTest 1.15.2)
+- `CGS_BUILD_BENCHMARKS` (OFF) -- GTest-based performance benchmark suites
+- `CGS_BUILD_EXAMPLES` (OFF) -- 11 runnable tutorial examples (`examples/`)
+- `CGS_BUILD_SERVICES` (OFF) -- Standalone microservice executables
+- `CGS_HOT_RELOAD` (OFF) -- Plugin hot reload (development only)
+- `CGS_ENABLE_SANITIZERS` (OFF) -- ASan + UBSan
+- `CGS_ENABLE_COVERAGE` (OFF) -- gcov instrumentation
+- `CGS_PREFER_LOCAL_KCENON` (auto) -- Prefer local sibling kcenon checkouts over installed packages/FetchContent
 
-Presets: `default`, `debug`, `release`, `asan`, `tsan`, `ci`, `conan-release`, `conan-debug`
+Presets: `default`, `debug`, `release`, `asan`, `tsan`, `ci` (Conan 2 removed in v2.0.0).
 
-CI: GitHub Actions — `ci.yml` (lint + 3-config build & test), `coverage.yml` (lcov),
-`build-Doxygen.yaml` (Doxygen + gh-pages deploy via common_system reusable workflow),
-`benchmarks.yml` (manual), `load-test.yml` (manual), `chaos-tests.yml` (manual).
+CI: GitHub Actions -- `ci.yml` (`Lint (clang-format)`, `Ubuntu 24.04 Release`, `Ubuntu 24.04 Debug`, `macOS 15 Release`), `coverage.yml`, `build-Doxygen.yaml`, `GitGuardian`, plus manual `benchmarks.yml`, `load-test.yml`, `chaos-tests.yml`.
 
-## Key Patterns
+## Microservice Default Ports
 
-- **Result<T, E>** — Monadic error handling inherited from `common_system`; no exceptions
-- **Foundation adapter pattern** — Game-server-friendly facades over kcenon Tier 0-2 systems
-- **ECS data-oriented design** — `SparseSet` component storage, parallel system execution, query API
-- **Plugin hot reload** — `dlopen`/`LoadLibrary` based, dependency resolution, event communication
-- **Microservice composition** — 5 services share `service_runner` template; each binary configurable via YAML
-- **JWT RS256 authentication** — Asymmetric keys, refresh tokens, rate limiting at gateway
-- **Structured logging** — JSON output, correlation IDs flow through services
+| Service | Binary | gRPC / Client Port | Health / Metrics Port |
+|---------|--------|--------------------|-----------------------|
+| Gateway | `cgs_gateway_server` | TCP `8080`, WS `8081` (optional QUIC/DTLS) | `9100` |
+| Auth | `cgs_auth_server` | gRPC `9001` | `9101` |
+| Lobby | `cgs_lobby_server` | gRPC `9002` | `9102` |
+| DBProxy | `cgs_dbproxy_server` | gRPC `9003` | `9103` |
+| Game | `cgs_game_server` | gRPC `9010` | `9110` |
 
 ## Ecosystem Position
 
-**Tier 3** — Application layer. `common_game_server` consumes the entire kcenon
-foundation stack and exposes a complete game server framework.
+Application-tier framework consuming all 7 stable kcenon 2.0.0 modules:
 
-| Upstream | Used As |
-|----------|---------|
-| common_system | `Result<T>`, interfaces, DI, event bus |
-| thread_system | Foundation thread pool adapter |
-| logger_system | Foundation logger adapter |
-| network_system | Foundation network adapter |
-| database_system | Foundation DB adapter |
-| monitoring_system | Foundation monitor adapter |
-| container_system | Type-safe state containers, serialization |
-
-| Downstream | Used By |
-|------------|---------|
-| (none) | `common_game_server` is an application leaf — game studios consume it as a framework, not as a library dependency |
+| Upstream (v2.0.0, Apache-2.0 WITH LLVM-exception) | Used As |
+|---|---|
+| `common_system` | `Result<T>`, `ErrorCode` category, DI, config/watcher, circuit breaker, event bus |
+| `thread_system` | `typed_thread_pool`, `cancellation_token`, lock-free `token_bucket` |
+| `container_system` | `value_container` MessagePack/JSON, `container_schema` |
+| `logger_system` | `logger`, `json_formatter`, `otel_context_storage`, `signal_manager`, `audit_logger` |
+| `monitoring_system` | `performance_monitor`, `health_monitor`, `distributed_tracer`, `zipkin_exporter` |
+| `database_system` | `connection_pool`, PostgreSQL + SQLite wire-bound prepared statements |
+| `network_system` | Zero-Asio TCP/UDP/WS/QUIC/DTLS, `http_server`, HTTP/2+TLS `grpc_server`/`grpc_client` |
 
 ## Dependencies
 
-**Runtime**: yaml-cpp 0.8.0; the 7 kcenon foundation systems (pinned to v0.2.0+)
-**Optional**: PostgreSQL 14+ for database features; Docker / Kubernetes for deployment
-**Dev/test**: Google Test 1.15.0, Google Benchmark 1.9.1
-**Tooling**: clang-format 21.1.8 (CI-enforced), clang-tidy, Doxygen 1.12.0
+- **Runtime**: 7 stable kcenon 2.0.0 systems, OpenSSL 3.5.0+, yaml-cpp 0.8.0, SQLite 3, PostgreSQL (`libpq` + `libpqxx` 7.9.2)
+- **Dev/Test**: GoogleTest 1.15.2
+- **Tooling**: CMake 3.24+, Ninja, clang-format 21.1.8 (CI-enforced), clang-tidy, Doxygen 1.12.0
 
 ## Known Constraints
 
-- C++20 required (GCC 11+, Clang 14+, MSVC 2022+, Apple Clang 14+)
-- Pre-1.0 (v0.1.0): API and on-the-wire protocol may change between minor versions
-- Plugin hot reload is **development-only** — production builds disable `CGS_HOT_RELOAD`
-- World tick rate fixed at 20 Hz (50 ms); higher rates require profile-driven optimization
-- Concurrent users target ≤ 10,000 per cluster (horizontal scaling via Kubernetes HPA)
-- Database backend: PostgreSQL only in v0.1.0 (multi-backend planned post-1.0)
-- Platform: Linux and macOS first-class; Windows best-effort (no CI yet)
+- C++20 required (GCC 13+, Clang 16+, Apple Clang 15+, MSVC 2022+)
+- OpenSSL 3.5.0+ required for native QUIC and TLS 1.3 (plaintext HTTP/2/gRPC is disallowed by ADR-028)
+- Plugin hot reload is **development-only** -- production builds disable `CGS_HOT_RELOAD`
+- World tick rate defaults to 20 Hz (50 ms budget); 10K-entity 6-system tick executes in ~0.11 ms median
+- Supported database backends: PostgreSQL and SQLite only (Redis/MongoDB excluded)
+- Platform: Ubuntu 24.04 and macOS 15 first-class CI; Windows best-effort

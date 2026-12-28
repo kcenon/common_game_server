@@ -6,170 +6,50 @@ This document provides a comprehensive reference for the public API of
 `common_game_server`. For a 1-page cheat sheet, see [`API_QUICK_REFERENCE.md`](API_QUICK_REFERENCE.md).
 For auto-generated, code-driven docs, see the Doxygen output.
 
-> **Stability**: Pre-1.0 (v0.1.0). API may change between minor versions.
+> **Stability**: v2.0.0 (SemVer 2.0.0; built on kcenon 2.0.0).
 > See [`../VERSIONING.md`](../VERSIONING.md).
 
 ## Namespaces
 
 | Namespace | Purpose | Header |
 |-----------|---------|--------|
-| `cgs::core` | Result, error codes, common types | `<cgs/core/...>` |
-| `cgs::foundation` | Foundation adapter interfaces | `<cgs/foundation/...>` |
-| `cgs::ecs` | Entity-Component System | `<cgs/ecs/...>` |
-| `cgs::game` | Game logic systems | `<cgs/game/...>` |
-| `cgs::plugin` | Plugin interfaces | `<cgs/plugin/...>` |
-| `cgs::service` | Service types and configs | `<cgs/service/...>` |
+| `cgs::foundation` | `GameResult<T>`, negative `ErrorCode`, 7 kcenon 2.0.0 adapters | `<cgs/foundation/...>` |
+| `cgs::ecs` | Entity-Component System (`EntityManager`, `ComponentStorage`, `SystemScheduler`, `Query`) | `<cgs/ecs/...>` |
+| `cgs::game` | Game logic systems (Object, Combat, World, AI, Quest, Inventory) | `<cgs/game/...>` |
+| `cgs::plugin` | `IPlugin`, `PluginManager`, `EventBus`, hot reload | `<cgs/plugin/...>` |
+| `cgs::service` | Microservices, `ServiceRpcServer`/`ServiceRpcClient`, `GatewayNetworkRuntime`, `HealthServer` | `<cgs/service/...>` |
 
-## `cgs::core`
+## `cgs::foundation` Error Model
 
-### `Result<T, E>`
+### `GameResult<T>` & `ErrorCode`
 
-Monadic error handling type. Inherits semantics from `kcenon::common::Result<T>`.
-
-```cpp
-template<typename T, typename E = error_code>
-class Result {
-public:
-    // Construction
-    Result(T value);                       // success
-    Result(error<E> err);                  // error
-
-    // Inspection
-    bool has_value() const;
-    explicit operator bool() const;        // == has_value()
-    const T& value() const&;
-    T value() &&;
-    const E& error() const&;
-
-    // Monadic combinators
-    template<typename F> auto and_then(F&& f);
-    template<typename F> auto or_else(F&& f);
-    template<typename F> auto map(F&& f);
-    template<typename F> auto map_err(F&& f);
-};
-
-template<typename E = error_code>
-using VoidResult = Result<std::monostate, E>;
-```
-
-### `error_code` enum
-
-Centralized error code registry. See [`advanced/ERROR_CODES.md`](advanced/ERROR_CODES.md)
-(when available) for the full table.
+`GameResult<T>` is a direct alias for `kcenon::common::Result<T>` (and
+`GameResult<void>` aliases `kcenon::common::VoidResult`). All CGS errors use
+categorized negative 100-code blocks in `[-2599, -1000]` backed by
+`cgs_error_category` (`include/cgs/foundation/error_code.hpp`).
 
 ```cpp
-enum class error_code : int32_t {
-    ok = 0,
-    unknown = -1,
-    invalid_argument = -2,
-    not_found = -3,
-    permission_denied = -4,
-    resource_exhausted = -5,
-    timeout = -6,
-    canceled = -7,
-    network_error = -100,
-    database_error = -200,
-    plugin_load_failed = -300,
-    // ... see error_codes.hpp
-};
+using cgs::foundation::ErrorCode;
+using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
+
+GameResult<int> parsePort(int value) {
+    if (value <= 0 || value > 65535) {
+        return GameResult<int>::err(makeError(ErrorCode::InvalidArgument, "port out of range"));
+    }
+    return GameResult<int>::ok(value);
+}
 ```
 
-## `cgs::foundation`
+### Key Foundation Facades
 
-### `IGameLogger`
-
-```cpp
-class IGameLogger {
-public:
-    virtual ~IGameLogger() = default;
-
-    virtual void trace(std::string_view msg) = 0;
-    virtual void debug(std::string_view msg) = 0;
-    virtual void info(std::string_view msg) = 0;
-    virtual void warn(std::string_view msg) = 0;
-    virtual void error(std::string_view msg) = 0;
-
-    template<typename... Args>
-    void info(fmt::format_string<Args...> fmt, Args&&... args);
-
-    virtual IGameLogger& with_correlation(std::string_view id) = 0;
-};
-```
-
-### `IGameNetwork`
-
-```cpp
-class IGameNetwork {
-public:
-    virtual ~IGameNetwork() = default;
-
-    virtual Result<void> listen(uint16_t port) = 0;
-    virtual Result<void> stop() = 0;
-    virtual Result<connection_id> connect(std::string_view host, uint16_t port) = 0;
-    virtual Result<size_t> send(connection_id id, std::span<const std::byte> data) = 0;
-    virtual void on_message(message_handler handler) = 0;
-    virtual void on_disconnect(disconnect_handler handler) = 0;
-};
-```
-
-### `IGameDatabase`
-
-```cpp
-class IGameDatabase {
-public:
-    virtual ~IGameDatabase() = default;
-
-    virtual Result<query_handle> prepare(std::string_view sql) = 0;
-    virtual Result<rowset> execute(query_handle q, parameter_list params = {}) = 0;
-    virtual Result<void> begin_transaction() = 0;
-    virtual Result<void> commit() = 0;
-    virtual Result<void> rollback() = 0;
-};
-```
-
-### `IGameThreadPool`
-
-```cpp
-class IGameThreadPool {
-public:
-    virtual ~IGameThreadPool() = default;
-
-    template<typename F>
-    auto submit(F&& f) -> std::future<std::invoke_result_t<F>>;
-
-    virtual size_t worker_count() const = 0;
-    virtual void wait_all() = 0;
-};
-```
-
-### `IGameMonitor`
-
-```cpp
-class IGameMonitor {
-public:
-    virtual counter_handle counter(std::string_view name) = 0;
-    virtual gauge_handle gauge(std::string_view name) = 0;
-    virtual histogram_handle histogram(std::string_view name) = 0;
-};
-```
-
-### `GameFoundation`
-
-Facade combining all foundation adapters.
-
-```cpp
-class GameFoundation {
-public:
-    static GameFoundation create_default();
-    static GameFoundation from_config(std::string_view yaml_path);
-
-    IGameLogger& logger();
-    IGameNetwork& network();
-    IGameDatabase& database();
-    IGameThreadPool& thread_pool();
-    IGameMonitor& monitor();
-};
-```
+- **`GameLogger`** (`<cgs/foundation/game_logger.hpp>`): `kcenon::logger::logger`, `json_formatter`, `CorrelationScope` (`otel_context_storage`), crash-safe `signal_manager`.
+- **`GameNetworkManager`** (`<cgs/foundation/game_network_manager.hpp>`): `Protocol::{TCP, UDP, WebSocket, QUIC, DTLS}`, `listen()`, `boundPort()`, `send()`, `broadcast()`, `setDefaultHandler()`, `setMaxPendingOutboundMessages()`, `flushPendingOutbound()`, 6-byte `NetworkMessage` framing.
+- **`GameDatabase`** (`<cgs/foundation/game_database.hpp>`): `DatabaseType::{PostgreSQL, SQLite}`, `connection_pool`, `PreparedStatement::compile(DatabaseType)` (`$1..$N` / `?`), RAII `Transaction`.
+- **`GameJobScheduler`** (`<cgs/foundation/game_job_scheduler.hpp>`): `typed_thread_pool`, `cancellation_token`, non-blocking DAG continuations.
+- **`GameMetrics`** (`<cgs/foundation/game_metrics.hpp>`): `performance_monitor`, `health_monitor`, `distributed_tracer` (`startSpan`, `startSpanFromTraceparent`, `endSpan`), `zipkin_exporter`, Prometheus `scrape()`.
+- **`GameSerializer`** (`<cgs/foundation/game_serializer.hpp>`): `value_container` MessagePack/JSON serialization, `container_schema`, `CGS_SERIALIZABLE`.
+- **`ServiceRpcServer` / `ServiceRpcClient`** (`<cgs/service/service_rpc.hpp>`): HTTP/2+TLS gRPC transport, health/reflection, `RoundRobin`/`PickFirst` LB, W3C `traceparent`, and exact CGS `ErrorCode` trailer restoration.
 
 ## `cgs::ecs`
 

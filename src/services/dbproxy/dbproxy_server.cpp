@@ -4,7 +4,7 @@
 #include "cgs/service/dbproxy_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/service/connection_pool_manager.hpp"
 #include "cgs/service/query_cache.hpp"
 
@@ -18,8 +18,8 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 using cgs::foundation::PreparedStatement;
 using cgs::foundation::QueryResult;
 
@@ -147,16 +147,16 @@ DBProxyServer& DBProxyServer::operator=(DBProxyServer&&) noexcept = default;
 GameResult<void> DBProxyServer::start() {
     if (impl_->running.load()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::AlreadyExists, "DBProxy already running"));
+            makeError(ErrorCode::AlreadyExists, "DBProxy already running"));
     }
 
     auto result = impl_->poolManager.start();
-    if (result.hasError()) {
+    if (result.is_err()) {
         return result;
     }
 
     impl_->running.store(true);
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ── stop() ──────────────────────────────────────────────────────────────────
@@ -178,7 +178,7 @@ bool DBProxyServer::isRunning() const noexcept {
 GameResult<QueryResult> DBProxyServer::query(std::string_view sql) {
     if (!impl_->running.load()) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
+            makeError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
     }
 
     impl_->totalQueryCount.fetch_add(1, std::memory_order_relaxed);
@@ -193,7 +193,7 @@ GameResult<QueryResult> DBProxyServer::query(std::string_view sql) {
 
     // Execute via pool manager (handles replica routing for SELECTs).
     auto result = impl_->poolManager.query(sql);
-    if (result.hasError()) {
+    if (result.is_err()) {
         return result;
     }
 
@@ -210,14 +210,14 @@ GameResult<QueryResult> DBProxyServer::query(std::string_view sql) {
 GameResult<uint64_t> DBProxyServer::execute(std::string_view sql) {
     if (!impl_->running.load()) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
+            makeError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
     }
 
     impl_->totalQueryCount.fetch_add(1, std::memory_order_relaxed);
 
     // Execute on primary.
     auto result = impl_->poolManager.execute(sql);
-    if (result.hasError()) {
+    if (result.is_err()) {
         return result;
     }
 
@@ -246,7 +246,7 @@ std::future<GameResult<QueryResult>> DBProxyServer::queryAsync(std::string_view 
 GameResult<QueryResult> DBProxyServer::query(const PreparedStatement& stmt) {
     if (!impl_->running.load()) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
+            makeError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
     }
 
     impl_->totalQueryCount.fetch_add(1, std::memory_order_relaxed);
@@ -264,7 +264,7 @@ GameResult<QueryResult> DBProxyServer::query(const PreparedStatement& stmt) {
 
     // Execute via pool manager.
     auto result = impl_->poolManager.query(stmt);
-    if (result.hasError()) {
+    if (result.is_err()) {
         return result;
     }
 
@@ -281,14 +281,14 @@ GameResult<QueryResult> DBProxyServer::query(const PreparedStatement& stmt) {
 GameResult<uint64_t> DBProxyServer::execute(const PreparedStatement& stmt) {
     if (!impl_->running.load()) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
+            makeError(ErrorCode::DBProxyNotStarted, "DBProxy not started"));
     }
 
     impl_->totalQueryCount.fetch_add(1, std::memory_order_relaxed);
 
     // Execute on primary via pool manager.
     auto result = impl_->poolManager.execute(stmt);
-    if (result.hasError()) {
+    if (result.is_err()) {
         return result;
     }
 

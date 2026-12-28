@@ -1,10 +1,12 @@
 #pragma once
 
 /// @file event_bus.hpp
-/// @brief Type-safe event bus for plugin-to-plugin communication.
+/// @brief Type-safe event bus for plugin-to-plugin communication backed by
+///        kcenon::common::simple_event_bus.
 ///
 /// Provides synchronous and deferred event publishing with priority
-/// ordering and automatic subscription management.
+/// ordering, automatic subscription management, and interoperability with
+/// kcenon::common::simple_event_bus.
 ///
 /// @see SRS-PLG-003
 /// @see SDS-MOD-017
@@ -13,6 +15,8 @@
 #include <any>
 #include <cstdint>
 #include <functional>
+#include <kcenon/common/patterns/event_bus.h>
+#include <memory>
 #include <mutex>
 #include <typeindex>
 #include <unordered_map>
@@ -25,33 +29,13 @@ using SubscriptionId = uint64_t;
 
 /// Type-safe event bus supporting synchronous and deferred delivery.
 ///
-/// Events are dispatched to handlers registered for the concrete event
-/// type. Handlers are invoked in priority order (lower value = higher
-/// priority). Within the same priority, handlers are called in
-/// subscription order.
-///
-/// Usage:
-/// @code
-///   EventBus bus;
-///
-///   // Subscribe with priority (default = 0).
-///   auto id = bus.Subscribe<MyEvent>([](const MyEvent& e) {
-///       // handle event
-///   });
-///
-///   // Synchronous publish — handlers called immediately.
-///   bus.Publish(MyEvent{42});
-///
-///   // Deferred publish — queued for later.
-///   bus.PublishDeferred(MyEvent{99});
-///   bus.ProcessDeferred();  // Flush the queue.
-///
-///   // Unsubscribe when done.
-///   bus.Unsubscribe(id);
-/// @endcode
+/// Handlers are invoked in priority order (lower value = higher priority).
+/// Within the same priority, handlers are called in subscription order.
+/// Synchronous publications are also forwarded to an internal
+/// kcenon::common::simple_event_bus for ecosystem listeners.
 class EventBus {
 public:
-    EventBus() = default;
+    EventBus() : commonBus_(std::make_unique<kcenon::common::simple_event_bus>()) {}
     ~EventBus() = default;
 
     EventBus(const EventBus&) = delete;
@@ -63,6 +47,10 @@ public:
         subscriptionTypes_ = std::move(other.subscriptionTypes_);
         deferredQueue_ = std::move(other.deferredQueue_);
         nextId_ = other.nextId_;
+        commonBus_ = std::move(other.commonBus_);
+        if (!commonBus_) {
+            commonBus_ = std::make_unique<kcenon::common::simple_event_bus>();
+        }
     }
 
     EventBus& operator=(EventBus&& other) noexcept {
@@ -72,8 +60,21 @@ public:
             subscriptionTypes_ = std::move(other.subscriptionTypes_);
             deferredQueue_ = std::move(other.deferredQueue_);
             nextId_ = other.nextId_;
+            commonBus_ = std::move(other.commonBus_);
+            if (!commonBus_) {
+                commonBus_ = std::make_unique<kcenon::common::simple_event_bus>();
+            }
         }
         return *this;
+    }
+
+    // -- Underlying kcenon::common event bus ----------------------------------
+
+    /// Access the underlying kcenon::common::simple_event_bus bridged by Publish().
+    [[nodiscard]] kcenon::common::simple_event_bus& CommonBus() noexcept { return *commonBus_; }
+
+    [[nodiscard]] const kcenon::common::simple_event_bus& CommonBus() const noexcept {
+        return *commonBus_;
     }
 
     // -- Subscribe ------------------------------------------------------------
@@ -102,7 +103,6 @@ public:
         handlers.push_back(std::move(entry));
         sortHandlers(handlers);
 
-        // Track type for type-erased unsubscribe.
         subscriptionTypes_.insert_or_assign(id, typeIdx);
 
         return id;
@@ -111,8 +111,6 @@ public:
     // -- Unsubscribe ----------------------------------------------------------
 
     /// Remove a subscription by ID.
-    ///
-    /// Safe to call with an already-removed or invalid ID (no-op).
     void Unsubscribe(SubscriptionId id) {
         std::lock_guard lock(mutex_);
         unsubscribeInternal(id);
@@ -127,44 +125,43 @@ public:
 
     // -- Synchronous publish --------------------------------------------------
 
-    /// Publish an event synchronously.
-    ///
-    /// All registered handlers for type E are called immediately,
-    /// in priority order, on the calling thread.
+    /// Publish an event synchronously to priority-ordered handlers and the bridged
+    /// kcenon::common::simple_event_bus.
     template <typename E>
     void Publish(const E& event) {
         std::vector<HandlerEntry> snapshot;
         {
             std::lock_guard lock(mutex_);
             auto it = handlers_.find(std::type_index(typeid(E)));
-            if (it == handlers_.end()) {
-                return;
+            if (it != handlers_.end()) {
+                snapshot = it->second;
             }
-            snapshot = it->second;
         }
 
-        std::any wrapped = event;
-        for (const auto& entry : snapshot) {
-            entry.handler(wrapped);
+        if (!snapshot.empty()) {
+            std::any wrapped = event;
+            for (const auto& entry : snapshot) {
+                entry.handler(wrapped);
+            }
+        }
+
+        if constexpr (kcenon::common::concepts::EventType<E>) {
+            if (commonBus_) {
+                commonBus_->publish(event);
+            }
         }
     }
 
     // -- Deferred publish -----------------------------------------------------
 
-    /// Queue an event for deferred processing.
-    ///
-    /// The event is copied and stored. Call ProcessDeferred() to
-    /// dispatch all queued events (typically at frame boundaries).
+    /// Queue an event for deferred processing at frame boundaries.
     template <typename E>
     void PublishDeferred(E event) {
         std::lock_guard lock(mutex_);
         deferredQueue_.push_back([this, evt = std::move(event)]() { Publish(evt); });
     }
 
-    /// Flush the deferred event queue.
-    ///
-    /// Dispatches all queued events in FIFO order. New events published
-    /// during processing are NOT included in this cycle.
+    /// Flush the deferred event queue in FIFO order.
     void ProcessDeferred() {
         std::vector<std::function<void()>> queue;
         {
@@ -179,7 +176,6 @@ public:
 
     // -- Queries --------------------------------------------------------------
 
-    /// Get the total number of active subscriptions across all event types.
     [[nodiscard]] std::size_t HandlerCount() const {
         std::lock_guard lock(mutex_);
         std::size_t count = 0;
@@ -189,7 +185,6 @@ public:
         return count;
     }
 
-    /// Get the number of handlers for a specific event type.
     template <typename E>
     [[nodiscard]] std::size_t HandlerCountFor() const {
         std::lock_guard lock(mutex_);
@@ -200,22 +195,18 @@ public:
         return it->second.size();
     }
 
-    /// Get the number of events waiting in the deferred queue.
     [[nodiscard]] std::size_t DeferredCount() const {
         std::lock_guard lock(mutex_);
         return deferredQueue_.size();
     }
 
 private:
-    /// A type-erased handler with priority and ID.
     struct HandlerEntry {
         SubscriptionId id = 0;
         int32_t priority = 0;
         std::function<void(const std::any&)> handler;
     };
 
-    /// Sort handlers by priority (ascending), stable to preserve
-    /// insertion order within the same priority level.
     static void sortHandlers(std::vector<HandlerEntry>& handlers) {
         std::stable_sort(
             handlers.begin(), handlers.end(), [](const HandlerEntry& a, const HandlerEntry& b) {
@@ -223,7 +214,6 @@ private:
             });
     }
 
-    /// Internal unsubscribe without locking (caller must hold mutex_).
     void unsubscribeInternal(SubscriptionId id) {
         auto typeIt = subscriptionTypes_.find(id);
         if (typeIt == subscriptionTypes_.end()) {
@@ -246,19 +236,11 @@ private:
         subscriptionTypes_.erase(typeIt);
     }
 
-    /// Handler table: type_index → sorted handler list.
     std::unordered_map<std::type_index, std::vector<HandlerEntry>> handlers_;
-
-    /// Reverse lookup: subscription ID → type_index.
     std::unordered_map<SubscriptionId, std::type_index> subscriptionTypes_;
-
-    /// Queue of deferred event dispatches.
     std::vector<std::function<void()>> deferredQueue_;
-
-    /// Next subscription ID.
     SubscriptionId nextId_ = 1;
-
-    /// Mutex for thread safety.
+    std::unique_ptr<kcenon::common::simple_event_bus> commonBus_;
     mutable std::mutex mutex_;
 };
 

@@ -1,11 +1,12 @@
 /// @file lobby_server_test.cpp
 /// @brief Unit tests for LobbyServer (orchestration, party queuing, ELO).
 
-#include <gtest/gtest.h>
+#include "cgs/service/lobby_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/service/lobby_server.hpp"
 #include "cgs/service/lobby_types.hpp"
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::ErrorCode;
@@ -43,14 +44,14 @@ protected:
 TEST_F(LobbyServerTest, StartSucceeds) {
     LobbyServer lobby(config_);
     auto result = lobby.start();
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_TRUE(lobby.isRunning());
 }
 
 TEST_F(LobbyServerTest, DoubleStartFails) {
     auto result = lobby_->start();
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::LobbyAlreadyStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::LobbyAlreadyStarted);
 }
 
 TEST_F(LobbyServerTest, StopAndRestart) {
@@ -58,7 +59,7 @@ TEST_F(LobbyServerTest, StopAndRestart) {
     EXPECT_FALSE(lobby_->isRunning());
 
     auto result = lobby_->start();
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_TRUE(lobby_->isRunning());
 }
 
@@ -66,21 +67,21 @@ TEST_F(LobbyServerTest, StopAndRestart) {
 
 TEST_F(LobbyServerTest, EnqueuePlayerSucceeds) {
     auto result = lobby_->enqueuePlayer(1, makeRating(1500));
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_TRUE(lobby_->isPlayerQueued(1));
 }
 
 TEST_F(LobbyServerTest, EnqueuePlayerNotStartedFails) {
     LobbyServer lobby(config_);
     auto result = lobby.enqueuePlayer(1, makeRating(1500));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::LobbyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::LobbyNotStarted);
 }
 
 TEST_F(LobbyServerTest, EnqueueDuplicatePlayerFails) {
     (void)lobby_->enqueuePlayer(1, makeRating(1500));
     auto result = lobby_->enqueuePlayer(1, makeRating(1500));
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST_F(LobbyServerTest, DequeuePlayerSucceeds) {
@@ -97,29 +98,28 @@ TEST_F(LobbyServerTest, DequeueNonexistentReturnsFalse) {
 
 TEST_F(LobbyServerTest, CreatePartySucceeds) {
     auto result = lobby_->createParty(1, "Alice", makeRating(1500));
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_GT(result.value(), 0u);
 }
 
 TEST_F(LobbyServerTest, CreatePartyNotStartedFails) {
     LobbyServer lobby(config_);
     auto result = lobby.createParty(1, "Alice", makeRating(1500));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::LobbyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::LobbyNotStarted);
 }
 
 TEST_F(LobbyServerTest, AddAndRemovePartyMember) {
     auto partyId = lobby_->createParty(1, "Alice", makeRating(1500));
-    auto result = lobby_->addPartyMember(
-        partyId.value(), 2, "Bob", makeRating(1600));
-    EXPECT_TRUE(result.hasValue());
+    auto result = lobby_->addPartyMember(partyId.value(), 2, "Bob", makeRating(1600));
+    EXPECT_TRUE(result.is_ok());
 
     auto party = lobby_->getParty(partyId.value());
     ASSERT_TRUE(party.has_value());
     EXPECT_EQ(party->members.size(), 2u);
 
     result = lobby_->removePartyMember(partyId.value(), 2);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
 
     party = lobby_->getParty(partyId.value());
     EXPECT_EQ(party->members.size(), 1u);
@@ -128,7 +128,7 @@ TEST_F(LobbyServerTest, AddAndRemovePartyMember) {
 TEST_F(LobbyServerTest, DisbandPartySucceeds) {
     auto partyId = lobby_->createParty(1, "Alice", makeRating(1500));
     auto result = lobby_->disbandParty(partyId.value(), 1);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_FALSE(lobby_->getParty(partyId.value()).has_value());
 }
 
@@ -137,7 +137,7 @@ TEST_F(LobbyServerTest, PromotePartyLeader) {
     (void)lobby_->addPartyMember(partyId.value(), 2, "Bob", makeRating(1500));
 
     auto result = lobby_->promotePartyLeader(partyId.value(), 1, 2);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
 
     auto party = lobby_->getParty(partyId.value());
     EXPECT_EQ(party->leaderId, 2u);
@@ -157,7 +157,7 @@ TEST_F(LobbyServerTest, EnqueuePartySucceeds) {
     (void)lobby_->addPartyMember(partyId.value(), 2, "Bob", makeRating(1600));
 
     auto result = lobby_->enqueueParty(partyId.value());
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_TRUE(lobby_->isPlayerQueued(1));
     EXPECT_TRUE(lobby_->isPlayerQueued(2));
 }
@@ -165,13 +165,13 @@ TEST_F(LobbyServerTest, EnqueuePartySucceeds) {
 TEST_F(LobbyServerTest, EnqueuePartyNotStartedFails) {
     LobbyServer lobby(config_);
     auto result = lobby.enqueueParty(999);
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST_F(LobbyServerTest, EnqueuePartyNotFoundFails) {
     auto result = lobby_->enqueueParty(999);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyNotFound);
 }
 
 TEST_F(LobbyServerTest, DequeuePartySucceeds) {
@@ -180,15 +180,15 @@ TEST_F(LobbyServerTest, DequeuePartySucceeds) {
     (void)lobby_->enqueueParty(partyId.value());
 
     auto result = lobby_->dequeueParty(partyId.value());
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_FALSE(lobby_->isPlayerQueued(1));
     EXPECT_FALSE(lobby_->isPlayerQueued(2));
 }
 
 TEST_F(LobbyServerTest, DequeuePartyNotFoundFails) {
     auto result = lobby_->dequeueParty(999);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyNotFound);
 }
 
 // -- Match processing ---------------------------------------------------------
@@ -239,7 +239,7 @@ TEST_F(LobbyServerTest, UpdateRatingsUpsetLargerSwing) {
     LobbyServer::updateRatings(underdog, favorite);
 
     int32_t underdogGain = underdog.mmr - 1400;
-    EXPECT_GT(underdogGain, 16); // Upset win yields larger gain.
+    EXPECT_GT(underdogGain, 16);  // Upset win yields larger gain.
 }
 
 TEST_F(LobbyServerTest, UpdateRatingsConservation) {

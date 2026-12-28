@@ -7,7 +7,7 @@
 #include "cgs/service/auth_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/service/input_validator.hpp"
 #include "cgs/service/password_hasher.hpp"
 #include "cgs/service/rate_limiter.hpp"
@@ -18,12 +18,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <kcenon/logger/security/audit_logger.h>
 #include <string>
 
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
+using cgs::foundation::makeError;
 
 // -- Construction / destruction -----------------------------------------------
 
@@ -54,14 +55,14 @@ cgs::foundation::GameResult<UserRecord> AuthServer::registerUser(
     if (!isValidUsername(credentials.username)) {
         auto result = InputValidator::validateUsername(credentials.username);
         return cgs::foundation::GameResult<UserRecord>::err(
-            GameError(ErrorCode::InvalidUsername, result.message));
+            makeError(ErrorCode::InvalidUsername, result.message));
     }
 
     // Validate email format.
     if (!isValidEmail(credentials.email)) {
         auto result = InputValidator::validateEmail(credentials.email);
         return cgs::foundation::GameResult<UserRecord>::err(
-            GameError(ErrorCode::InvalidEmail, result.message));
+            makeError(ErrorCode::InvalidEmail, result.message));
     }
 
     // Validate password strength.
@@ -69,19 +70,19 @@ cgs::foundation::GameResult<UserRecord> AuthServer::registerUser(
         auto result =
             InputValidator::validatePassword(credentials.password, config_.minPasswordLength);
         return cgs::foundation::GameResult<UserRecord>::err(
-            GameError(ErrorCode::WeakPassword, result.message));
+            makeError(ErrorCode::WeakPassword, result.message));
     }
 
     // Check for duplicate username.
     if (userRepo_->findByUsername(credentials.username).has_value()) {
         return cgs::foundation::GameResult<UserRecord>::err(
-            GameError(ErrorCode::UserAlreadyExists, "username already taken"));
+            makeError(ErrorCode::UserAlreadyExists, "username already taken"));
     }
 
     // Check for duplicate email.
     if (userRepo_->findByEmail(credentials.email).has_value()) {
         return cgs::foundation::GameResult<UserRecord>::err(
-            GameError(ErrorCode::UserAlreadyExists, "email already registered"));
+            makeError(ErrorCode::UserAlreadyExists, "email already registered"));
     }
 
     // Hash password.
@@ -109,29 +110,45 @@ cgs::foundation::GameResult<TokenPair> AuthServer::login(std::string_view userna
                                                          const std::string& clientIp) {
     // Rate limit check.
     if (!rateLimiter_->allow(clientIp)) {
+        kcenon::logger::security::audit_logger::log_audit_event(
+            kcenon::logger::security::audit_logger::audit_event::authentication_failure,
+            "rate limit exceeded",
+            {{"client_ip", clientIp}});
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::RateLimitExceeded, "too many login attempts, try again later"));
+            makeError(ErrorCode::RateLimitExceeded, "too many login attempts, try again later"));
     }
 
     // Find user.
     auto userOpt = userRepo_->findByUsername(username);
     if (!userOpt.has_value()) {
+        kcenon::logger::security::audit_logger::log_audit_event(
+            kcenon::logger::security::audit_logger::audit_event::authentication_failure,
+            "unknown username",
+            {{"client_ip", clientIp}});
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::InvalidCredentials, "invalid username or password"));
+            makeError(ErrorCode::InvalidCredentials, "invalid username or password"));
     }
 
     auto& user = *userOpt;
 
     // Check account status.
     if (user.status != UserStatus::Active) {
+        kcenon::logger::security::audit_logger::log_audit_event(
+            kcenon::logger::security::audit_logger::audit_event::authentication_failure,
+            "inactive account",
+            {{"user_id", std::to_string(user.id)}, {"client_ip", clientIp}});
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::AuthenticationFailed, "account is not active"));
+            makeError(ErrorCode::AuthenticationFailed, "account is not active"));
     }
 
     // Verify password.
     if (!passwordHasher_->verify(password, user.passwordHash, user.salt)) {
+        kcenon::logger::security::audit_logger::log_audit_event(
+            kcenon::logger::security::audit_logger::audit_event::authentication_failure,
+            "invalid password",
+            {{"user_id", std::to_string(user.id)}, {"client_ip", clientIp}});
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::InvalidCredentials, "invalid username or password"));
+            makeError(ErrorCode::InvalidCredentials, "invalid username or password"));
     }
 
     // Build claims.
@@ -155,6 +172,11 @@ cgs::foundation::GameResult<TokenPair> AuthServer::login(std::string_view userna
     // Reset rate limiter on successful login.
     rateLimiter_->reset(clientIp);
 
+    kcenon::logger::security::audit_logger::log_audit_event(
+        kcenon::logger::security::audit_logger::audit_event::authentication_success,
+        "user authenticated",
+        {{"user_id", std::to_string(user.id)}, {"client_ip", clientIp}});
+
     TokenPair pair;
     pair.accessToken = std::move(accessToken);
     pair.refreshToken = std::move(refreshTokenStr);
@@ -170,7 +192,7 @@ cgs::foundation::GameResult<TokenPair> AuthServer::refreshToken(std::string_view
     auto recordOpt = tokenStore_->find(refreshToken);
     if (!recordOpt.has_value()) {
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::InvalidToken, "refresh token not found"));
+            makeError(ErrorCode::InvalidToken, "refresh token not found"));
     }
 
     auto& record = *recordOpt;
@@ -178,20 +200,20 @@ cgs::foundation::GameResult<TokenPair> AuthServer::refreshToken(std::string_view
     // Check revocation.
     if (record.revoked) {
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::TokenRevoked, "refresh token has been revoked"));
+            makeError(ErrorCode::TokenRevoked, "refresh token has been revoked"));
     }
 
     // Check expiry.
     if (std::chrono::system_clock::now() > record.expiresAt) {
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::RefreshTokenExpired, "refresh token has expired"));
+            makeError(ErrorCode::RefreshTokenExpired, "refresh token has expired"));
     }
 
     // Find the user.
     auto userOpt = userRepo_->findById(record.userId);
     if (!userOpt.has_value()) {
         return cgs::foundation::GameResult<TokenPair>::err(
-            GameError(ErrorCode::AuthenticationFailed, "user not found for refresh token"));
+            makeError(ErrorCode::AuthenticationFailed, "user not found for refresh token"));
     }
 
     auto& user = *userOpt;
@@ -231,12 +253,12 @@ cgs::foundation::GameResult<void> AuthServer::logout(std::string_view refreshTok
     auto recordOpt = tokenStore_->find(refreshToken);
     if (!recordOpt.has_value()) {
         return cgs::foundation::GameResult<void>::err(
-            GameError(ErrorCode::InvalidToken, "refresh token not found"));
+            makeError(ErrorCode::InvalidToken, "refresh token not found"));
     }
 
     // Revoke ALL refresh tokens belonging to this user (all-device logout).
     tokenStore_->revokeAllForUser(recordOpt->userId);
-    return cgs::foundation::GameResult<void>::ok();
+    return cgs::foundation::GameResult<void>::ok(std::monostate{});
 }
 
 // -- Token validation ---------------------------------------------------------
@@ -259,7 +281,7 @@ cgs::foundation::GameResult<void> AuthServer::revokeAccessToken(std::string_view
             auto pos = accessToken.find('.', start);
             if (pos == std::string_view::npos) {
                 return cgs::foundation::GameResult<void>::err(
-                    GameError(ErrorCode::InvalidToken, "malformed JWT: expected 3 parts"));
+                    makeError(ErrorCode::InvalidToken, "malformed JWT: expected 3 parts"));
             }
             parts.emplace_back(accessToken.substr(start, pos - start));
             start = pos + 1;
@@ -269,14 +291,14 @@ cgs::foundation::GameResult<void> AuthServer::revokeAccessToken(std::string_view
 
     // Validate the token first (this also checks signature and expiry).
     auto result = tokenProvider_->validateAccessToken(accessToken);
-    if (result.hasError()) {
+    if (result.is_err()) {
         // If the token is already expired, that's fine — no need to blacklist.
-        if (result.error().code() == ErrorCode::TokenExpired) {
-            return cgs::foundation::GameResult<void>::ok();
+        if (cgs::foundation::errorCode(result.error()) == ErrorCode::TokenExpired) {
+            return cgs::foundation::GameResult<void>::ok(std::monostate{});
         }
         // If already revoked, also fine.
-        if (result.error().code() == ErrorCode::TokenRevoked) {
-            return cgs::foundation::GameResult<void>::ok();
+        if (cgs::foundation::errorCode(result.error()) == ErrorCode::TokenRevoked) {
+            return cgs::foundation::GameResult<void>::ok(std::monostate{});
         }
         return cgs::foundation::GameResult<void>::err(result.error());
     }
@@ -284,11 +306,11 @@ cgs::foundation::GameResult<void> AuthServer::revokeAccessToken(std::string_view
     auto& claims = result.value();
     if (claims.jti.empty()) {
         return cgs::foundation::GameResult<void>::err(
-            GameError(ErrorCode::InvalidToken, "token has no jti claim for revocation"));
+            makeError(ErrorCode::InvalidToken, "token has no jti claim for revocation"));
     }
 
     blacklist_->revoke(claims.jti, claims.expiresAt);
-    return cgs::foundation::GameResult<void>::ok();
+    return cgs::foundation::GameResult<void>::ok(std::monostate{});
 }
 
 // -- Blacklist maintenance ----------------------------------------------------

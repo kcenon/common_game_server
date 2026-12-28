@@ -1,11 +1,9 @@
 #pragma once
 
 /// @file game_logger.hpp
-/// @brief GameLogger wrapping kcenon logger_system for game-specific structured logging.
-///
-/// Provides category-based filtering, structured logging with context,
-/// and per-category runtime log level control. Part of the Logger System
-/// Adapter (SDS-MOD-003).
+/// @brief GameLogger backed by kcenon::logger 2.0.0 with category filtering,
+///        structured context, built-in JSON formatting, OTel correlation, and
+///        crash-safe flushing.
 
 #include "cgs/foundation/game_result.hpp"
 #include "cgs/foundation/types.hpp"
@@ -21,10 +19,6 @@
 namespace cgs::foundation {
 
 /// Log severity levels for the game framework.
-///
-/// Maps to kcenon::common::interfaces::log_level internally:
-///   Trace -> trace, Debug -> debug, Info -> info, Warning -> warning,
-///   Error -> error, Critical -> critical, Off -> off
 enum class LogLevel : uint8_t {
     Trace = 0,
     Debug = 1,
@@ -36,9 +30,6 @@ enum class LogLevel : uint8_t {
 };
 
 /// Game-specific log categories for structured filtering.
-///
-/// Each category can have its own minimum log level, enabling
-/// fine-grained control over logging verbosity per subsystem.
 enum class LogCategory : uint8_t {
     Core = 0,      ///< Core framework operations
     ECS = 1,       ///< Entity-Component-System
@@ -82,19 +73,33 @@ constexpr std::string_view logLevelName(LogLevel level) {
     return "UNKNOWN";
 }
 
+/// Generate a UUID v4 correlation identifier.
+[[nodiscard]] std::string generateCorrelationId();
+
+/// RAII scope guard that propagates a correlation / trace identifier across
+/// the current thread and kcenon::logger::otlp::otel_context_storage.
+class CorrelationScope {
+public:
+    explicit CorrelationScope(std::string correlationId);
+    CorrelationScope(std::string traceId, std::string spanId);
+    ~CorrelationScope();
+
+    CorrelationScope(const CorrelationScope&) = delete;
+    CorrelationScope& operator=(const CorrelationScope&) = delete;
+
+    /// Get the current thread's correlation ID (empty if none set).
+    [[nodiscard]] static const std::string& current();
+
+private:
+    std::string previous_;
+    bool hadOtelContext_ = false;
+    std::string previousTraceId_;
+    std::string previousSpanId_;
+    std::string previousTraceFlags_;
+    std::string previousTraceState_;
+};
+
 /// Structured context data attached to log entries.
-///
-/// Provides optional game-specific identifiers and arbitrary key-value pairs
-/// for rich, searchable log output.
-///
-/// Example:
-/// @code
-///   LogContext ctx;
-///   ctx.playerId = PlayerId(42);
-///   ctx.extra["damage"] = "150";
-///   logger.logWithContext(LogLevel::Debug, LogCategory::Combat,
-///                         "Damage applied", ctx);
-/// @endcode
 struct LogContext {
     std::optional<EntityId> entityId;
     std::optional<PlayerId> playerId;
@@ -103,53 +108,25 @@ struct LogContext {
     std::unordered_map<std::string, std::string> extra;
 };
 
-/// Game-specific logger wrapping kcenon's logging system.
+/// Game-specific logger wrapping kcenon::logger 2.0.0.
 ///
-/// Provides category-based filtering, structured logging with context,
-/// and per-category runtime log level control. Uses PIMPL to hide
-/// kcenon implementation details from the public API.
-///
-/// Default log levels per category:
-/// | Category | Default Level |
-/// |----------|---------------|
-/// | Core     | Info          |
-/// | ECS      | Debug         |
-/// | Network  | Info          |
-/// | Database | Info          |
-/// | Plugin   | Info          |
-/// | Combat   | Debug         |
-/// | World    | Info          |
-/// | AI       | Debug         |
-///
-/// Example:
-/// @code
-///   GameLogger logger;
-///   logger.log(LogLevel::Info, LogCategory::Core, "Server starting");
-///
-///   LogContext ctx;
-///   ctx.playerId = PlayerId(42);
-///   logger.logWithContext(LogLevel::Debug, LogCategory::Combat,
-///                         "Damage calculated", ctx);
-///
-///   logger.setCategoryLevel(LogCategory::AI, LogLevel::Trace);
-/// @endcode
+/// Always provides a real kcenon::logger::logger backend (which directly
+/// implements kcenon::common::interfaces::ILogger) when no external logger is
+/// registered in GlobalLoggerRegistry (eliminating silent NullLogger drops).
 class GameLogger {
 public:
     GameLogger();
     ~GameLogger();
 
-    // Non-copyable, movable.
     GameLogger(const GameLogger&) = delete;
     GameLogger& operator=(const GameLogger&) = delete;
     GameLogger(GameLogger&&) noexcept;
     GameLogger& operator=(GameLogger&&) noexcept;
 
     /// Log a message under the given category.
-    /// No-op if the level is below the category's minimum level.
     void log(LogLevel level, LogCategory cat, std::string_view msg);
 
     /// Log a message with structured context data.
-    /// Context fields are appended as key-value pairs to the log message.
     void logWithContext(LogLevel level,
                         LogCategory cat,
                         std::string_view msg,
@@ -164,16 +141,18 @@ public:
     /// Check if logging is enabled for the given level and category.
     [[nodiscard]] bool isEnabled(LogLevel level, LogCategory cat) const;
 
-    /// Enable or disable JSON output mode (SRS-NFR-019).
-    ///
-    /// When enabled, log messages are formatted as single-line JSON objects
-    /// compatible with ELK/Grafana Loki ingestion.  The JSON formatter
-    /// automatically includes the current thread's correlation ID if set
-    /// via CorrelationScope.
+    /// Enable or disable JSON output mode (formatted by kcenon::logger::json_formatter).
     void setJsonMode(bool enabled);
 
     /// Check if JSON output mode is enabled.
     [[nodiscard]] bool isJsonMode() const;
+
+    /// Enable or disable crash-safe logger signal handling and emergency flush
+    /// backed by kcenon::logger::security::signal_manager.
+    void enableCrashSafeMode(bool enabled);
+
+    /// Check whether crash-safe logger mode is active.
+    [[nodiscard]] bool isCrashSafeMode() const;
 
     /// Flush all buffered log messages.
     GameResult<void> flush();
@@ -191,14 +170,6 @@ private:
 // ---------------------------------------------------------------------------
 // Convenience macros (must be outside namespace — macros are global)
 // ---------------------------------------------------------------------------
-
-/// @name CGS_LOG Macros
-/// @brief Zero-cost logging macros with compile-time and runtime level checks.
-///
-/// CGS_MIN_LOG_LEVEL can be defined before including this header to
-/// eliminate logging calls below the threshold at compile time.
-/// Values: 0=Trace, 1=Debug, 2=Info, 3=Warning, 4=Error, 5=Critical, 6=Off
-/// @{
 
 #ifndef CGS_MIN_LOG_LEVEL
 #define CGS_MIN_LOG_LEVEL 0
@@ -224,5 +195,3 @@ private:
 #define CGS_LOG_WARN(cat, msg) CGS_LOG(::cgs::foundation::LogLevel::Warning, (cat), (msg))
 
 #define CGS_LOG_ERROR(cat, msg) CGS_LOG(::cgs::foundation::LogLevel::Error, (cat), (msg))
-
-/// @}

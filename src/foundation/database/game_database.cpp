@@ -209,7 +209,7 @@ Transaction& Transaction::operator=(Transaction&& other) noexcept {
 GameResult<void> Transaction::commit() {
     if (!impl_ || !impl_->active) {
         return GameResult<void>::err(
-            GameError(ErrorCode::TransactionFailed, "transaction not active"));
+            makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
     auto result = impl_->manager->commit_transaction();
@@ -217,15 +217,15 @@ GameResult<void> Transaction::commit() {
 
     if (!result.is_ok()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::TransactionFailed, "commit failed: " + result.error().message));
+            makeError(ErrorCode::TransactionFailed, "commit failed: " + result.error().message));
     }
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<void> Transaction::rollback() {
     if (!impl_ || !impl_->active) {
         return GameResult<void>::err(
-            GameError(ErrorCode::TransactionFailed, "transaction not active"));
+            makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
     auto result = impl_->manager->rollback_transaction();
@@ -233,21 +233,21 @@ GameResult<void> Transaction::rollback() {
 
     if (!result.is_ok()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::TransactionFailed, "rollback failed: " + result.error().message));
+            makeError(ErrorCode::TransactionFailed, "rollback failed: " + result.error().message));
     }
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<QueryResult> Transaction::query(std::string_view sql) {
     if (!impl_ || !impl_->active) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::TransactionFailed, "transaction not active"));
+            makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
     auto result = impl_->manager->select_query_result(std::string(sql));
     if (!result.is_ok()) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::QueryFailed, result.error().message));
+            makeError(ErrorCode::QueryFailed, result.error().message));
     }
 
     return GameResult<QueryResult>::ok(convertResult(result.value()));
@@ -256,12 +256,12 @@ GameResult<QueryResult> Transaction::query(std::string_view sql) {
 GameResult<uint64_t> Transaction::execute(std::string_view sql) {
     if (!impl_ || !impl_->active) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::TransactionFailed, "transaction not active"));
+            makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
     auto result = impl_->manager->execute_query_result(std::string(sql));
     if (!result.is_ok()) {
-        return GameResult<uint64_t>::err(GameError(ErrorCode::QueryFailed, result.error().message));
+        return GameResult<uint64_t>::err(makeError(ErrorCode::QueryFailed, result.error().message));
     }
 
     // execute_query_result returns VoidResult; affected row count not directly
@@ -386,7 +386,7 @@ GameDatabase& GameDatabase::operator=(GameDatabase&& other) noexcept {
 
 GameResult<void> GameDatabase::connect(const DatabaseConfig& config) {
     if (impl_->connected.load()) {
-        return GameResult<void>::err(GameError(ErrorCode::AlreadyExists, "already connected"));
+        return GameResult<void>::err(makeError(ErrorCode::AlreadyExists, "already connected"));
     }
 
     impl_->config = config;
@@ -397,7 +397,7 @@ GameResult<void> GameDatabase::connect(const DatabaseConfig& config) {
         if (!conn.manager) {
             // Disconnect any connections we already made
             disconnect();
-            return GameResult<void>::err(GameError(ErrorCode::DatabaseError,
+            return GameResult<void>::err(makeError(ErrorCode::DatabaseError,
                                                    "failed to create connection " +
                                                        std::to_string(i + 1) + "/" +
                                                        std::to_string(config.minConnections)));
@@ -406,7 +406,7 @@ GameResult<void> GameDatabase::connect(const DatabaseConfig& config) {
     }
 
     impl_->connected.store(true);
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ---------------------------------------------------------------------------
@@ -440,13 +440,13 @@ bool GameDatabase::isConnected() const noexcept {
 GameResult<QueryResult> GameDatabase::query(std::string_view sql) {
     if (!impl_->connected.load()) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::NotConnected, "not connected to database"));
+            makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
     auto mgr = impl_->checkout();
     if (!mgr) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
+            makeError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
     }
 
     auto result = mgr->select_query_result(std::string(sql));
@@ -454,7 +454,7 @@ GameResult<QueryResult> GameDatabase::query(std::string_view sql) {
 
     if (!result.is_ok()) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::QueryFailed, result.error().message));
+            makeError(ErrorCode::QueryFailed, result.error().message));
     }
 
     return GameResult<QueryResult>::ok(convertResult(result.value()));
@@ -467,20 +467,20 @@ GameResult<QueryResult> GameDatabase::query(std::string_view sql) {
 GameResult<uint64_t> GameDatabase::execute(std::string_view sql) {
     if (!impl_->connected.load()) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::NotConnected, "not connected to database"));
+            makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
     auto mgr = impl_->checkout();
     if (!mgr) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
+            makeError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
     }
 
     auto result = mgr->execute_query_result(std::string(sql));
     impl_->checkin(mgr.get());
 
     if (!result.is_ok()) {
-        return GameResult<uint64_t>::err(GameError(ErrorCode::QueryFailed, result.error().message));
+        return GameResult<uint64_t>::err(makeError(ErrorCode::QueryFailed, result.error().message));
     }
 
     return GameResult<uint64_t>::ok(0);
@@ -504,7 +504,7 @@ std::future<GameResult<QueryResult>> GameDatabase::queryAsync(std::string_view s
 GameResult<PreparedStatement> GameDatabase::prepare(std::string_view sql) {
     if (!impl_->connected.load()) {
         return GameResult<PreparedStatement>::err(
-            GameError(ErrorCode::NotConnected, "not connected to database"));
+            makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
     return GameResult<PreparedStatement>::ok(PreparedStatement(std::string(sql)));
@@ -526,20 +526,20 @@ GameResult<QueryResult> GameDatabase::execute(const PreparedStatement& stmt) {
 GameResult<Transaction> GameDatabase::beginTransaction() {
     if (!impl_->connected.load()) {
         return GameResult<Transaction>::err(
-            GameError(ErrorCode::NotConnected, "not connected to database"));
+            makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
     auto mgr = impl_->checkout();
     if (!mgr) {
         return GameResult<Transaction>::err(
-            GameError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
+            makeError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
     }
 
     auto result = mgr->begin_transaction();
     if (!result.is_ok()) {
         impl_->checkin(mgr.get());
         return GameResult<Transaction>::err(
-            GameError(ErrorCode::TransactionFailed,
+            makeError(ErrorCode::TransactionFailed,
                       "failed to begin transaction: " + result.error().message));
     }
 

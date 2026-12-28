@@ -4,8 +4,6 @@
 ///
 /// @see SRS-SVC-001
 
-#include <gtest/gtest.h>
-
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/auth_types.hpp"
@@ -16,6 +14,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::ErrorCode;
@@ -38,8 +38,7 @@ protected:
         config.rateLimitMaxAttempts = 1000;
         config.rateLimitWindow = std::chrono::seconds{60};
 
-        server_ = std::make_unique<AuthServer>(
-            std::move(config), userRepo_, tokenStore_);
+        server_ = std::make_unique<AuthServer>(std::move(config), userRepo_, tokenStore_);
     }
 
     /// Register a user and return the record id.
@@ -47,8 +46,8 @@ protected:
                           const std::string& email,
                           const std::string& password) {
         auto result = server_->registerUser({username, email, password});
-        EXPECT_TRUE(result.hasValue());
-        return result.hasValue() ? result.value().id : 0;
+        EXPECT_TRUE(result.is_ok());
+        return result.is_ok() ? result.value().id : 0;
     }
 
     /// Login and return the full TokenPair.
@@ -56,8 +55,8 @@ protected:
                         const std::string& password,
                         const std::string& ip = "127.0.0.1") {
         auto result = server_->login(username, password, ip);
-        EXPECT_TRUE(result.hasValue());
-        return result.hasValue() ? std::move(result.value()) : TokenPair{};
+        EXPECT_TRUE(result.is_ok());
+        return result.is_ok() ? std::move(result.value()) : TokenPair{};
     }
 
     std::shared_ptr<InMemoryUserRepository> userRepo_;
@@ -77,26 +76,24 @@ TEST_F(AuthServerIntegrationTest, MultiDeviceLogoutRevokesAllSessions) {
     std::vector<TokenPair> sessions;
     sessions.reserve(kDevices);
     for (std::size_t i = 0; i < kDevices; ++i) {
-        sessions.push_back(
-            loginUser("alice", "AlicePass1!", "10.0.0." + std::to_string(i)));
+        sessions.push_back(loginUser("alice", "AlicePass1!", "10.0.0." + std::to_string(i)));
     }
 
     // All access tokens should be valid.
     for (const auto& s : sessions) {
         auto v = server_->validateToken(s.accessToken);
-        EXPECT_TRUE(v.hasValue()) << "session access token should be valid";
+        EXPECT_TRUE(v.is_ok()) << "session access token should be valid";
     }
 
     // Logout from the first device.
     auto logoutResult = server_->logout(sessions[0].refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 
     // ALL refresh tokens should be revoked (all-device logout).
     for (std::size_t i = 0; i < kDevices; ++i) {
         auto r = server_->refreshToken(sessions[i].refreshToken);
-        EXPECT_TRUE(r.hasError())
-            << "device " << i << " refresh token should be revoked";
-        EXPECT_EQ(r.error().code(), ErrorCode::TokenRevoked);
+        EXPECT_TRUE(r.is_err()) << "device " << i << " refresh token should be revoked";
+        EXPECT_EQ(cgs::foundation::errorCode(r.error()), ErrorCode::TokenRevoked);
     }
 }
 
@@ -115,19 +112,19 @@ TEST_F(AuthServerIntegrationTest, LogoutIsolationAcrossUsers) {
 
     // Alice logs out.
     auto logoutResult = server_->logout(aliceSession.refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 
     // Alice's token is revoked.
     auto aliceRefresh = server_->refreshToken(aliceSession.refreshToken);
-    EXPECT_TRUE(aliceRefresh.hasError());
-    EXPECT_EQ(aliceRefresh.error().code(), ErrorCode::TokenRevoked);
+    EXPECT_TRUE(aliceRefresh.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(aliceRefresh.error()), ErrorCode::TokenRevoked);
 
     // Bob and Carol remain unaffected.
     auto bobRefresh = server_->refreshToken(bobSession.refreshToken);
-    EXPECT_TRUE(bobRefresh.hasValue()) << "bob should not be affected";
+    EXPECT_TRUE(bobRefresh.is_ok()) << "bob should not be affected";
 
     auto carolRefresh = server_->refreshToken(carolSession.refreshToken);
-    EXPECT_TRUE(carolRefresh.hasValue()) << "carol should not be affected";
+    EXPECT_TRUE(carolRefresh.is_ok()) << "carol should not be affected";
 }
 
 // =============================================================================
@@ -144,42 +141,40 @@ TEST_F(AuthServerIntegrationTest, FullTokenLifecycle) {
 
     // 3. Refresh device1's token.
     auto refreshed = server_->refreshToken(device1.refreshToken);
-    ASSERT_TRUE(refreshed.hasValue());
+    ASSERT_TRUE(refreshed.is_ok());
 
     // 4. Old refresh token (device1) is rotated — can't reuse.
     auto reuse = server_->refreshToken(device1.refreshToken);
-    EXPECT_TRUE(reuse.hasError());
+    EXPECT_TRUE(reuse.is_err());
 
     // 5. New refreshed token and device2 are still valid.
     auto v1 = server_->validateToken(refreshed.value().accessToken);
     auto v2 = server_->validateToken(device2.accessToken);
-    EXPECT_TRUE(v1.hasValue());
-    EXPECT_TRUE(v2.hasValue());
+    EXPECT_TRUE(v1.is_ok());
+    EXPECT_TRUE(v2.is_ok());
 
     // 6. Revoke the new access token from device1.
-    auto revokeResult =
-        server_->revokeAccessToken(refreshed.value().accessToken);
-    ASSERT_TRUE(revokeResult.hasValue());
+    auto revokeResult = server_->revokeAccessToken(refreshed.value().accessToken);
+    ASSERT_TRUE(revokeResult.is_ok());
 
     // 7. Revoked access token fails validation.
-    auto revokedCheck =
-        server_->validateToken(refreshed.value().accessToken);
-    EXPECT_TRUE(revokedCheck.hasError());
-    EXPECT_EQ(revokedCheck.error().code(), ErrorCode::TokenRevoked);
+    auto revokedCheck = server_->validateToken(refreshed.value().accessToken);
+    EXPECT_TRUE(revokedCheck.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(revokedCheck.error()), ErrorCode::TokenRevoked);
 
     // 8. Device2's access token is still valid.
     auto v3 = server_->validateToken(device2.accessToken);
-    EXPECT_TRUE(v3.hasValue());
+    EXPECT_TRUE(v3.is_ok());
 
     // 9. Logout from device2 — all remaining sessions revoked.
     auto logoutResult = server_->logout(device2.refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 
     // 10. Neither device can refresh.
     auto r1 = server_->refreshToken(refreshed.value().refreshToken);
     auto r2 = server_->refreshToken(device2.refreshToken);
-    EXPECT_TRUE(r1.hasError());
-    EXPECT_TRUE(r2.hasError());
+    EXPECT_TRUE(r1.is_err());
+    EXPECT_TRUE(r2.is_err());
 }
 
 // =============================================================================
@@ -215,7 +210,7 @@ TEST_F(AuthServerIntegrationTest, ReLoginAfterLogout) {
 
     // Logout.
     auto logoutResult = server_->logout(firstSession.refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 
     // Re-login should succeed.
     auto secondSession = loginUser("eve", "EvePass12!", "10.0.0.2");
@@ -224,9 +219,9 @@ TEST_F(AuthServerIntegrationTest, ReLoginAfterLogout) {
 
     // New session tokens should work.
     auto v = server_->validateToken(secondSession.accessToken);
-    EXPECT_TRUE(v.hasValue());
+    EXPECT_TRUE(v.is_ok());
     EXPECT_EQ(v.value().username, "eve");
 
     auto r = server_->refreshToken(secondSession.refreshToken);
-    EXPECT_TRUE(r.hasValue());
+    EXPECT_TRUE(r.is_ok());
 }

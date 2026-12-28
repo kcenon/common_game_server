@@ -9,8 +9,8 @@
 #include "cgs/ecs/entity_manager.hpp"
 #include "cgs/ecs/system_scheduler.hpp"
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
 #include "cgs/foundation/game_metrics.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/game/ai_components.hpp"
 #include "cgs/game/ai_system.hpp"
 #include "cgs/game/combat_components.hpp"
@@ -33,8 +33,8 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 using cgs::foundation::PlayerId;
 
 // -- Impl --------------------------------------------------------------------
@@ -169,14 +169,14 @@ GameServer& GameServer::operator=(GameServer&&) noexcept = default;
 GameResult<void> GameServer::start() {
     if (impl_->gameLoop.isRunning()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::GameLoopAlreadyRunning, "game server is already running"));
+            makeError(ErrorCode::GameLoopAlreadyRunning, "game server is already running"));
     }
 
     impl_->registerStorages();
 
     if (!impl_->registerSystems()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::SystemSchedulerBuildFailed,
+            makeError(ErrorCode::SystemSchedulerBuildFailed,
                       "failed to build system scheduler: " + impl_->scheduler.GetLastError()));
     }
 
@@ -197,10 +197,10 @@ GameResult<void> GameServer::start() {
 
     if (!impl_->gameLoop.start()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::GameLoopAlreadyRunning, "failed to start game loop"));
+            makeError(ErrorCode::GameLoopAlreadyRunning, "failed to start game loop"));
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void GameServer::stop() {
@@ -215,7 +215,7 @@ bool GameServer::isRunning() const noexcept {
 
 GameResult<void> GameServer::tick() {
     if (impl_->gameLoop.isRunning()) {
-        return GameResult<void>::err(GameError(ErrorCode::GameLoopAlreadyRunning,
+        return GameResult<void>::err(makeError(ErrorCode::GameLoopAlreadyRunning,
                                                "cannot tick manually while game loop is running"));
     }
 
@@ -224,7 +224,7 @@ GameResult<void> GameServer::tick() {
         impl_->registerStorages();
         if (!impl_->registerSystems()) {
             return GameResult<void>::err(
-                GameError(ErrorCode::SystemSchedulerBuildFailed,
+                makeError(ErrorCode::SystemSchedulerBuildFailed,
                           "failed to build system scheduler: " + impl_->scheduler.GetLastError()));
         }
 
@@ -235,7 +235,7 @@ GameResult<void> GameServer::tick() {
     }
 
     (void)impl_->gameLoop.tick();
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Instance management ------------------------------------------------------
@@ -244,7 +244,7 @@ GameResult<uint32_t> GameServer::createInstance(uint32_t mapId, uint32_t maxPlay
     auto result =
         impl_->instanceManager.createInstance(mapId, cgs::game::MapType::OpenWorld, maxPlayers);
 
-    if (result.hasError()) {
+    if (result.is_err()) {
         return result;
     }
 
@@ -263,7 +263,7 @@ GameResult<uint32_t> GameServer::createInstance(uint32_t mapId, uint32_t maxPlay
 
 GameResult<void> GameServer::destroyInstance(uint32_t instanceId) {
     auto destroyResult = impl_->instanceManager.destroyInstance(instanceId);
-    if (destroyResult.hasError()) {
+    if (destroyResult.is_err()) {
         return destroyResult;
     }
 
@@ -274,7 +274,7 @@ GameResult<void> GameServer::destroyInstance(uint32_t instanceId) {
     }
     impl_->instanceEntities.erase(instanceId);
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 std::vector<uint32_t> GameServer::availableInstances(uint32_t mapId) const {
@@ -289,19 +289,19 @@ GameResult<cgs::ecs::Entity> GameServer::addPlayer(PlayerId playerId, uint32_t i
     // Check for duplicate player.
     if (impl_->playerSessions.contains(playerId)) {
         return GameResult<cgs::ecs::Entity>::err(
-            GameError(ErrorCode::PlayerAlreadyInWorld, "player is already in the world"));
+            makeError(ErrorCode::PlayerAlreadyInWorld, "player is already in the world"));
     }
 
     // Verify instance exists and can accept players.
     auto instanceInfo = impl_->instanceManager.getInstance(instanceId);
     if (!instanceInfo.has_value()) {
         return GameResult<cgs::ecs::Entity>::err(
-            GameError(ErrorCode::MapInstanceNotFound, "map instance not found"));
+            makeError(ErrorCode::MapInstanceNotFound, "map instance not found"));
     }
 
     if (!impl_->instanceManager.addPlayer(instanceId)) {
         return GameResult<cgs::ecs::Entity>::err(
-            GameError(ErrorCode::InstanceFull, "map instance is full or not active"));
+            makeError(ErrorCode::InstanceFull, "map instance is full or not active"));
     }
 
     // Find the map entity for this instance.
@@ -310,7 +310,7 @@ GameResult<cgs::ecs::Entity> GameServer::addPlayer(PlayerId playerId, uint32_t i
         // Rollback the addPlayer counter.
         (void)impl_->instanceManager.removePlayer(instanceId);
         return GameResult<cgs::ecs::Entity>::err(
-            GameError(ErrorCode::MapInstanceNotFound, "map entity not found in ECS"));
+            makeError(ErrorCode::MapInstanceNotFound, "map entity not found in ECS"));
     }
 
     // Create the player entity with default components.
@@ -371,7 +371,7 @@ GameResult<void> GameServer::removePlayer(PlayerId playerId) {
     auto it = impl_->playerSessions.find(playerId);
     if (it == impl_->playerSessions.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
+            makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
     }
 
     auto session = it->second;
@@ -388,7 +388,7 @@ GameResult<void> GameServer::removePlayer(PlayerId playerId) {
     cgs::foundation::GameMetrics::instance().setGauge(
         "cgs_ccu", static_cast<double>(impl_->playerSessions.size()));
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 std::optional<PlayerSession> GameServer::getPlayerSession(PlayerId playerId) const {
@@ -407,26 +407,26 @@ GameResult<void> GameServer::transferPlayer(PlayerId playerId, uint32_t targetIn
     auto it = impl_->playerSessions.find(playerId);
     if (it == impl_->playerSessions.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
+            makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
     }
 
     auto& session = it->second;
 
     if (session.instanceId == targetInstanceId) {
-        return GameResult<void>::ok();  // Already in the target instance.
+        return GameResult<void>::ok(std::monostate{});  // Already in the target instance.
     }
 
     // Verify the target instance exists and can accept players.
     if (!impl_->instanceManager.addPlayer(targetInstanceId)) {
         return GameResult<void>::err(
-            GameError(ErrorCode::InstanceFull, "target instance is full or not active"));
+            makeError(ErrorCode::InstanceFull, "target instance is full or not active"));
     }
 
     auto targetMapEntity = impl_->findMapEntity(targetInstanceId);
     if (!targetMapEntity.has_value()) {
         (void)impl_->instanceManager.removePlayer(targetInstanceId);
         return GameResult<void>::err(
-            GameError(ErrorCode::MapInstanceNotFound, "target map entity not found in ECS"));
+            makeError(ErrorCode::MapInstanceNotFound, "target map entity not found in ECS"));
     }
 
     // Release the old instance slot.
@@ -441,7 +441,7 @@ GameResult<void> GameServer::transferPlayer(PlayerId playerId, uint32_t targetIn
 
     session.instanceId = targetInstanceId;
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Statistics ---------------------------------------------------------------

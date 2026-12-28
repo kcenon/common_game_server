@@ -6,8 +6,8 @@
 
 #include "cgs/service/health_server.hpp"
 
-#include "cgs/foundation/game_error.hpp"
 #include "cgs/foundation/game_metrics.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <algorithm>
 #include <array>
@@ -220,13 +220,13 @@ HealthServer::~HealthServer() {
 
 cgs::foundation::GameResult<void> HealthServer::start() {
     if (impl_->running.load()) {
-        return cgs::foundation::GameResult<void>::ok();
+        return cgs::foundation::GameResult<void>::ok(std::monostate{});
     }
 
     // Create socket.
     impl_->listenFd = socket(AF_INET, SOCK_STREAM, 0);
     if (impl_->listenFd < 0) {
-        return cgs::foundation::GameResult<void>::err(cgs::foundation::GameError(
+        return cgs::foundation::GameResult<void>::err(cgs::foundation::makeError(
             cgs::foundation::ErrorCode::NetworkError, "Failed to create health server socket"));
     }
 
@@ -245,7 +245,7 @@ cgs::foundation::GameResult<void> HealthServer::start() {
              sizeof(addr)) < 0) {
         close(impl_->listenFd);
         impl_->listenFd = -1;
-        return cgs::foundation::GameResult<void>::err(cgs::foundation::GameError(
+        return cgs::foundation::GameResult<void>::err(cgs::foundation::makeError(
             cgs::foundation::ErrorCode::ListenFailed,
             "Failed to bind health server on port " + std::to_string(impl_->config.port)));
     }
@@ -254,7 +254,7 @@ cgs::foundation::GameResult<void> HealthServer::start() {
     if (listen(impl_->listenFd, 8) < 0) {
         close(impl_->listenFd);
         impl_->listenFd = -1;
-        return cgs::foundation::GameResult<void>::err(cgs::foundation::GameError(
+        return cgs::foundation::GameResult<void>::err(cgs::foundation::makeError(
             cgs::foundation::ErrorCode::ListenFailed, "Failed to listen on health server socket"));
     }
 
@@ -262,7 +262,7 @@ cgs::foundation::GameResult<void> HealthServer::start() {
     impl_->running.store(true, std::memory_order_relaxed);
     impl_->serverThread = std::thread([this]() { impl_->run(); });
 
-    return cgs::foundation::GameResult<void>::ok();
+    return cgs::foundation::GameResult<void>::ok(std::monostate{});
 }
 
 void HealthServer::stop() {

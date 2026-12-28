@@ -1,16 +1,23 @@
-#include <gtest/gtest.h>
-
-#include <filesystem>
-#include <fstream>
-#include <string>
-
 #include "cgs/foundation/common_adapter.hpp"
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <unordered_map>
+
+#include <gtest/gtest.h>
+
 using namespace cgs::foundation;
+using kcenon::common::di::service_container;
+using kcenon::common::di::service_lifetime;
 
 // --- ErrorCode tests ---
 
-TEST(ErrorCodeTest, SubsystemLookup) {
+TEST(ErrorCodeTest, SubsystemLookupAndNegativeRange) {
+    EXPECT_EQ(static_cast<int>(ErrorCode::Success), 0);
+    EXPECT_LT(static_cast<int>(ErrorCode::Unknown), -999);
     EXPECT_EQ(errorSubsystem(ErrorCode::Success), "General");
     EXPECT_EQ(errorSubsystem(ErrorCode::InvalidArgument), "General");
     EXPECT_EQ(errorSubsystem(ErrorCode::ConnectionFailed), "Network");
@@ -19,69 +26,63 @@ TEST(ErrorCodeTest, SubsystemLookup) {
     EXPECT_EQ(errorSubsystem(ErrorCode::PluginLoadFailed), "Plugin");
     EXPECT_EQ(errorSubsystem(ErrorCode::TokenExpired), "Auth");
     EXPECT_EQ(errorSubsystem(ErrorCode::ConfigKeyNotFound), "Config");
+    EXPECT_EQ(errorSubsystem(ErrorCode::PersistenceError), "Persistence");
 }
 
-// --- GameError tests ---
+TEST(ErrorCodeTest, ErrorCategoryAndTypedErrorCode) {
+    auto ec = make_typed_error_code(ErrorCode::NotFound);
+    EXPECT_TRUE(static_cast<bool>(ec));
+    EXPECT_EQ(ec.value(), static_cast<int>(ErrorCode::NotFound));
+    EXPECT_EQ(ec.category_name(), "cgs");
+    EXPECT_NE(ec.message().find("General"), std::string::npos);
 
-TEST(GameErrorTest, DefaultConstruction) {
-    GameError err;
-    EXPECT_EQ(err.code(), ErrorCode::Unknown);
-    EXPECT_TRUE(err.message().empty());
-    EXPECT_FALSE(err.hasContext());
+    auto okEc = make_typed_error_code(ErrorCode::Success);
+    EXPECT_FALSE(static_cast<bool>(okEc));
 }
 
-TEST(GameErrorTest, CodeAndMessage) {
-    GameError err(ErrorCode::NotFound, "entity missing");
-    EXPECT_EQ(err.code(), ErrorCode::NotFound);
-    EXPECT_EQ(err.message(), "entity missing");
-    EXPECT_EQ(err.subsystem(), "General");
-    EXPECT_FALSE(err.isSuccess());
+// --- kcenon::common::error_info via makeError tests ---
+
+TEST(ErrorInfoTest, MakeErrorPopulatesCodeMessageAndSubsystem) {
+    auto err = makeError(ErrorCode::NotFound, "entity missing");
+    EXPECT_EQ(errorCode(err), ErrorCode::NotFound);
+    EXPECT_EQ(err.code, static_cast<int>(ErrorCode::NotFound));
+    EXPECT_EQ(err.message, "entity missing");
+    EXPECT_EQ(err.module, "General");
+    EXPECT_FALSE(err.details.has_value());
 }
 
-TEST(GameErrorTest, WithContext) {
-    struct DebugInfo {
-        int line = 42;
-    };
-    GameError err(ErrorCode::SystemError, "crash", DebugInfo{99});
-    EXPECT_TRUE(err.hasContext());
-    auto* info = err.context<DebugInfo>();
-    ASSERT_NE(info, nullptr);
-    EXPECT_EQ(info->line, 99);
-
-    // Wrong type returns nullptr
-    EXPECT_EQ(err.context<int>(), nullptr);
+TEST(ErrorInfoTest, MakeErrorWithDetails) {
+    auto err = makeError(ErrorCode::SystemError, "crash", "line=99");
+    EXPECT_EQ(errorCode(err), ErrorCode::SystemError);
+    EXPECT_EQ(err.module, "ECS");
+    ASSERT_TRUE(err.details.has_value());
+    EXPECT_EQ(*err.details, "line=99");
 }
 
-TEST(GameErrorTest, SuccessCheck) {
-    GameError success(ErrorCode::Success);
-    EXPECT_TRUE(success.isSuccess());
-}
-
-// --- GameResult tests ---
+// --- GameResult tests (kcenon::common::Result<T>) ---
 
 TEST(GameResultTest, OkValue) {
     auto result = GameResult<int>::ok(42);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_EQ(result.value(), 42);
 }
 
 TEST(GameResultTest, ErrorValue) {
-    auto result = GameResult<int>::err(
-        GameError(ErrorCode::InvalidArgument, "bad input"));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidArgument);
-    EXPECT_EQ(result.error().message(), "bad input");
+    auto result = GameResult<int>::err(makeError(ErrorCode::InvalidArgument, "bad input"));
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidArgument);
+    EXPECT_EQ(result.error().message, "bad input");
 }
 
 TEST(GameResultTest, VoidOk) {
-    auto result = GameResult<void>::ok();
-    EXPECT_TRUE(result.hasValue());
+    auto result = cgs::foundation::ok();
+    EXPECT_TRUE(result.is_ok());
 }
 
 TEST(GameResultTest, VoidError) {
-    auto result = GameResult<void>::err(GameError(ErrorCode::Timeout, "timed out"));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::Timeout);
+    auto result = GameResult<void>::err(makeError(ErrorCode::Timeout, "timed out"));
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::Timeout);
 }
 
 // --- StrongId / Types tests ---
@@ -111,13 +112,10 @@ TEST(StrongIdTest, Ordering) {
 }
 
 TEST(StrongIdTest, TypeSafety) {
-    // EntityId and PlayerId are distinct types even with the same value.
-    // This test verifies they compile as separate types; we cannot
-    // compare them directly (would be a compile error).
     EntityId eid(1);
     PlayerId pid(1);
     EXPECT_EQ(eid.value(), pid.value());
-    // static_assert(!std::is_same_v<EntityId, PlayerId>);
+    static_assert(!std::is_same_v<EntityId, PlayerId>);
 }
 
 TEST(StrongIdTest, HashWorks) {
@@ -127,7 +125,7 @@ TEST(StrongIdTest, HashWorks) {
     EXPECT_EQ(map.count(EntityId(2)), 0u);
 }
 
-// --- ServiceLocator tests ---
+// --- kcenon::common::di::service_container tests ---
 
 namespace {
 struct ICounter {
@@ -137,6 +135,7 @@ struct ICounter {
 
 class SimpleCounter : public ICounter {
 public:
+    SimpleCounter() : n_(1) {}
     explicit SimpleCounter(int n) : n_(n) {}
     int count() const override { return n_; }
 
@@ -145,57 +144,50 @@ private:
 };
 }  // namespace
 
-TEST(ServiceLocatorTest, RegisterAndGet) {
-    ServiceLocator locator;
-    locator.add<ICounter>(std::make_unique<SimpleCounter>(10));
+TEST(ServiceContainerTest, RegisterInstanceAndResolve) {
+    service_container container;
+    auto reg = container.register_instance<ICounter>(std::make_shared<SimpleCounter>(10));
+    ASSERT_TRUE(reg.is_ok());
 
-    auto* counter = locator.get<ICounter>();
-    ASSERT_NE(counter, nullptr);
-    EXPECT_EQ(counter->count(), 10);
+    auto resolved = container.resolve<ICounter>();
+    ASSERT_TRUE(resolved.is_ok());
+    ASSERT_NE(resolved.value(), nullptr);
+    EXPECT_EQ(resolved.value()->count(), 10);
 }
 
-TEST(ServiceLocatorTest, GetUnregisteredReturnsNull) {
-    ServiceLocator locator;
-    EXPECT_EQ(locator.get<ICounter>(), nullptr);
+TEST(ServiceContainerTest, ResolveUnregisteredReturnsErrorOrNull) {
+    service_container container;
+    EXPECT_TRUE(container.resolve<ICounter>().is_err());
+    EXPECT_EQ(container.resolve_or_null<ICounter>(), nullptr);
 }
 
-TEST(ServiceLocatorTest, HasAndRemove) {
-    ServiceLocator locator;
-    EXPECT_FALSE(locator.has<ICounter>());
+TEST(ServiceContainerTest, IsRegisteredAndUnregister) {
+    service_container container;
+    EXPECT_FALSE(container.is_registered<ICounter>());
 
-    locator.add<ICounter>(std::make_unique<SimpleCounter>(5));
-    EXPECT_TRUE(locator.has<ICounter>());
-    EXPECT_EQ(locator.size(), 1u);
+    auto regRes = container.register_type<ICounter, SimpleCounter>(service_lifetime::singleton);
+    ASSERT_TRUE(regRes.is_ok());
+    EXPECT_TRUE(container.is_registered<ICounter>());
+    EXPECT_EQ(container.registered_services().size(), 1u);
 
-    locator.remove<ICounter>();
-    EXPECT_FALSE(locator.has<ICounter>());
-    EXPECT_EQ(locator.size(), 0u);
+    ASSERT_TRUE(container.unregister<ICounter>().is_ok());
+    EXPECT_FALSE(container.is_registered<ICounter>());
+    EXPECT_EQ(container.registered_services().size(), 0u);
 }
 
-TEST(ServiceLocatorTest, ReplaceService) {
-    ServiceLocator locator;
-    locator.add<ICounter>(std::make_unique<SimpleCounter>(1));
-    EXPECT_EQ(locator.get<ICounter>()->count(), 1);
-
-    locator.add<ICounter>(std::make_unique<SimpleCounter>(2));
-    EXPECT_EQ(locator.get<ICounter>()->count(), 2);
-    EXPECT_EQ(locator.size(), 1u);
+TEST(ServiceContainerTest, ClearRemovesAllServices) {
+    service_container container;
+    ASSERT_TRUE(container.register_instance<ICounter>(std::make_shared<SimpleCounter>(5)).is_ok());
+    ASSERT_TRUE(container.clear().is_ok());
+    EXPECT_TRUE(container.registered_services().empty());
+    EXPECT_EQ(container.resolve_or_null<ICounter>(), nullptr);
 }
 
-TEST(ServiceLocatorTest, Clear) {
-    ServiceLocator locator;
-    locator.add<ICounter>(std::make_unique<SimpleCounter>(1));
-    locator.clear();
-    EXPECT_EQ(locator.size(), 0u);
-    EXPECT_EQ(locator.get<ICounter>(), nullptr);
-}
-
-// --- ConfigManager tests ---
+// --- ConfigManager tests (integrated with kcenon::common::config) ---
 
 class ConfigManagerTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        // Use unique directory per test to avoid races under ctest --parallel
         auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
         auto dirname = std::string("cgs_test_") + info->name();
         tmpDir_ = std::filesystem::temp_directory_path() / dirname;
@@ -207,8 +199,7 @@ protected:
         std::filesystem::remove_all(tmpDir_, ec);
     }
 
-    std::filesystem::path writeYaml(const std::string& filename,
-                                    const std::string& content) {
+    std::filesystem::path writeYaml(const std::string& filename, const std::string& content) {
         auto path = tmpDir_ / filename;
         std::ofstream ofs(path);
         ofs << content;
@@ -227,42 +218,65 @@ server:
 
     ConfigManager config;
     auto loadResult = config.load(path);
-    ASSERT_TRUE(loadResult.hasValue());
+    ASSERT_TRUE(loadResult.is_ok());
 
     auto port = config.get<int>("server.port");
-    ASSERT_TRUE(port.hasValue());
+    ASSERT_TRUE(port.is_ok());
     EXPECT_EQ(port.value(), 8080);
 
     auto name = config.get<std::string>("server.name");
-    ASSERT_TRUE(name.hasValue());
+    ASSERT_TRUE(name.is_ok());
     EXPECT_EQ(name.value(), "GameServer");
+}
+
+TEST_F(ConfigManagerTest, PopulatesUnifiedConfigSection) {
+    auto path = writeYaml("unified.yaml", R"(
+unified_system:
+  thread:
+    pool_size: 6
+  logger:
+    level: debug
+server:
+  port: 7777
+)");
+
+    ConfigManager config;
+    ASSERT_TRUE(config.load(path).is_ok());
+
+    auto unified = config.unifiedConfig();
+    EXPECT_EQ(unified.thread.pool_size, 6u);
+    EXPECT_EQ(unified.logger.level, "debug");
+
+    auto port = config.get<int>("server.port");
+    ASSERT_TRUE(port.is_ok());
+    EXPECT_EQ(port.value(), 7777);
 }
 
 TEST_F(ConfigManagerTest, KeyNotFound) {
     auto path = writeYaml("empty.yaml", "{}");
     ConfigManager config;
-    config.load(path);
+    ASSERT_TRUE(config.load(path).is_ok());
 
     auto result = config.get<int>("nonexistent.key");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::ConfigKeyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::ConfigKeyNotFound);
 }
 
 TEST_F(ConfigManagerTest, TypeMismatch) {
     auto path = writeYaml("types.yaml", "value: hello");
     ConfigManager config;
-    config.load(path);
+    ASSERT_TRUE(config.load(path).is_ok());
 
     auto result = config.get<int>("value");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::ConfigTypeMismatch);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::ConfigTypeMismatch);
 }
 
 TEST_F(ConfigManagerTest, LoadNonexistentFile) {
     ConfigManager config;
     auto result = config.load("/nonexistent/path.yaml");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::ConfigLoadFailed);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::ConfigLoadFailed);
 }
 
 TEST_F(ConfigManagerTest, SetAndGet) {
@@ -270,14 +284,14 @@ TEST_F(ConfigManagerTest, SetAndGet) {
     config.set<int>("server.port", 9090);
 
     auto result = config.get<int>("server.port");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value(), 9090);
 }
 
 TEST_F(ConfigManagerTest, HasKey) {
     auto path = writeYaml("check.yaml", "key: value");
     ConfigManager config;
-    config.load(path);
+    ASSERT_TRUE(config.load(path).is_ok());
 
     EXPECT_TRUE(config.hasKey("key"));
     EXPECT_FALSE(config.hasKey("missing"));

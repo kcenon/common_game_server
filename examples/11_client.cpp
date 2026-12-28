@@ -33,10 +33,6 @@
 
 #include "cgs/foundation/game_network_manager.hpp"
 
-#include <kcenon/network/facade/tcp_facade.h>
-#include <kcenon/network/interfaces/connection_observer.h>
-#include <kcenon/network/interfaces/i_protocol_client.h>
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -44,6 +40,9 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <kcenon/network/facade/tcp_facade.h>
+#include <kcenon/network/interfaces/connection_observer.h>
+#include <kcenon/network/interfaces/i_protocol_client.h>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -165,9 +164,8 @@ private:
                 received_.emplace_back(data.begin(), data.end());
                 recvCv_.notify_one();
             })
-            .on_disconnected([this](std::optional<std::string_view> /*reason*/) {
-                connected_.store(false);
-            })
+            .on_disconnected(
+                [this](std::optional<std::string_view> /*reason*/) { connected_.store(false); })
             .on_error([](std::error_code /*ec*/) {
                 // Real applications should log this via GameLogger.
             });
@@ -193,14 +191,13 @@ int main() {
     // It runs on the server-side I/O thread — keep it short.
     GameNetworkManager server;
     server.registerHandler(kOpcodePing, [&server](SessionId sid, const NetworkMessage& msg) {
-        auto reply = MakeMessage(kOpcodePong,
-                                  std::string(msg.payload.begin(), msg.payload.end()));
+        auto reply = MakeMessage(kOpcodePong, std::string(msg.payload.begin(), msg.payload.end()));
         (void)server.send(sid, reply);
     });
 
     auto listenResult = server.listen(kPort, Protocol::TCP);
-    if (!listenResult) {
-        std::cerr << "listen failed: " << listenResult.error().message() << "\n";
+    if (listenResult.is_err()) {
+        std::cerr << "listen failed: " << listenResult.error().message << "\n";
         return EXIT_FAILURE;
     }
     std::cout << "server listening on TCP 127.0.0.1:" << kPort << "\n";
@@ -239,8 +236,8 @@ int main() {
     }
 
     std::string replyText(reply->payload.begin(), reply->payload.end());
-    std::cout << "client received opcode 0x" << std::hex << reply->opcode
-              << std::dec << " payload \"" << replyText << "\"\n";
+    std::cout << "client received opcode 0x" << std::hex << reply->opcode << std::dec
+              << " payload \"" << replyText << "\"\n";
 
     // ── Step 4: Verify the round-trip. ────────────────────────────────
     const bool ok = (reply->opcode == kOpcodePong) && (reply->payload == ping.payload);

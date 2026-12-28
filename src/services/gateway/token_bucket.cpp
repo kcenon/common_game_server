@@ -1,69 +1,80 @@
 /// @file token_bucket.cpp
-/// @brief TokenBucket implementation.
+/// @brief Per-key TokenBucket delegating to lock-free kcenon::thread::token_bucket.
 
 #include "cgs/service/token_bucket.hpp"
 
-#include <algorithm>
+#include <kcenon/thread/core/token_bucket.h>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 
 namespace cgs::service {
 
+struct TokenBucket::Impl {
+    uint32_t capacity;
+    uint32_t refillRate;
+    mutable std::shared_mutex mutex;
+    std::unordered_map<std::string, std::unique_ptr<kcenon::thread::token_bucket>> buckets;
+
+    Impl(uint32_t cap, uint32_t rate) : capacity(cap), refillRate(rate) {}
+
+    kcenon::thread::token_bucket& getOrCreate(const std::string& key) {
+        {
+            std::shared_lock lock(mutex);
+            auto it = buckets.find(key);
+            if (it != buckets.end()) {
+                return *it->second;
+            }
+        }
+        std::unique_lock lock(mutex);
+        auto [it, inserted] = buckets.try_emplace(key, nullptr);
+        if (inserted || !it->second) {
+            // NOTE: kcenon::thread::token_bucket takes (tokens_per_second, burst_size).
+            it->second = std::make_unique<kcenon::thread::token_bucket>(
+                static_cast<std::size_t>(refillRate), static_cast<std::size_t>(capacity));
+        }
+        return *it->second;
+    }
+};
+
 TokenBucket::TokenBucket(uint32_t capacity, uint32_t refillRate)
-    : capacity_(capacity), refillRate_(refillRate) {}
+    : impl_(std::make_unique<Impl>(capacity, refillRate)) {}
+
+TokenBucket::~TokenBucket() = default;
+TokenBucket::TokenBucket(TokenBucket&&) noexcept = default;
+TokenBucket& TokenBucket::operator=(TokenBucket&&) noexcept = default;
 
 bool TokenBucket::consume(const std::string& key) {
     return consume(key, 1);
 }
 
 bool TokenBucket::consume(const std::string& key, uint32_t tokens) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    auto it = buckets_.find(key);
-    if (it == buckets_.end()) {
-        auto cap = static_cast<double>(capacity_);
-        auto [inserted, _] = buckets_.emplace(key, Bucket{cap, std::chrono::steady_clock::now()});
-        it = inserted;
-    }
-
-    refill(it->second);
-
-    auto required = static_cast<double>(tokens);
-    if (it->second.tokens < required) {
-        return false;
-    }
-
-    it->second.tokens -= required;
-    return true;
+    return impl_->getOrCreate(key).try_acquire(static_cast<std::size_t>(tokens));
 }
 
 uint32_t TokenBucket::available(const std::string& key) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    auto it = buckets_.find(key);
-    if (it == buckets_.end()) {
-        return capacity_;
+    std::shared_lock lock(impl_->mutex);
+    auto it = impl_->buckets.find(key);
+    if (it == impl_->buckets.end() || !it->second) {
+        return impl_->capacity;
     }
-
-    refill(it->second);
-    return static_cast<uint32_t>(it->second.tokens);
+    return static_cast<uint32_t>(it->second->available_tokens());
 }
 
 void TokenBucket::remove(const std::string& key) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    buckets_.erase(key);
+    std::unique_lock lock(impl_->mutex);
+    impl_->buckets.erase(key);
 }
 
 void TokenBucket::reset(const std::string& key) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    buckets_[key] = Bucket{static_cast<double>(capacity_), std::chrono::steady_clock::now()};
-}
-
-void TokenBucket::refill(Bucket& bucket) const {
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration<double>(now - bucket.lastRefill).count();
-
-    auto added = elapsed * static_cast<double>(refillRate_);
-    bucket.tokens = std::min(bucket.tokens + added, static_cast<double>(capacity_));
-    bucket.lastRefill = now;
+    std::unique_lock lock(impl_->mutex);
+    auto it = impl_->buckets.find(key);
+    if (it != impl_->buckets.end() && it->second) {
+        it->second->reset();
+    } else {
+        impl_->buckets[key] = std::make_unique<kcenon::thread::token_bucket>(
+            static_cast<std::size_t>(impl_->refillRate), static_cast<std::size_t>(impl_->capacity));
+    }
 }
 
 }  // namespace cgs::service

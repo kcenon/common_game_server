@@ -298,14 +298,14 @@ GameResult<void> GameNetworkManager::listen(uint16_t port, Protocol protocol) {
     // Check if already listening on this protocol
     if (impl_->servers.count(protocol) > 0) {
         return GameResult<void>::err(
-            GameError(ErrorCode::AlreadyExists,
+            makeError(ErrorCode::AlreadyExists,
                       std::string("already listening on ") + std::string(protocolName(protocol))));
     }
 
     auto server = impl_->createServer(protocol, port);
     if (!server) {
         return GameResult<void>::err(
-            GameError(ErrorCode::ListenFailed,
+            makeError(ErrorCode::ListenFailed,
                       "failed to create server for " + std::string(protocolName(protocol))));
     }
 
@@ -313,14 +313,14 @@ GameResult<void> GameNetworkManager::listen(uint16_t port, Protocol protocol) {
 
     auto result = server->start(port);
     if (result.is_err()) {
-        return GameResult<void>::err(GameError(ErrorCode::ListenFailed,
+        return GameResult<void>::err(makeError(ErrorCode::ListenFailed,
                                                "failed to start " +
                                                    std::string(protocolName(protocol)) +
                                                    " server on port " + std::to_string(port)));
     }
 
     impl_->servers.emplace(protocol, std::move(server));
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ---------------------------------------------------------------------------
@@ -333,27 +333,27 @@ GameResult<void> GameNetworkManager::listen(uint16_t port,
     // TLS is only supported over TCP.
     if (protocol != Protocol::TCP) {
         return GameResult<void>::err(
-            GameError(ErrorCode::TlsNotSupported,
+            makeError(ErrorCode::TlsNotSupported,
                       std::string(protocolName(protocol)) + " does not support TLS"));
     }
 
     // Validate TLS configuration.
     if (!tls.isValid()) {
-        return GameResult<void>::err(GameError(ErrorCode::TlsCertificateInvalid,
+        return GameResult<void>::err(makeError(ErrorCode::TlsCertificateInvalid,
                                                "TLS config requires both certPath and keyPath"));
     }
 
     // Check if already listening on this protocol
     if (impl_->servers.count(protocol) > 0) {
         return GameResult<void>::err(
-            GameError(ErrorCode::AlreadyExists,
+            makeError(ErrorCode::AlreadyExists,
                       std::string("already listening on ") + std::string(protocolName(protocol))));
     }
 
     auto server = impl_->createServer(protocol, port, &tls);
     if (!server) {
         return GameResult<void>::err(
-            GameError(ErrorCode::ListenFailed,
+            makeError(ErrorCode::ListenFailed,
                       "failed to create TLS server for " + std::string(protocolName(protocol))));
     }
 
@@ -362,12 +362,12 @@ GameResult<void> GameNetworkManager::listen(uint16_t port,
     auto result = server->start(port);
     if (result.is_err()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::TlsHandshakeFailed,
+            makeError(ErrorCode::TlsHandshakeFailed,
                       "failed to start TLS server on port " + std::to_string(port)));
     }
 
     impl_->servers.emplace(protocol, std::move(server));
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +377,7 @@ GameResult<void> GameNetworkManager::listen(uint16_t port,
 GameResult<void> GameNetworkManager::stop(Protocol protocol) {
     auto it = impl_->servers.find(protocol);
     if (it == impl_->servers.end()) {
-        return GameResult<void>::err(GameError(
+        return GameResult<void>::err(makeError(
             ErrorCode::NotFound, std::string(protocolName(protocol)) + " server not running"));
     }
 
@@ -397,7 +397,7 @@ GameResult<void> GameNetworkManager::stop(Protocol protocol) {
     }
 
     impl_->servers.erase(it);
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +426,7 @@ GameResult<void> GameNetworkManager::send(SessionId session, const NetworkMessag
         auto it = impl_->sessions.find(session);
         if (it == impl_->sessions.end()) {
             return GameResult<void>::err(
-                GameError(ErrorCode::SessionNotFound,
+                makeError(ErrorCode::SessionNotFound,
                           "session " + std::to_string(session.value()) + " not found"));
         }
         kcSession = it->second.kcSession;
@@ -435,11 +435,11 @@ GameResult<void> GameNetworkManager::send(SessionId session, const NetworkMessag
     auto wireData = msg.serialize();
     auto result = kcSession->send(std::move(wireData));
     if (result.is_err()) {
-        return GameResult<void>::err(GameError(
+        return GameResult<void>::err(makeError(
             ErrorCode::SendFailed, "send failed for session " + std::to_string(session.value())));
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ---------------------------------------------------------------------------
@@ -457,7 +457,7 @@ GameResult<void> GameNetworkManager::broadcast(const NetworkMessage& msg) {
             (void)internal.kcSession->send(std::move(copy));
         }
     }
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ---------------------------------------------------------------------------

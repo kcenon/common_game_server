@@ -1,54 +1,69 @@
 /// @file service_runner.cpp
-/// @brief Implementation of shared service entry-point utilities.
+/// @brief Shared service entry-point utilities backed by kcenon::common 2.0.0.
 
 #include "cgs/service/service_runner.hpp"
 
-#include <chrono>
-#include <csignal>
 #include <cstdlib>
-#include <iostream>
-#include <string_view>
 #include <thread>
 
 namespace cgs::service {
 
-// -- SignalHandler -----------------------------------------------------------
+// -- ServiceBootstrap --------------------------------------------------------
 
-std::atomic<bool> SignalHandler::shutdownFlag_{false};
-
-void SignalHandler::handler(int /*signal*/) {
-    // async-signal-safe: relaxed store on a lock-free atomic.
-    shutdownFlag_.store(true, std::memory_order_relaxed);
+ServiceBootstrap::ServiceBootstrap(kcenon::common::di::bootstrapper_options options)
+    : shutdownTimeout_(options.shutdown_timeout) {
+    const bool wasInitialized = kcenon::common::di::unified_bootstrapper::is_initialized();
+    auto res = kcenon::common::di::unified_bootstrapper::initialize(options);
+    ownsLifecycle_ = (!wasInitialized && res.is_ok());
 }
 
-SignalHandler::SignalHandler() {
-    shutdownFlag_.store(false, std::memory_order_relaxed);
-    std::signal(SIGINT, &SignalHandler::handler);
-    std::signal(SIGTERM, &SignalHandler::handler);
+ServiceBootstrap::~ServiceBootstrap() {
+    if (ownsLifecycle_ && kcenon::common::di::unified_bootstrapper::is_initialized()) {
+        (void)kcenon::common::di::unified_bootstrapper::shutdown(shutdownTimeout_);
+    }
 }
 
-SignalHandler::~SignalHandler() {
-    // Restore default handlers so that a second signal terminates immediately.
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wold-style-cast"
-#endif
-    std::signal(SIGINT, SIG_DFL);
-    std::signal(SIGTERM, SIG_DFL);
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+bool ServiceBootstrap::shutdownRequested() const noexcept {
+    return kcenon::common::di::unified_bootstrapper::is_shutdown_requested();
 }
 
-bool SignalHandler::shutdownRequested() const noexcept {
-    return shutdownFlag_.load(std::memory_order_relaxed);
-}
-
-void SignalHandler::waitForShutdown() const {
+void ServiceBootstrap::waitForShutdown() const {
     using namespace std::chrono_literals;
-    while (!shutdownFlag_.load(std::memory_order_relaxed)) {
+    while (!kcenon::common::di::unified_bootstrapper::is_shutdown_requested()) {
         std::this_thread::sleep_for(100ms);
     }
+}
+
+void ServiceBootstrap::requestShutdown(bool triggerShutdown) {
+    kcenon::common::di::unified_bootstrapper::request_shutdown(triggerShutdown);
+}
+
+cgs::foundation::GameResult<void> ServiceBootstrap::registerShutdownHook(const std::string& name,
+                                                                         ShutdownHook hook) {
+    auto res =
+        kcenon::common::di::unified_bootstrapper::register_shutdown_hook(name, std::move(hook));
+    if (res.is_err()) {
+        return cgs::foundation::GameResult<void>::err(
+            cgs::foundation::makeError(cgs::foundation::ErrorCode::Unknown, res.error().message));
+    }
+    return cgs::foundation::GameResult<void>::ok(std::monostate{});
+}
+
+cgs::foundation::GameResult<void> ServiceBootstrap::shutdown(std::chrono::milliseconds timeout) {
+    if (!kcenon::common::di::unified_bootstrapper::is_initialized()) {
+        return cgs::foundation::GameResult<void>::ok(std::monostate{});
+    }
+    auto res = kcenon::common::di::unified_bootstrapper::shutdown(timeout);
+    ownsLifecycle_ = false;
+    if (res.is_err()) {
+        return cgs::foundation::GameResult<void>::err(
+            cgs::foundation::makeError(cgs::foundation::ErrorCode::Unknown, res.error().message));
+    }
+    return cgs::foundation::GameResult<void>::ok(std::monostate{});
+}
+
+kcenon::common::di::service_container& ServiceBootstrap::services() {
+    return kcenon::common::di::unified_bootstrapper::services();
 }
 
 // -- Config loading ----------------------------------------------------------
@@ -57,7 +72,6 @@ cgs::foundation::GameResult<void> loadConfig(cgs::foundation::ConfigManager& con
                                              const std::filesystem::path& defaultPath) {
     std::filesystem::path configPath = defaultPath;
 
-    // Environment variable override for 12-factor compliance.
     const char* envPath = std::getenv("CGS_CONFIG_PATH");
     if (envPath != nullptr) {
         configPath = envPath;
@@ -69,46 +83,11 @@ cgs::foundation::GameResult<void> loadConfig(cgs::foundation::ConfigManager& con
 // -- CLI argument parsing ----------------------------------------------------
 
 std::filesystem::path parseConfigArg(int argc, char* argv[]) {
-    for (int i = 1; i < argc - 1; ++i) {
-        if (std::string_view(argv[i]) ==
-            "--config") {        // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-            return argv[i + 1];  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-        }
+    auto parsed = kcenon::common::config::cli_config_parser::parse(argc, argv);
+    if (parsed.is_ok() && !parsed.value().config_path.empty()) {
+        return std::filesystem::path(parsed.value().config_path);
     }
     return {};
-}
-
-// -- GracefulShutdown --------------------------------------------------------
-
-void GracefulShutdown::addHook(std::string name, ShutdownHook hook) {
-    hooks_.push_back({std::move(name), std::move(hook)});
-}
-
-void GracefulShutdown::execute() {
-    auto deadline = std::chrono::steady_clock::now() + drainTimeout_;
-
-    for (const auto& hook : hooks_) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::cerr << "Graceful shutdown timeout reached, skipping: " << hook.name << "\n";
-            break;
-        }
-
-        try {
-            hook.callback();
-        } catch (const std::exception& e) {
-            std::cerr << "Shutdown hook '" << hook.name << "' failed: " << e.what() << "\n";
-        } catch (...) {
-            std::cerr << "Shutdown hook '" << hook.name << "' failed with unknown error\n";
-        }
-    }
-}
-
-std::size_t GracefulShutdown::hookCount() const {
-    return hooks_.size();
-}
-
-void GracefulShutdown::setDrainTimeout(std::chrono::seconds timeout) {
-    drainTimeout_ = timeout;
 }
 
 }  // namespace cgs::service

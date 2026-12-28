@@ -1,102 +1,59 @@
 #pragma once
 
 /// @file service_runner.hpp
-/// @brief Shared utilities for service entry points.
-///
-/// Provides signal handling, configuration loading, graceful shutdown
-/// coordination, and CLI argument parsing for all CGS service executables.
+/// @brief Shared entry-point utilities backed by kcenon::common::di::unified_bootstrapper
+///        and kcenon::common::config::cli_config_parser.
 
 #include "cgs/foundation/config_manager.hpp"
 #include "cgs/foundation/game_result.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <functional>
-#include <string_view>
-#include <vector>
+#include <kcenon/common/config/cli_config_parser.h>
+#include <kcenon/common/di/unified_bootstrapper.h>
+#include <string>
 
 namespace cgs::service {
 
-/// Installs SIGINT and SIGTERM handlers and exposes a shutdown flag.
-///
-/// Only one SignalHandler instance should exist per process.
-/// The handler writes to a static atomic flag in an async-signal-safe
-/// manner (relaxed store on a lock-free atomic).
-///
-/// After shutdown is requested, the original default handlers are
-/// restored so that a second signal terminates the process immediately.
-class SignalHandler {
+/// Shutdown hook callback matching kcenon::common::di::shutdown_hook.
+using ShutdownHook = kcenon::common::di::shutdown_hook;
+
+/// RAII service bootstrap coordinator delegating signal handling (SIGINT/SIGTERM),
+/// DI service container lifecycle, and LIFO graceful shutdown hooks directly to
+/// kcenon::common::di::unified_bootstrapper.
+class ServiceBootstrap {
 public:
-    SignalHandler();
-    ~SignalHandler();
+    explicit ServiceBootstrap(kcenon::common::di::bootstrapper_options options = {});
+    ~ServiceBootstrap();
 
-    SignalHandler(const SignalHandler&) = delete;
-    SignalHandler& operator=(const SignalHandler&) = delete;
+    ServiceBootstrap(const ServiceBootstrap&) = delete;
+    ServiceBootstrap& operator=(const ServiceBootstrap&) = delete;
 
-    /// Returns true after SIGINT or SIGTERM is received.
+    /// Returns true once SIGINT/SIGTERM or requestShutdown() triggers shutdown.
     [[nodiscard]] bool shutdownRequested() const noexcept;
 
-    /// Block the calling thread until a shutdown signal arrives.
+    /// Block the calling thread until shutdown is requested.
     void waitForShutdown() const;
 
-private:
-    static std::atomic<bool> shutdownFlag_;
-    static void handler(int signal);
-};
+    /// Programmatically request shutdown (e.g., from health check or test).
+    void requestShutdown(bool triggerShutdown = false);
 
-/// Shutdown hook callback type.
-///
-/// Each hook receives a name for logging and a callable.
-/// Hooks are executed in registration order during graceful shutdown.
-using ShutdownHook = std::function<void()>;
+    /// Register a named shutdown hook with unified_bootstrapper.
+    /// Note: unified_bootstrapper executes hooks in reverse (LIFO) registration order.
+    [[nodiscard]] cgs::foundation::GameResult<void> registerShutdownHook(const std::string& name,
+                                                                         ShutdownHook hook);
 
-/// Coordinates graceful shutdown: drains connections, saves state, exits.
-///
-/// Services register shutdown hooks that are executed in order when
-/// a shutdown signal is received. This ensures:
-///   1. New connections are refused (readiness → false)
-///   2. In-flight requests drain within a timeout
-///   3. Persistent state is saved (snapshots, WAL flush)
-///   4. Resources are released cleanly
-///
-/// Usage:
-/// @code
-///   GracefulShutdown shutdown;
-///   shutdown.addHook("health", [&]() { health.setReady(false); });
-///   shutdown.addHook("drain",  [&]() { server.drainConnections(); });
-///   shutdown.addHook("persist",[&]() { persistence.stop(); });
-///   shutdown.addHook("stop",   [&]() { server.stop(); });
-///
-///   // On signal:
-///   shutdown.execute();
-/// @endcode
-class GracefulShutdown {
-public:
-    /// Add a named shutdown hook.
-    ///
-    /// Hooks execute in registration order during shutdown.
-    void addHook(std::string name, ShutdownHook hook);
+    /// Execute graceful shutdown immediately via unified_bootstrapper::shutdown().
+    [[nodiscard]] cgs::foundation::GameResult<void> shutdown(
+        std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-    /// Execute all registered hooks in order.
-    ///
-    /// Each hook is given up to the configured timeout.
-    /// Errors in one hook do not prevent subsequent hooks from running.
-    void execute();
-
-    /// Get the number of registered hooks.
-    [[nodiscard]] std::size_t hookCount() const;
-
-    /// Set the maximum time to wait for all hooks to complete.
-    void setDrainTimeout(std::chrono::seconds timeout);
+    /// Access the unified DI service container.
+    [[nodiscard]] kcenon::common::di::service_container& services();
 
 private:
-    struct Hook {
-        std::string name;
-        ShutdownHook callback;
-    };
-    std::vector<Hook> hooks_;
-    std::chrono::seconds drainTimeout_{30};
+    std::chrono::milliseconds shutdownTimeout_;
+    bool ownsLifecycle_ = false;
 };
 
 /// Load a YAML configuration file into the provided ConfigManager.
@@ -104,16 +61,10 @@ private:
 /// The config file path is resolved in order:
 ///   1. CGS_CONFIG_PATH environment variable (if set)
 ///   2. @p defaultPath parameter
-///
-/// @param config      ConfigManager to populate.
-/// @param defaultPath Fallback config file path.
-/// @return Success or ConfigLoadFailed error.
 [[nodiscard]] cgs::foundation::GameResult<void> loadConfig(
     cgs::foundation::ConfigManager& config, const std::filesystem::path& defaultPath);
 
-/// Parse `--config <path>` from command-line arguments.
-///
-/// @return Config file path, or empty path if not specified.
+/// Parse `--config <path>` or `--config=<path>` using kcenon::common::config::cli_config_parser.
 [[nodiscard]] std::filesystem::path parseConfigArg(int argc, char* argv[]);
 
 }  // namespace cgs::service

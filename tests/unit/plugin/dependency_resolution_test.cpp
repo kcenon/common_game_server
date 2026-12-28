@@ -1,15 +1,15 @@
-#include <gtest/gtest.h>
-
-#include <memory>
-#include <string>
-#include <vector>
-
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/plugin/iplugin.hpp"
 #include "cgs/plugin/plugin_export.hpp"
 #include "cgs/plugin/plugin_manager.hpp"
 #include "cgs/plugin/plugin_types.hpp"
 #include "cgs/plugin/version_constraint.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::plugin;
 using cgs::foundation::ErrorCode;
@@ -45,11 +45,9 @@ public:
 
         for (const auto& info : infos_) {
             auto captured = info;
-            registry.push_back(
-                {info.name,
-                 [captured]() -> std::unique_ptr<IPlugin> {
-                     return std::make_unique<DepTestPlugin>(captured);
-                 }});
+            registry.push_back({info.name, [captured]() -> std::unique_ptr<IPlugin> {
+                                    return std::make_unique<DepTestPlugin>(captured);
+                                }});
         }
 
         auto result = mgr.RegisterStaticPlugins();
@@ -67,7 +65,7 @@ private:
 
 TEST(ParseVersionTest, FullVersion) {
     auto result = ParseVersion("1.2.3");
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
     EXPECT_EQ(result.value().major, 1);
     EXPECT_EQ(result.value().minor, 2);
     EXPECT_EQ(result.value().patch, 3);
@@ -75,7 +73,7 @@ TEST(ParseVersionTest, FullVersion) {
 
 TEST(ParseVersionTest, MajorOnly) {
     auto result = ParseVersion("3");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().major, 3);
     EXPECT_EQ(result.value().minor, 0);
     EXPECT_EQ(result.value().patch, 0);
@@ -83,7 +81,7 @@ TEST(ParseVersionTest, MajorOnly) {
 
 TEST(ParseVersionTest, MajorMinor) {
     auto result = ParseVersion("2.5");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().major, 2);
     EXPECT_EQ(result.value().minor, 5);
     EXPECT_EQ(result.value().patch, 0);
@@ -91,17 +89,17 @@ TEST(ParseVersionTest, MajorMinor) {
 
 TEST(ParseVersionTest, EmptyStringFails) {
     auto result = ParseVersion("");
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST(ParseVersionTest, InvalidStringFails) {
     auto result = ParseVersion("abc");
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST(ParseVersionTest, WhitespaceTrimmed) {
     auto result = ParseVersion("  1.0.0  ");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().major, 1);
 }
 
@@ -111,47 +109,47 @@ TEST(ParseVersionTest, WhitespaceTrimmed) {
 
 TEST(VersionConstraintTest, ParseGreaterEqual) {
     auto result = VersionConstraint::Parse(">=1.2.0");
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
     EXPECT_EQ(result.value().op, ConstraintOp::GreaterEqual);
     EXPECT_EQ(result.value().version, (Version{1, 2, 0}));
 }
 
 TEST(VersionConstraintTest, ParseGreaterThan) {
     auto result = VersionConstraint::Parse(">2.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().op, ConstraintOp::GreaterThan);
     EXPECT_EQ(result.value().version, (Version{2, 0, 0}));
 }
 
 TEST(VersionConstraintTest, ParseLessEqual) {
     auto result = VersionConstraint::Parse("<=3.0.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().op, ConstraintOp::LessEqual);
 }
 
 TEST(VersionConstraintTest, ParseLessThan) {
     auto result = VersionConstraint::Parse("<2.0.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().op, ConstraintOp::LessThan);
     EXPECT_EQ(result.value().version, (Version{2, 0, 0}));
 }
 
 TEST(VersionConstraintTest, ParseEqual) {
     auto result = VersionConstraint::Parse("==1.5.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().op, ConstraintOp::Equal);
 }
 
 TEST(VersionConstraintTest, ParseCompatibleRelease) {
     auto result = VersionConstraint::Parse("~=1.5");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().op, ConstraintOp::CompatibleRelease);
     EXPECT_EQ(result.value().version, (Version{1, 5, 0}));
 }
 
 TEST(VersionConstraintTest, ParseEmptyFails) {
     auto result = VersionConstraint::Parse("");
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 // ===========================================================================
@@ -220,14 +218,14 @@ TEST(VersionConstraintTest, ToStringFormat) {
 
 TEST(DependencySpecTest, NameOnly) {
     auto result = DependencySpec::Parse("NetworkPlugin");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().name, "NetworkPlugin");
     EXPECT_TRUE(result.value().constraints.empty());
 }
 
 TEST(DependencySpecTest, NameWithConstraint) {
     auto result = DependencySpec::Parse("CoreLib>=1.0.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().name, "CoreLib");
     ASSERT_EQ(result.value().constraints.size(), 1u);
     EXPECT_EQ(result.value().constraints[0].op, ConstraintOp::GreaterEqual);
@@ -236,7 +234,7 @@ TEST(DependencySpecTest, NameWithConstraint) {
 
 TEST(DependencySpecTest, NameWithMultipleConstraints) {
     auto result = DependencySpec::Parse("CoreLib>=1.0,<2.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().name, "CoreLib");
     ASSERT_EQ(result.value().constraints.size(), 2u);
     EXPECT_EQ(result.value().constraints[0].op, ConstraintOp::GreaterEqual);
@@ -245,7 +243,7 @@ TEST(DependencySpecTest, NameWithMultipleConstraints) {
 
 TEST(DependencySpecTest, CompatibleRelease) {
     auto result = DependencySpec::Parse("Renderer~=1.5");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().name, "Renderer");
     ASSERT_EQ(result.value().constraints.size(), 1u);
     EXPECT_EQ(result.value().constraints[0].op, ConstraintOp::CompatibleRelease);
@@ -253,12 +251,12 @@ TEST(DependencySpecTest, CompatibleRelease) {
 
 TEST(DependencySpecTest, EmptyStringFails) {
     auto result = DependencySpec::Parse("");
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST(DependencySpecTest, IsSatisfiedByMultipleConstraints) {
     auto result = DependencySpec::Parse("CoreLib>=1.0,<2.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     const auto& spec = result.value();
 
     EXPECT_TRUE(spec.IsSatisfiedBy({1, 0, 0}));
@@ -270,13 +268,13 @@ TEST(DependencySpecTest, IsSatisfiedByMultipleConstraints) {
 
 TEST(DependencySpecTest, ConstraintsToString) {
     auto result = DependencySpec::Parse("Foo>=1.0,<2.0");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().ConstraintsToString(), ">=1.0.0, <2.0.0");
 }
 
 TEST(DependencySpecTest, NoConstraintsToString) {
     auto result = DependencySpec::Parse("Foo");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().ConstraintsToString(), "(any version)");
 }
 
@@ -293,8 +291,7 @@ TEST(PluginDependencyTest, MissingDependencyReported) {
 
     EXPECT_FALSE(report.success);
     ASSERT_EQ(report.issues.size(), 1u);
-    EXPECT_EQ(report.issues[0].kind,
-              PluginManager::DependencyIssue::Kind::Missing);
+    EXPECT_EQ(report.issues[0].kind, PluginManager::DependencyIssue::Kind::Missing);
     EXPECT_EQ(report.issues[0].plugin, "PluginA");
     EXPECT_EQ(report.issues[0].dependency, "MissingPlugin");
 }
@@ -400,8 +397,10 @@ TEST(PluginDependencyTest, CircularDependencyDetected) {
     bool hasA = false;
     bool hasB = false;
     for (const auto& name : report.cyclePath) {
-        if (name == "PluginA") hasA = true;
-        if (name == "PluginB") hasB = true;
+        if (name == "PluginA")
+            hasA = true;
+        if (name == "PluginB")
+            hasB = true;
     }
     EXPECT_TRUE(hasA);
     EXPECT_TRUE(hasB);
@@ -431,10 +430,10 @@ TEST(PluginDependencyTest, CircularDependencyErrorInResolveDependencies) {
     auto mgr = loader.Build();
     auto result = mgr.InitializeAll();
 
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DependencyError);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DependencyError);
     // Error message should contain cycle information.
-    EXPECT_NE(result.error().message().find("cycle"), std::string::npos);
+    EXPECT_NE(result.error().message.find("cycle"), std::string::npos);
 }
 
 // ===========================================================================
@@ -507,8 +506,7 @@ TEST(PluginDependencyTest, NoDepPluginsAllResolved) {
 TEST(PluginDependencyTest, MultipleIssuesCollected) {
     TestPluginLoader loader;
     loader.Add({"CoreLib", "Core", {1, 0, 0}, {}, kPluginApiVersion});
-    loader.Add({"PluginA", "A", {1, 0, 0},
-                {"CoreLib>=2.0", "MissingDep"}, kPluginApiVersion});
+    loader.Add({"PluginA", "A", {1, 0, 0}, {"CoreLib>=2.0", "MissingDep"}, kPluginApiVersion});
 
     auto mgr = loader.Build();
     auto report = mgr.ValidateDependencies();
@@ -538,18 +536,17 @@ TEST(PluginDependencyTest, MultipleIssuesCollected) {
 TEST(PluginDependencyTest, InitializeAllWithValidConstraints) {
     TestPluginLoader loader;
     loader.Add({"CoreLib", "Core", {1, 5, 0}, {}, kPluginApiVersion});
-    loader.Add({"Feature", "Feature", {1, 0, 0}, {"CoreLib>=1.0,<2.0"},
-                kPluginApiVersion});
+    loader.Add({"Feature", "Feature", {1, 0, 0}, {"CoreLib>=1.0,<2.0"}, kPluginApiVersion});
 
     auto mgr = loader.Build();
     auto result = mgr.InitializeAll();
 
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
 
     auto stateCore = mgr.GetPluginState("CoreLib");
     auto stateFeat = mgr.GetPluginState("Feature");
-    ASSERT_TRUE(stateCore.hasValue());
-    ASSERT_TRUE(stateFeat.hasValue());
+    ASSERT_TRUE(stateCore.is_ok());
+    ASSERT_TRUE(stateFeat.is_ok());
     EXPECT_EQ(stateCore.value(), PluginState::Initialized);
     EXPECT_EQ(stateFeat.value(), PluginState::Initialized);
 }
@@ -557,24 +554,22 @@ TEST(PluginDependencyTest, InitializeAllWithValidConstraints) {
 TEST(PluginDependencyTest, InitializeAllFailsOnVersionMismatch) {
     TestPluginLoader loader;
     loader.Add({"CoreLib", "Core", {1, 0, 0}, {}, kPluginApiVersion});
-    loader.Add({"Feature", "Feature", {1, 0, 0}, {"CoreLib>=2.0"},
-                kPluginApiVersion});
+    loader.Add({"Feature", "Feature", {1, 0, 0}, {"CoreLib>=2.0"}, kPluginApiVersion});
 
     auto mgr = loader.Build();
     auto result = mgr.InitializeAll();
 
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DependencyError);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DependencyError);
 }
 
 TEST(PluginDependencyTest, InitializeAllFailsOnMissingDependency) {
     TestPluginLoader loader;
-    loader.Add({"Feature", "Feature", {1, 0, 0}, {"NonExistent"},
-                kPluginApiVersion});
+    loader.Add({"Feature", "Feature", {1, 0, 0}, {"NonExistent"}, kPluginApiVersion});
 
     auto mgr = loader.Build();
     auto result = mgr.InitializeAll();
 
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DependencyError);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DependencyError);
 }

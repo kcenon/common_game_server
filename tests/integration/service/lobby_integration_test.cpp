@@ -2,12 +2,12 @@
 /// @brief Integration tests for LobbyServer: full matchmaking flow,
 ///        party queuing, and throughput benchmark.
 
-#include <gtest/gtest.h>
+#include "cgs/service/lobby_server.hpp"
+#include "cgs/service/lobby_types.hpp"
 
 #include <vector>
 
-#include "cgs/service/lobby_server.hpp"
-#include "cgs/service/lobby_types.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 
@@ -43,7 +43,7 @@ TEST_F(LobbyIntegrationTest, FullSoloMatchmakingFlow) {
     for (uint64_t i = 1; i <= 20; ++i) {
         auto mmr = static_cast<int32_t>(1500 + i * 5);
         auto result = lobby_->enqueuePlayer(i, makeRating(mmr));
-        ASSERT_TRUE(result.hasValue()) << "Failed to enqueue player " << i;
+        ASSERT_TRUE(result.is_ok()) << "Failed to enqueue player " << i;
     }
 
     auto s1 = lobby_->stats();
@@ -70,8 +70,8 @@ TEST_F(LobbyIntegrationTest, PartyQueueAndMatch) {
     // Create two parties of 1 player each and queue them.
     auto p1 = lobby_->createParty(1, "Alice", makeRating(1500));
     auto p2 = lobby_->createParty(2, "Bob", makeRating(1520));
-    ASSERT_TRUE(p1.hasValue());
-    ASSERT_TRUE(p2.hasValue());
+    ASSERT_TRUE(p1.is_ok());
+    ASSERT_TRUE(p2.is_ok());
 
     (void)lobby_->enqueueParty(p1.value());
     (void)lobby_->enqueueParty(p2.value());
@@ -82,8 +82,10 @@ TEST_F(LobbyIntegrationTest, PartyQueueAndMatch) {
     // Verify party members were matched.
     bool hasAlice = false, hasBob = false;
     for (const auto& player : matches[0].players) {
-        if (player.playerId == 1) hasAlice = true;
-        if (player.playerId == 2) hasBob = true;
+        if (player.playerId == 1)
+            hasAlice = true;
+        if (player.playerId == 2)
+            hasBob = true;
     }
     EXPECT_TRUE(hasAlice);
     EXPECT_TRUE(hasBob);
@@ -100,7 +102,7 @@ TEST_F(LobbyIntegrationTest, PartyWithMultipleMembersQueue) {
     (void)lobby_->addPartyMember(partyId.value(), 12, "M2", makeRating(1480));
 
     auto result = lobby_->enqueueParty(partyId.value());
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
 
     // All 3 members should be queued.
     EXPECT_TRUE(lobby_->isPlayerQueued(10));

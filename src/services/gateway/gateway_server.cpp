@@ -5,7 +5,7 @@
 #include "cgs/service/gateway_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/gateway_session_manager.hpp"
 #include "cgs/service/route_table.hpp"
@@ -17,8 +17,8 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 using cgs::foundation::SessionId;
 
 // -- Helpers ------------------------------------------------------------------
@@ -91,7 +91,7 @@ struct GatewayServer::Impl {
                 std::string token(payload.begin(), payload.end());
                 auto validationResult = authServer->validateToken(token);
 
-                if (validationResult.hasError()) {
+                if (validationResult.is_err()) {
                     authFailureCount.fetch_add(1, std::memory_order_relaxed);
                     return GameResult<GatewayAction>::ok(
                         makeReply(GatewayOpcode::AuthResult, statusPayload(false)));
@@ -157,11 +157,11 @@ GatewayServer& GatewayServer::operator=(GatewayServer&&) noexcept = default;
 GameResult<void> GatewayServer::start() {
     if (impl_->running.load()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::GatewayAlreadyStarted, "gateway server is already running"));
+            makeError(ErrorCode::GatewayAlreadyStarted, "gateway server is already running"));
     }
 
     impl_->running.store(true);
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void GatewayServer::stop() {
@@ -186,15 +186,15 @@ void GatewayServer::addRoute(uint16_t opcodeMin,
 GameResult<void> GatewayServer::handleConnect(SessionId sessionId, std::string remoteAddress) {
     if (!impl_->running.load()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::GatewayNotStarted, "gateway server is not running"));
+            makeError(ErrorCode::GatewayNotStarted, "gateway server is not running"));
     }
 
     if (!impl_->sessions.createSession(sessionId, std::move(remoteAddress))) {
-        return GameResult<void>::err(GameError(ErrorCode::ConnectionLimitReached,
+        return GameResult<void>::err(makeError(ErrorCode::ConnectionLimitReached,
                                                "connection limit reached or duplicate session"));
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void GatewayServer::handleDisconnect(SessionId sessionId) {
@@ -210,13 +210,13 @@ GameResult<GatewayAction> GatewayServer::handleMessage(SessionId sessionId,
                                                        std::vector<uint8_t> payload) {
     if (!impl_->running.load()) {
         return GameResult<GatewayAction>::err(
-            GameError(ErrorCode::GatewayNotStarted, "gateway server is not running"));
+            makeError(ErrorCode::GatewayNotStarted, "gateway server is not running"));
     }
 
     auto session = impl_->sessions.getSession(sessionId);
     if (!session.has_value()) {
         return GameResult<GatewayAction>::err(
-            GameError(ErrorCode::SessionNotFound, "session not found"));
+            makeError(ErrorCode::SessionNotFound, "session not found"));
     }
 
     // Rate limit check using the client's IP address.
@@ -224,7 +224,7 @@ GameResult<GatewayAction> GatewayServer::handleMessage(SessionId sessionId,
         impl_->rateLimitHits.fetch_add(1, std::memory_order_relaxed);
         impl_->messagesDropped.fetch_add(1, std::memory_order_relaxed);
         return GameResult<GatewayAction>::err(
-            GameError(ErrorCode::GatewayRateLimited, "rate limit exceeded"));
+            makeError(ErrorCode::GatewayRateLimited, "rate limit exceeded"));
     }
 
     // Update activity timestamp.
@@ -246,7 +246,7 @@ GameResult<GatewayAction> GatewayServer::handleMessage(SessionId sessionId,
     if (match->requiresAuth && session->state != ClientState::Authenticated) {
         impl_->messagesDropped.fetch_add(1, std::memory_order_relaxed);
         return GameResult<GatewayAction>::err(
-            GameError(ErrorCode::ClientNotAuthenticated, "authentication required for this route"));
+            makeError(ErrorCode::ClientNotAuthenticated, "authentication required for this route"));
     }
 
     impl_->messagesRouted.fetch_add(1, std::memory_order_relaxed);
@@ -259,16 +259,16 @@ GameResult<void> GatewayServer::initiateServerTransfer(SessionId sessionId,
                                                        std::string targetService) {
     if (!impl_->running.load()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::GatewayNotStarted, "gateway server is not running"));
+            makeError(ErrorCode::GatewayNotStarted, "gateway server is not running"));
     }
 
     if (!impl_->sessions.beginMigration(sessionId, std::move(targetService))) {
-        return GameResult<void>::err(GameError(ErrorCode::MigrationFailed,
+        return GameResult<void>::err(makeError(ErrorCode::MigrationFailed,
                                                "cannot begin migration (session not authenticated "
                                                "or not found)"));
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Maintenance --------------------------------------------------------------

@@ -8,6 +8,7 @@ add_library(cgs_service_gateway
 target_link_libraries(cgs_service_gateway
     PUBLIC cgs_core
     PUBLIC cgs_service_auth
+    PRIVATE thread_system::thread_system
 )
 add_library(cgs::service_gateway ALIAS cgs_service_gateway)
 

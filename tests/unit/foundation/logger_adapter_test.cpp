@@ -1,4 +1,5 @@
-#include <gtest/gtest.h>
+#include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_logger.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -7,17 +8,16 @@
 #include <thread>
 #include <vector>
 
-#include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_logger.hpp"
+#include <gtest/gtest.h>
 
 // kcenon headers for test infrastructure (mock logger registration)
 #include <kcenon/common/interfaces/global_logger_registry.h>
 #include <kcenon/common/interfaces/logger_interface.h>
 
 using namespace cgs::foundation;
-using kcenon::common::interfaces::log_level;
-using kcenon::common::interfaces::ILogger;
 using kcenon::common::interfaces::GlobalLoggerRegistry;
+using kcenon::common::interfaces::ILogger;
+using kcenon::common::interfaces::log_level;
 
 // ---------------------------------------------------------------------------
 // MockLogger: captures log messages for assertion
@@ -30,8 +30,7 @@ struct LogRecord {
 
 class MockLogger : public ILogger {
 public:
-    kcenon::common::VoidResult log(log_level level,
-                                    const std::string& message) override {
+    kcenon::common::VoidResult log(log_level level, const std::string& message) override {
         std::lock_guard lock(mutex_);
         records_.push_back({level, message});
         logCount_.fetch_add(1, std::memory_order_relaxed);
@@ -39,13 +38,13 @@ public:
     }
 
     kcenon::common::VoidResult log(
-        log_level level, std::string_view message,
+        log_level level,
+        std::string_view message,
         const kcenon::common::interfaces::source_location& /*loc*/) override {
         return log(level, std::string(message));
     }
 
-    kcenon::common::VoidResult log(
-        const kcenon::common::interfaces::log_entry& entry) override {
+    kcenon::common::VoidResult log(const kcenon::common::interfaces::log_entry& entry) override {
         return log(entry.level, entry.message);
     }
 
@@ -58,9 +57,7 @@ public:
         return kcenon::common::VoidResult::ok(std::monostate{});
     }
 
-    log_level get_level() const override {
-        return minLevel_.load(std::memory_order_acquire);
-    }
+    log_level get_level() const override { return minLevel_.load(std::memory_order_acquire); }
 
     kcenon::common::VoidResult flush() override {
         flushed_.store(true, std::memory_order_release);
@@ -73,13 +70,9 @@ public:
         return records_;
     }
 
-    std::size_t logCount() const {
-        return logCount_.load(std::memory_order_relaxed);
-    }
+    std::size_t logCount() const { return logCount_.load(std::memory_order_relaxed); }
 
-    bool wasFlushed() const {
-        return flushed_.load(std::memory_order_acquire);
-    }
+    bool wasFlushed() const { return flushed_.load(std::memory_order_acquire); }
 
     void reset() {
         std::lock_guard lock(mutex_);
@@ -109,9 +102,7 @@ protected:
         registry.set_default_logger(mockLogger_);
     }
 
-    void TearDown() override {
-        GlobalLoggerRegistry::instance().clear();
-    }
+    void TearDown() override { GlobalLoggerRegistry::instance().clear(); }
 
     std::shared_ptr<MockLogger> mockLogger_;
 };
@@ -126,9 +117,9 @@ TEST(LoggerErrorCodeTest, SubsystemLookup) {
     EXPECT_EQ(errorSubsystem(ErrorCode::LoggerFlushFailed), "Logger");
 }
 
-TEST(LoggerErrorCodeTest, GameErrorSubsystem) {
-    GameError err(ErrorCode::LoggerFlushFailed, "test");
-    EXPECT_EQ(err.subsystem(), "Logger");
+TEST(LoggerErrorCodeTest, ErrorInfoSubsystem) {
+    auto err = makeError(ErrorCode::LoggerFlushFailed, "test");
+    EXPECT_EQ(err.module, "Logger");
 }
 
 // ---------------------------------------------------------------------------
@@ -309,8 +300,7 @@ TEST_F(GameLoggerTest, LogWithContextIncludesFields) {
     ctx.traceId = "abc-123";
     ctx.extra["damage"] = "150";
 
-    logger.logWithContext(LogLevel::Debug, LogCategory::Combat,
-                          "Damage applied", ctx);
+    logger.logWithContext(LogLevel::Debug, LogCategory::Combat, "Damage applied", ctx);
 
     auto records = mockLogger_->records();
     ASSERT_EQ(records.size(), 1u);
@@ -328,7 +318,7 @@ TEST_F(GameLoggerTest, LogWithEmptyContextOmitsBraces) {
     GameLogger logger;
     logger.setCategoryLevel(LogCategory::Core, LogLevel::Info);
 
-    LogContext ctx; // All fields empty
+    LogContext ctx;  // All fields empty
     logger.logWithContext(LogLevel::Info, LogCategory::Core, "No context", ctx);
 
     auto records = mockLogger_->records();
@@ -353,8 +343,7 @@ TEST_F(GameLoggerTest, LogWithSessionId) {
 
     LogContext ctx;
     ctx.sessionId = SessionId(999);
-    logger.logWithContext(LogLevel::Info, LogCategory::Network,
-                          "Session connected", ctx);
+    logger.logWithContext(LogLevel::Info, LogCategory::Network, "Session connected", ctx);
 
     auto records = mockLogger_->records();
     ASSERT_EQ(records.size(), 1u);
@@ -368,7 +357,7 @@ TEST_F(GameLoggerTest, LogWithSessionId) {
 TEST_F(GameLoggerTest, FlushDelegatesToLogger) {
     GameLogger logger;
     auto result = logger.flush();
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_TRUE(mockLogger_->wasFlushed());
 }
 
@@ -431,9 +420,9 @@ TEST_F(GameLoggerTest, ConcurrentLoggingIsSafe) {
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&logger, t] {
             for (int i = 0; i < kMessagesPerThread; ++i) {
-                logger.log(LogLevel::Info, LogCategory::Core,
-                           "thread " + std::to_string(t) + " msg " +
-                               std::to_string(i));
+                logger.log(LogLevel::Info,
+                           LogCategory::Core,
+                           "thread " + std::to_string(t) + " msg " + std::to_string(i));
             }
         });
     }
@@ -461,20 +450,17 @@ TEST_F(GameLoggerTest, ThroughputBenchmark) {
     }
     auto end = std::chrono::steady_clock::now();
 
-    auto elapsed =
-        std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
     double seconds = static_cast<double>(elapsed.count()) / 1'000'000.0;
     double msgPerSec = static_cast<double>(kIterations) / seconds;
 
     // Report throughput (informational)
-    std::cout << "[Benchmark] " << kIterations << " messages in "
-              << elapsed.count() << " us (" << msgPerSec / 1'000'000.0
-              << "M msg/sec)" << std::endl;
+    std::cout << "[Benchmark] " << kIterations << " messages in " << elapsed.count() << " us ("
+              << msgPerSec / 1'000'000.0 << "M msg/sec)" << std::endl;
 
     // Soft assertion: conservative threshold for Debug builds on shared CI
     // runners. The 4.3M msg/sec SRS target applies to optimized Release builds.
-    EXPECT_GT(msgPerSec, 100'000.0)
-        << "Throughput below 100K msg/sec — possible environment issue";
+    EXPECT_GT(msgPerSec, 100'000.0) << "Throughput below 100K msg/sec — possible environment issue";
 }
 
 // ---------------------------------------------------------------------------
@@ -493,17 +479,79 @@ TEST(GameLoggerBenchmarkTest, FilteredThroughputBenchmark) {
     }
     auto end = std::chrono::steady_clock::now();
 
-    auto elapsed =
-        std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
     double seconds = static_cast<double>(elapsed.count()) / 1'000'000.0;
     double msgPerSec = static_cast<double>(kIterations) / seconds;
 
-    std::cout << "[Benchmark] " << kIterations << " filtered messages in "
-              << elapsed.count() << " us (" << msgPerSec / 1'000'000.0
-              << "M msg/sec)" << std::endl;
+    std::cout << "[Benchmark] " << kIterations << " filtered messages in " << elapsed.count()
+              << " us (" << msgPerSec / 1'000'000.0 << "M msg/sec)" << std::endl;
 
     // Filtered messages should be fast (atomic load + compare only).
     // Conservative threshold for Debug builds on shared CI runners.
     EXPECT_GT(msgPerSec, 1'000'000.0)
         << "Filtered throughput below 1M msg/sec — possible environment issue";
+}
+
+// ---------------------------------------------------------------------------
+// Real kcenon::logger backend (no NullLogger fallback) & JSON/OTel mode
+// ---------------------------------------------------------------------------
+
+TEST(GameLoggerNativeBackendTest, StandaloneLoggerFlushesWithoutNullFallback) {
+    GlobalLoggerRegistry::instance().clear();
+    GameLogger logger;
+    logger.setCategoryLevel(LogCategory::Core, LogLevel::Off);
+    auto flushRes = logger.flush();
+    EXPECT_TRUE(flushRes.is_ok());
+}
+
+TEST_F(GameLoggerTest, JsonModeUsesKcenonJsonFormatterAndOtelContext) {
+    GameLogger logger;
+    logger.setCategoryLevel(LogCategory::Combat, LogLevel::Debug);
+    logger.setJsonMode(true);
+    EXPECT_TRUE(logger.isJsonMode());
+
+    CorrelationScope scope("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331");
+    EXPECT_EQ(CorrelationScope::current(), "0af7651916cd43dd8448eb211c80319c");
+
+    LogContext ctx;
+    ctx.playerId = PlayerId(42);
+    ctx.entityId = EntityId(100);
+    ctx.sessionId = SessionId(7);
+    ctx.extra["damage"] = "150";
+
+    logger.logWithContext(LogLevel::Debug, LogCategory::Combat, "Damage hit", ctx);
+
+    auto records = mockLogger_->records();
+    ASSERT_EQ(records.size(), 1u);
+    const auto& json = records[0].message;
+    EXPECT_EQ(json.front(), '{');
+    EXPECT_EQ(json.back(), '}');
+    EXPECT_EQ(json.find('\n'), std::string::npos);
+    EXPECT_NE(json.find("\"category\":\"Combat\""), std::string::npos);
+    EXPECT_NE(json.find("\"message\":\"Damage hit\""), std::string::npos);
+    EXPECT_NE(json.find("\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\""), std::string::npos);
+    EXPECT_NE(json.find("\"span_id\":\"b7ad6b7169203331\""), std::string::npos);
+    EXPECT_NE(json.find("\"player_id\":42"), std::string::npos);
+    EXPECT_NE(json.find("\"entity_id\":100"), std::string::npos);
+    EXPECT_NE(json.find("\"session_id\":7"), std::string::npos);
+    EXPECT_NE(json.find("\"damage\":\"150\""), std::string::npos);
+}
+
+TEST(CorrelationScopeTest, GeneratesValidUuidV4AndRestoresScope) {
+    const auto id1 = generateCorrelationId();
+    const auto id2 = generateCorrelationId();
+    EXPECT_EQ(id1.size(), 36u);
+    EXPECT_NE(id1, id2);
+
+    EXPECT_TRUE(CorrelationScope::current().empty());
+    {
+        CorrelationScope outer("outer-corr");
+        EXPECT_EQ(CorrelationScope::current(), "outer-corr");
+        {
+            CorrelationScope inner("inner-corr");
+            EXPECT_EQ(CorrelationScope::current(), "inner-corr");
+        }
+        EXPECT_EQ(CorrelationScope::current(), "outer-corr");
+    }
+    EXPECT_TRUE(CorrelationScope::current().empty());
 }

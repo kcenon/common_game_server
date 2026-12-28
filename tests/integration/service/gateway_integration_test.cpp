@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/types.hpp"
 #include "cgs/service/auth_server.hpp"
@@ -13,6 +11,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::ErrorCode;
@@ -36,8 +36,7 @@ protected:
         authConfig.rateLimitMaxAttempts = 1000;
         authConfig.rateLimitWindow = std::chrono::seconds{60};
 
-        authServer_ = std::make_shared<AuthServer>(
-            std::move(authConfig), userRepo, tokenStore);
+        authServer_ = std::make_shared<AuthServer>(std::move(authConfig), userRepo, tokenStore);
 
         GatewayConfig gwConfig;
         gwConfig.maxConnections = 1000;
@@ -46,23 +45,21 @@ protected:
         gwConfig.authTimeout = std::chrono::seconds{1};
         gwConfig.idleTimeout = std::chrono::seconds{2};
 
-        gateway_ = std::make_unique<GatewayServer>(
-            std::move(gwConfig), authServer_);
+        gateway_ = std::make_unique<GatewayServer>(std::move(gwConfig), authServer_);
 
         gateway_->addRoute(0x0100, 0x01FF, "game");
         gateway_->addRoute(0x0200, 0x02FF, "lobby");
 
         auto startResult = gateway_->start();
-        ASSERT_TRUE(startResult.hasValue());
+        ASSERT_TRUE(startResult.is_ok());
     }
 
     std::string registerAndLogin(const std::string& username) {
-        auto reg = authServer_->registerUser(
-            {username, username + "@test.com", "StrongPass1!"});
-        EXPECT_TRUE(reg.hasValue());
+        auto reg = authServer_->registerUser({username, username + "@test.com", "StrongPass1!"});
+        EXPECT_TRUE(reg.is_ok());
 
         auto login = authServer_->login(username, "StrongPass1!", "127.0.0.1");
-        EXPECT_TRUE(login.hasValue());
+        EXPECT_TRUE(login.is_ok());
         return login.value().accessToken;
     }
 
@@ -88,13 +85,11 @@ TEST_F(GatewayIntegrationTest, MultiClientRoundTrip) {
     // All clients connect and authenticate.
     for (std::size_t i = 0; i < static_cast<std::size_t>(kClients); ++i) {
         auto sessionId = sid(i + 1);
-        ASSERT_TRUE(gateway_->handleConnect(
-            sessionId, "10.0.0." + std::to_string(i + 1)).hasValue());
+        ASSERT_TRUE(gateway_->handleConnect(sessionId, "10.0.0." + std::to_string(i + 1)).is_ok());
 
         std::vector<uint8_t> payload(tokens[i].begin(), tokens[i].end());
-        auto authResult = gateway_->handleMessage(
-            sessionId, GatewayOpcode::Authenticate, payload);
-        ASSERT_TRUE(authResult.hasValue());
+        auto authResult = gateway_->handleMessage(sessionId, GatewayOpcode::Authenticate, payload);
+        ASSERT_TRUE(authResult.is_ok());
         EXPECT_EQ(authResult.value().replyPayload[0], 0x00);
     }
 
@@ -107,13 +102,12 @@ TEST_F(GatewayIntegrationTest, MultiClientRoundTrip) {
     for (std::size_t i = 0; i < static_cast<std::size_t>(kClients); ++i) {
         auto sessionId = sid(i + 1);
         auto result = gateway_->handleMessage(sessionId, 0x0150, {0xAA});
-        ASSERT_TRUE(result.hasValue());
+        ASSERT_TRUE(result.is_ok());
         EXPECT_EQ(result.value().type, GatewayActionType::Forward);
         EXPECT_EQ(result.value().targetService, "game");
     }
 
-    EXPECT_EQ(gateway_->stats().messagesRouted,
-              static_cast<uint64_t>(kClients));
+    EXPECT_EQ(gateway_->stats().messagesRouted, static_cast<uint64_t>(kClients));
 
     // All clients disconnect.
     for (std::size_t i = 0; i < static_cast<std::size_t>(kClients); ++i) {
@@ -128,15 +122,14 @@ TEST_F(GatewayIntegrationTest, MultiClientRoundTrip) {
 // =============================================================================
 
 TEST_F(GatewayIntegrationTest, ExpiredAuthCleanup) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleConnect(sid(2), "10.0.0.2").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(gateway_->handleConnect(sid(2), "10.0.0.2").is_ok());
 
     // Authenticate only client 2.
     auto token = registerAndLogin("auth_user");
     std::vector<uint8_t> payload(token.begin(), token.end());
-    auto authResult = gateway_->handleMessage(
-        sid(2), GatewayOpcode::Authenticate, payload);
-    ASSERT_TRUE(authResult.hasValue());
+    auto authResult = gateway_->handleMessage(sid(2), GatewayOpcode::Authenticate, payload);
+    ASSERT_TRUE(authResult.is_ok());
 
     // Wait for auth timeout (1 second + margin).
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
@@ -159,9 +152,8 @@ TEST_F(GatewayIntegrationTest, IdleSessionCleanup) {
     auto token = registerAndLogin("idle_user");
     std::vector<uint8_t> payload(token.begin(), token.end());
 
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, payload).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, payload).is_ok());
 
     // Wait for idle timeout (2 seconds + margin).
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
@@ -180,33 +172,30 @@ TEST_F(GatewayIntegrationTest, MigrationDoesNotInterruptRouting) {
     auto token = registerAndLogin("migrating_user");
     std::vector<uint8_t> payload(token.begin(), token.end());
 
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, payload).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, payload).is_ok());
 
     // Route a message before migration.
     auto r1 = gateway_->handleMessage(sid(1), 0x0150, {});
-    ASSERT_TRUE(r1.hasValue());
+    ASSERT_TRUE(r1.is_ok());
     EXPECT_EQ(r1.value().targetService, "game");
 
     // Initiate migration.
-    ASSERT_TRUE(
-        gateway_->initiateServerTransfer(sid(1), "game-server-2").hasValue());
+    ASSERT_TRUE(gateway_->initiateServerTransfer(sid(1), "game-server-2").is_ok());
 
     // During migration, auth-required routes should fail because the
     // session state is Migrating, not Authenticated.
     auto r2 = gateway_->handleMessage(sid(1), 0x0150, {});
-    EXPECT_TRUE(r2.hasError());
-    EXPECT_EQ(r2.error().code(), ErrorCode::ClientNotAuthenticated);
+    EXPECT_TRUE(r2.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(r2.error()), ErrorCode::ClientNotAuthenticated);
 
     // Complete migration.
-    auto ack = gateway_->handleMessage(
-        sid(1), GatewayOpcode::MigrationAck, {});
-    ASSERT_TRUE(ack.hasValue());
+    auto ack = gateway_->handleMessage(sid(1), GatewayOpcode::MigrationAck, {});
+    ASSERT_TRUE(ack.is_ok());
 
     // After migration completes, routing works again.
     auto r3 = gateway_->handleMessage(sid(1), 0x0250, {});
-    ASSERT_TRUE(r3.hasValue());
+    ASSERT_TRUE(r3.is_ok());
     EXPECT_EQ(r3.value().targetService, "lobby");
 }
 
@@ -226,33 +215,30 @@ TEST_F(GatewayIntegrationTest, MessageRoutingThroughput) {
 
     GatewayServer benchGw(std::move(benchConfig), benchAuth);
     benchGw.addRoute(0x0100, 0x01FF, "game");
-    ASSERT_TRUE(benchGw.start().hasValue());
+    ASSERT_TRUE(benchGw.start().is_ok());
 
     auto token = registerAndLogin("bench_user");
     std::vector<uint8_t> payload(token.begin(), token.end());
 
-    ASSERT_TRUE(benchGw.handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(benchGw.handleMessage(
-        sid(1), GatewayOpcode::Authenticate, payload).hasValue());
+    ASSERT_TRUE(benchGw.handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(benchGw.handleMessage(sid(1), GatewayOpcode::Authenticate, payload).is_ok());
 
     constexpr int kMessages = 1000;
     auto start = std::chrono::steady_clock::now();
 
     for (int i = 0; i < kMessages; ++i) {
         auto result = benchGw.handleMessage(sid(1), 0x0150, {0x01});
-        ASSERT_TRUE(result.hasValue());
+        ASSERT_TRUE(result.is_ok());
     }
 
     auto elapsed = std::chrono::steady_clock::now() - start;
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
 
-    EXPECT_EQ(benchGw.stats().messagesRouted,
-              static_cast<uint64_t>(kMessages));
+    EXPECT_EQ(benchGw.stats().messagesRouted, static_cast<uint64_t>(kMessages));
 
     if (ms.count() > 0) {
         auto throughput = (kMessages * 1000) / ms.count();
-        std::cout << "[BENCHMARK] Gateway routed " << kMessages
-                  << " messages in " << ms.count() << "ms ("
-                  << throughput << " msg/sec)" << std::endl;
+        std::cout << "[BENCHMARK] Gateway routed " << kMessages << " messages in " << ms.count()
+                  << "ms (" << throughput << " msg/sec)" << std::endl;
     }
 }

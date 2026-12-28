@@ -4,7 +4,7 @@
 #include "cgs/service/map_instance_manager.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 namespace cgs::service {
 
@@ -16,8 +16,8 @@ cgs::foundation::GameResult<uint32_t> MapInstanceManager::createInstance(uint32_
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (instances_.size() >= static_cast<std::size_t>(maxInstances_)) {
-        return cgs::Result<uint32_t, cgs::foundation::GameError>::err(
-            cgs::foundation::GameError(cgs::foundation::ErrorCode::MapInstanceLimitReached,
+        return cgs::foundation::GameResult<uint32_t>::err(
+            cgs::foundation::makeError(cgs::foundation::ErrorCode::MapInstanceLimitReached,
                                        "Maximum number of map instances reached"));
     }
 
@@ -33,7 +33,7 @@ cgs::foundation::GameResult<uint32_t> MapInstanceManager::createInstance(uint32_
     uint32_t id = info.instanceId;
     instances_.emplace(id, std::move(info));
 
-    return cgs::Result<uint32_t, cgs::foundation::GameError>::ok(id);
+    return cgs::foundation::GameResult<uint32_t>::ok(id);
 }
 
 cgs::foundation::GameResult<void> MapInstanceManager::destroyInstance(uint32_t instanceId) {
@@ -41,18 +41,18 @@ cgs::foundation::GameResult<void> MapInstanceManager::destroyInstance(uint32_t i
 
     auto it = instances_.find(instanceId);
     if (it == instances_.end()) {
-        return cgs::Result<void, cgs::foundation::GameError>::err(cgs::foundation::GameError(
+        return cgs::foundation::GameResult<void>::err(cgs::foundation::makeError(
             cgs::foundation::ErrorCode::MapInstanceNotFound, "Map instance not found"));
     }
 
     if (it->second.playerCount > 0) {
-        return cgs::Result<void, cgs::foundation::GameError>::err(
-            cgs::foundation::GameError(cgs::foundation::ErrorCode::MapInstanceInvalidState,
+        return cgs::foundation::GameResult<void>::err(
+            cgs::foundation::makeError(cgs::foundation::ErrorCode::MapInstanceInvalidState,
                                        "Cannot destroy instance with active players"));
     }
 
     instances_.erase(it);
-    return cgs::Result<void, cgs::foundation::GameError>::ok();
+    return cgs::foundation::GameResult<void>::ok(std::monostate{});
 }
 
 bool MapInstanceManager::setInstanceState(uint32_t instanceId, InstanceState state) {

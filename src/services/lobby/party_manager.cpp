@@ -4,7 +4,7 @@
 #include "cgs/service/party_manager.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -12,8 +12,8 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
 PartyManager::PartyManager(uint32_t maxPartySize) : maxPartySize_(maxPartySize) {}
 
@@ -26,7 +26,7 @@ GameResult<PartyId> PartyManager::createParty(uint64_t leaderId,
 
     if (playerParty_.contains(leaderId)) {
         return GameResult<PartyId>::err(
-            GameError(ErrorCode::PlayerAlreadyInParty, "player is already in a party"));
+            makeError(ErrorCode::PlayerAlreadyInParty, "player is already in a party"));
     }
 
     auto partyId = nextPartyId();
@@ -54,16 +54,16 @@ GameResult<void> PartyManager::disbandParty(PartyId partyId, uint64_t requesterI
 
     auto it = parties_.find(partyId);
     if (it == parties_.end()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party not found"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party not found"));
     }
 
     if (it->second.leaderId != requesterId) {
         return GameResult<void>::err(
-            GameError(ErrorCode::NotPartyLeader, "only the party leader can disband the party"));
+            makeError(ErrorCode::NotPartyLeader, "only the party leader can disband the party"));
     }
 
     removePartyInternal(partyId);
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Member management --------------------------------------------------------
@@ -76,18 +76,18 @@ GameResult<void> PartyManager::addMember(PartyId partyId,
 
     if (playerParty_.contains(playerId)) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PlayerAlreadyInParty, "player is already in a party"));
+            makeError(ErrorCode::PlayerAlreadyInParty, "player is already in a party"));
     }
 
     auto it = parties_.find(partyId);
     if (it == parties_.end()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party not found"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party not found"));
     }
 
     auto& party = it->second;
 
     if (party.members.size() >= static_cast<std::size_t>(party.maxSize)) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyFull, "party is full"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyFull, "party is full"));
     }
 
     PartyMember member;
@@ -98,7 +98,7 @@ GameResult<void> PartyManager::addMember(PartyId partyId,
 
     playerParty_.emplace(playerId, partyId);
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<void> PartyManager::removeMember(PartyId partyId, uint64_t playerId) {
@@ -106,7 +106,7 @@ GameResult<void> PartyManager::removeMember(PartyId partyId, uint64_t playerId) 
 
     auto partyIt = parties_.find(partyId);
     if (partyIt == parties_.end()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party not found"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party not found"));
     }
 
     auto& party = partyIt->second;
@@ -119,20 +119,20 @@ GameResult<void> PartyManager::removeMember(PartyId partyId, uint64_t playerId) 
 
     if (memberIt == party.members.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PlayerNotInParty, "player is not in the party"));
+            makeError(ErrorCode::PlayerNotInParty, "player is not in the party"));
     }
 
     // If the leader leaves, disband the entire party.
     if (playerId == party.leaderId) {
         removePartyInternal(partyId);
-        return GameResult<void>::ok();
+        return GameResult<void>::ok(std::monostate{});
     }
 
     // Remove non-leader member.
     party.members.erase(memberIt);
     playerParty_.erase(playerId);
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<void> PartyManager::promoteLeader(PartyId partyId,
@@ -142,14 +142,14 @@ GameResult<void> PartyManager::promoteLeader(PartyId partyId,
 
     auto it = parties_.find(partyId);
     if (it == parties_.end()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party not found"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party not found"));
     }
 
     auto& party = it->second;
 
     if (party.leaderId != requesterId) {
         return GameResult<void>::err(
-            GameError(ErrorCode::NotPartyLeader, "only the party leader can promote"));
+            makeError(ErrorCode::NotPartyLeader, "only the party leader can promote"));
     }
 
     // Verify new leader is in the party.
@@ -160,12 +160,12 @@ GameResult<void> PartyManager::promoteLeader(PartyId partyId,
 
     if (memberIt == party.members.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PlayerNotInParty, "target player is not in the party"));
+            makeError(ErrorCode::PlayerNotInParty, "target player is not in the party"));
     }
 
     party.leaderId = newLeaderId;
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Queue integration --------------------------------------------------------
@@ -175,11 +175,11 @@ GameResult<void> PartyManager::setInQueue(PartyId partyId, bool inQueue) {
 
     auto it = parties_.find(partyId);
     if (it == parties_.end()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party not found"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party not found"));
     }
 
     it->second.inQueue = inQueue;
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Queries ------------------------------------------------------------------

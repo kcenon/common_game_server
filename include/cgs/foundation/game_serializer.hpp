@@ -1,41 +1,35 @@
 #pragma once
 
 /// @file game_serializer.hpp
-/// @brief GameSerializer providing binary/JSON serialization with schema
-///        versioning and compile-time field registration via CGS_SERIALIZABLE.
+/// @brief GameSerializer backed by kcenon::container::value_container (MessagePack
+///        and JSON serialization, schema building, and CGS_SERIALIZABLE traits).
 ///
-/// Template-heavy header: binary and JSON serialization logic must reside
-/// here because they operate on user-defined types through SerializableTraits.
-/// When container_system becomes available, only the implementation file and
-/// CMakeLists.txt need to change.
 /// Part of the Container System Adapter (SDS-MOD-007).
 
 #include "cgs/foundation/game_result.hpp"
 
-#include <algorithm>
 #include <cstdint>
-#include <cstring>
+#include <kcenon/container/container.h>
+#include <kcenon/container/schema.h>
 #include <memory>
 #include <span>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <variant>
 #include <vector>
+#include <yaml-cpp/yaml.h>
 
 namespace cgs::foundation {
 
-// ── Forward declarations ────────────────────────────────────────────────────
+// ── Specialization point & field descriptor ─────────────────────────────────
 
-/// Specialization point for compile-time field registration.
-/// Users specialize this via the CGS_SERIALIZABLE macro.
+/// Specialization point for compile-time field registration via CGS_SERIALIZABLE.
 template <typename T>
 struct SerializableTraits {
     static constexpr bool is_serializable = false;
 };
-
-// ── Field descriptor ────────────────────────────────────────────────────────
 
 /// Describes a single serializable field: its name and pointer-to-member.
 template <typename T, typename M>
@@ -50,11 +44,8 @@ constexpr FieldDescriptor<T, M> field(const char* name, M T::* ptr) {
     return {name, ptr};
 }
 
-// ── detail:: implementation helpers ─────────────────────────────────────────
-
 namespace detail {
 
-/// Check if a type has been registered with CGS_SERIALIZABLE.
 template <typename T, typename = void>
 struct is_serializable : std::false_type {};
 
@@ -64,8 +55,6 @@ struct is_serializable<T, std::void_t<decltype(SerializableTraits<T>::schema_ver
 
 template <typename T>
 inline constexpr bool is_serializable_v = is_serializable<T>::value;
-
-// ── Tuple iteration ─────────────────────────────────────────────────────
 
 template <typename Tuple, typename Func, std::size_t... Is>
 void forEachFieldImpl(const Tuple& t, Func&& f, std::index_sequence<Is...>) {
@@ -78,312 +67,126 @@ void forEachField(const Tuple& t, Func&& f) {
         t, std::forward<Func>(f), std::make_index_sequence<std::tuple_size_v<Tuple>>{});
 }
 
-// ── Binary write helpers ────────────────────────────────────────────────
-
-inline void writeBytes(std::vector<uint8_t>& buf, const void* data, std::size_t n) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    buf.insert(buf.end(), p, p + n);
-}
-
 template <typename T>
-void writePrimitive(std::vector<uint8_t>& buf, const T& val) {
-    writeBytes(buf, &val, sizeof(T));
-}
-
-inline void writeString(std::vector<uint8_t>& buf, const std::string& val) {
-    auto len = static_cast<uint32_t>(val.size());
-    writePrimitive(buf, len);
-    writeBytes(buf, val.data(), val.size());
-}
-
-template <typename T>
-void writeBinaryField(std::vector<uint8_t>& buf, const T& val) {
+constexpr kcenon::container::value_types containerValueType() noexcept {
     if constexpr (std::is_same_v<T, bool>) {
-        uint8_t b = val ? 1 : 0;
-        writePrimitive(buf, b);
+        return kcenon::container::value_types::bool_value;
     } else if constexpr (std::is_same_v<T, std::string>) {
-        writeString(buf, val);
-    } else if constexpr (std::is_arithmetic_v<T>) {
-        writePrimitive(buf, val);
-    }
-}
-
-// ── Binary read helpers ─────────────────────────────────────────────────
-
-struct BinaryReader {
-    std::span<const uint8_t> data;
-    std::size_t pos = 0;
-
-    [[nodiscard]] bool canRead(std::size_t n) const { return pos + n <= data.size(); }
-
-    template <typename T>
-    bool readPrimitive(T& val) {
-        if (!canRead(sizeof(T)))
-            return false;
-        std::memcpy(&val, data.data() + pos, sizeof(T));
-        pos += sizeof(T);
-        return true;
-    }
-
-    bool readString(std::string& val) {
-        uint32_t len = 0;
-        if (!readPrimitive(len))
-            return false;
-        if (!canRead(len))
-            return false;
-        val.assign(reinterpret_cast<const char*>(data.data() + pos), len);
-        pos += len;
-        return true;
-    }
-};
-
-template <typename T>
-bool readBinaryField(BinaryReader& reader, T& val) {
-    if constexpr (std::is_same_v<T, bool>) {
-        uint8_t b = 0;
-        if (!reader.readPrimitive(b))
-            return false;
-        val = (b != 0);
-        return true;
-    } else if constexpr (std::is_same_v<T, std::string>) {
-        return reader.readString(val);
-    } else if constexpr (std::is_arithmetic_v<T>) {
-        return reader.readPrimitive(val);
-    }
-    return false;
-}
-
-// ── JSON write helpers ──────────────────────────────────────────────────
-
-inline std::string escapeJson(std::string_view sv) {
-    std::string out;
-    out.reserve(sv.size());
-    for (char c : sv) {
-        switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                out += c;
-                break;
-        }
-    }
-    return out;
-}
-
-template <typename T>
-void writeJsonField(std::ostringstream& out, const char* name, const T& val) {
-    out << '"' << name << "\":";
-    if constexpr (std::is_same_v<T, bool>) {
-        out << (val ? "true" : "false");
-    } else if constexpr (std::is_same_v<T, std::string>) {
-        out << '"' << escapeJson(val) << '"';
-    } else if constexpr (std::is_floating_point_v<T>) {
-        out << val;
+        return kcenon::container::value_types::string_value;
+    } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+        return kcenon::container::value_types::bytes_value;
+    } else if constexpr (std::is_same_v<T, float>) {
+        return kcenon::container::value_types::float_value;
+    } else if constexpr (std::is_same_v<T, double>) {
+        return kcenon::container::value_types::double_value;
     } else if constexpr (std::is_signed_v<T>) {
-        out << static_cast<int64_t>(val);
+        return sizeof(T) > 4 ? kcenon::container::value_types::llong_value
+                             : kcenon::container::value_types::int_value;
     } else if constexpr (std::is_unsigned_v<T>) {
-        out << static_cast<uint64_t>(val);
+        return sizeof(T) > 4 ? kcenon::container::value_types::ullong_value
+                             : kcenon::container::value_types::uint_value;
+    } else {
+        return kcenon::container::value_types::null_value;
     }
 }
 
-// ── JSON read helpers ───────────────────────────────────────────────────
-
-struct JsonReader {
-    std::string_view data;
-    std::size_t pos = 0;
-
-    void skipWhitespace() {
-        while (pos < data.size() &&
-               (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\n' || data[pos] == '\r')) {
-            ++pos;
-        }
-    }
-
-    bool expect(char c) {
-        skipWhitespace();
-        if (pos < data.size() && data[pos] == c) {
-            ++pos;
-            return true;
-        }
-        return false;
-    }
-
-    bool readQuotedString(std::string& out) {
-        skipWhitespace();
-        if (pos >= data.size() || data[pos] != '"')
-            return false;
-        ++pos;
-        out.clear();
-        while (pos < data.size() && data[pos] != '"') {
-            if (data[pos] == '\\') {
-                ++pos;
-                if (pos >= data.size())
-                    return false;
-                switch (data[pos]) {
-                    case '"':
-                        out += '"';
-                        break;
-                    case '\\':
-                        out += '\\';
-                        break;
-                    case 'b':
-                        out += '\b';
-                        break;
-                    case 'f':
-                        out += '\f';
-                        break;
-                    case 'n':
-                        out += '\n';
-                        break;
-                    case 'r':
-                        out += '\r';
-                        break;
-                    case 't':
-                        out += '\t';
-                        break;
-                    default:
-                        out += data[pos];
-                        break;
-                }
-            } else {
-                out += data[pos];
-            }
-            ++pos;
-        }
-        if (pos >= data.size())
-            return false;
-        ++pos;  // skip closing quote
-        return true;
-    }
-
-    /// Read a JSON value token. For strings, returns the unescaped content.
-    /// For numbers/bools/null, returns the raw text.
-    bool readRawValue(std::string& out) {
-        skipWhitespace();
-        if (pos >= data.size())
-            return false;
-        if (data[pos] == '"') {
-            return readQuotedString(out);
-        }
-        std::size_t start = pos;
-        while (pos < data.size() && data[pos] != ',' && data[pos] != '}' && data[pos] != ' ' &&
-               data[pos] != '\t' && data[pos] != '\n' && data[pos] != '\r') {
-            ++pos;
-        }
-        out = std::string(data.substr(start, pos - start));
-        return !out.empty();
-    }
-
-    /// Skip a JSON value (for unrecognized fields).
-    void skipValue() {
-        skipWhitespace();
-        if (pos >= data.size())
-            return;
-        if (data[pos] == '"') {
-            std::string dummy;
-            readQuotedString(dummy);
+template <typename T>
+void setContainerField(kcenon::container::value_container& vc,
+                       const char* name,
+                       const T& val,
+                       bool forMsgpack = false) {
+    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::string> ||
+                  std::is_same_v<T, std::vector<uint8_t>> || std::is_same_v<T, float> ||
+                  std::is_same_v<T, double>) {
+        vc.set(name, val);
+    } else if constexpr (std::is_signed_v<T>) {
+        if constexpr (sizeof(T) > 4) {
+            vc.set(name, static_cast<long long>(val));
         } else {
-            while (pos < data.size() && data[pos] != ',' && data[pos] != '}') {
-                ++pos;
+            vc.set(name, static_cast<int>(val));
+        }
+    } else if constexpr (std::is_unsigned_v<T>) {
+        if constexpr (sizeof(T) > 4) {
+            if (forMsgpack) {
+                vc.set(name, static_cast<long long>(val));
+            } else {
+                vc.set(name, static_cast<unsigned long long>(val));
             }
+        } else {
+            vc.set(name, static_cast<unsigned int>(val));
         }
     }
-};
+}
 
 template <typename T>
-bool parseJsonValue(const std::string& raw, T& val) {
-    if constexpr (std::is_same_v<T, bool>) {
-        if (raw == "true") {
-            val = true;
-            return true;
-        }
-        if (raw == "false") {
-            val = false;
-            return true;
-        }
-        return false;
-    } else if constexpr (std::is_same_v<T, std::string>) {
-        val = raw;
-        return true;
-    } else if constexpr (std::is_floating_point_v<T>) {
-        try {
-            if constexpr (std::is_same_v<T, float>) {
-                val = std::stof(raw);
+bool extractContainerField(const kcenon::container::value_variant& var, T& out) {
+    return std::visit(
+        [&out](const auto& v) -> bool {
+            using V = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                if constexpr (std::is_same_v<V, bool>) {
+                    out = v;
+                    return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                if constexpr (std::is_same_v<V, std::string>) {
+                    out = v;
+                    return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                if constexpr (std::is_same_v<V, std::vector<uint8_t>>) {
+                    out = v;
+                    return true;
+                } else if constexpr (std::is_same_v<
+                                         V,
+                                         std::shared_ptr<kcenon::container::value_container>>) {
+                    if (v) {
+                        auto res = v->serialize(
+                            kcenon::container::value_container::serialization_format::msgpack);
+                        if (res.is_ok()) {
+                            out = std::move(res).value();
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            } else if constexpr (std::is_arithmetic_v<T>) {
+                if constexpr (std::is_arithmetic_v<V> && !std::is_same_v<V, bool>) {
+                    out = static_cast<T>(v);
+                    return true;
+                }
+                return false;
             } else {
-                val = std::stod(raw);
+                return false;
             }
-            return true;
-        } catch (...) {
-            return false;
-        }
-    } else if constexpr (std::is_integral_v<T>) {
-        try {
-            if constexpr (std::is_signed_v<T>) {
-                val = static_cast<T>(std::stoll(raw));
-            } else {
-                val = static_cast<T>(std::stoull(raw));
-            }
-            return true;
-        } catch (...) {
-            return false;
-        }
+        },
+        var);
+}
+
+inline std::string_view trimJsonWhitespace(std::string_view sv) noexcept {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' || sv.front() == '\r')) {
+        sv.remove_prefix(1);
     }
-    return false;
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' || sv.back() == '\r')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
 }
 
 }  // namespace detail
 
-// ── Binary format constants ─────────────────────────────────────────────────
-
-/// Magic bytes identifying CGS binary serialization format.
-inline constexpr uint8_t kBinaryMagic[4] = {'C', 'G', 'S', 'B'};
-
 // ── GameSerializer ──────────────────────────────────────────────────────────
 
-/// Serializer providing binary and JSON encoding with schema versioning.
+/// Serializer backed directly by kcenon::container::value_container.
 ///
-/// Types must be registered with CGS_SERIALIZABLE before use. Binary format
-/// is compact (no field names stored); JSON format uses human-readable keys.
-/// Schema versioning allows older data to be deserialized into newer structs
-/// with default values for added fields.
-///
-/// Example:
-/// @code
-///   struct Player {
-///       int32_t id = 0;
-///       std::string name;
-///       int32_t level = 1;
-///   };
-///   CGS_SERIALIZABLE(Player, 1,
-///       field("id", &Player::id),
-///       field("name", &Player::name),
-///       field("level", &Player::level)
-///   );
-///
-///   GameSerializer s;
-///   auto bin = s.serializeBinary(player);
-///   auto json = s.serializeJson(player);
-///   auto result = s.deserializeBinary<Player>(bin);
-/// @endcode
+/// Binary encoding uses kcenon::container's MessagePack serializer; JSON
+/// encoding uses kcenon::container's JSON serializer. Schema evolution is
+/// preserved across named fields: missing fields retain defaults and unknown
+/// fields are ignored.
 class GameSerializer {
 public:
     GameSerializer();
@@ -394,191 +197,162 @@ public:
     GameSerializer(GameSerializer&&) noexcept;
     GameSerializer& operator=(GameSerializer&&) noexcept;
 
-    // ── Binary serialization ────────────────────────────────────────────
+    // ── Direct value_container conversion & schema ──────────────────────
 
-    /// Serialize an object to compact binary format.
+    /// Convert a CGS_SERIALIZABLE object into a kcenon::container::value_container.
+    template <typename T>
+    [[nodiscard]] kcenon::container::value_container toContainer(const T& obj) const {
+        static_assert(detail::is_serializable_v<T>,
+                      "Type must be registered with CGS_SERIALIZABLE");
+
+        kcenon::container::value_container vc;
+        vc.set("__v", static_cast<unsigned int>(SerializableTraits<T>::schema_version));
+
+        auto fields = SerializableTraits<T>::fields();
+        detail::forEachField(fields, [&](const auto& fd, std::size_t) {
+            detail::setContainerField(vc, fd.name, obj.*(fd.pointer));
+        });
+        return vc;
+    }
+
+    /// Populate a CGS_SERIALIZABLE object from a kcenon::container::value_container.
+    template <typename T>
+    [[nodiscard]] GameResult<T> fromContainer(const kcenon::container::value_container& vc) const {
+        static_assert(detail::is_serializable_v<T>,
+                      "Type must be registered with CGS_SERIALIZABLE");
+
+        T obj{};
+        auto fields = SerializableTraits<T>::fields();
+        detail::forEachField(fields, [&](const auto& fd, std::size_t) {
+            auto opt = vc.get(fd.name);
+            if (opt.has_value()) {
+                (void)detail::extractContainerField(opt->data, obj.*(fd.pointer));
+            }
+        });
+        return GameResult<T>::ok(std::move(obj));
+    }
+
+    /// Build a kcenon::container::container_schema describing T's registered fields.
+    template <typename T>
+    [[nodiscard]] kcenon::container::container_schema buildSchema() const {
+        static_assert(detail::is_serializable_v<T>,
+                      "Type must be registered with CGS_SERIALIZABLE");
+
+        kcenon::container::container_schema schema;
+        schema.optional("__v", kcenon::container::value_types::uint_value);
+
+        auto fields = SerializableTraits<T>::fields();
+        detail::forEachField(fields, [&](const auto& fd, std::size_t) {
+            using FieldType = std::decay_t<decltype(std::declval<const T&>().*(fd.pointer))>;
+            schema.optional(fd.name, detail::containerValueType<FieldType>());
+        });
+        return schema;
+    }
+
+    // ── Binary (MessagePack via kcenon::container) ──────────────────────
+
+    /// Serialize an object to MessagePack binary format via value_container.
     template <typename T>
     [[nodiscard]] std::vector<uint8_t> serializeBinary(const T& obj) const {
         static_assert(detail::is_serializable_v<T>,
                       "Type must be registered with CGS_SERIALIZABLE");
 
-        std::vector<uint8_t> buf;
-        buf.reserve(128);
-
-        // Header: magic + version + field count
-        detail::writeBytes(buf, kBinaryMagic, 4);
-
-        uint32_t version = SerializableTraits<T>::schema_version;
-        detail::writePrimitive(buf, version);
+        kcenon::container::value_container vc;
+        vc.set("__v", static_cast<unsigned int>(SerializableTraits<T>::schema_version));
 
         auto fields = SerializableTraits<T>::fields();
-        constexpr auto numFields = static_cast<uint32_t>(std::tuple_size_v<decltype(fields)>);
-        detail::writePrimitive(buf, numFields);
-
-        // Fields in declaration order
         detail::forEachField(fields, [&](const auto& fd, std::size_t) {
-            detail::writeBinaryField(buf, obj.*(fd.pointer));
+            detail::setContainerField(vc, fd.name, obj.*(fd.pointer), true);
         });
 
-        return buf;
+        auto res = vc.serialize(kcenon::container::value_container::serialization_format::msgpack);
+        return res.is_ok() ? std::move(res).value() : std::vector<uint8_t>{};
     }
 
-    /// Deserialize an object from binary format.
-    /// Missing fields (from older schema versions) retain default values.
+    /// Deserialize an object from MessagePack binary format via value_container.
     template <typename T>
     [[nodiscard]] GameResult<T> deserializeBinary(std::span<const uint8_t> data) const {
         static_assert(detail::is_serializable_v<T>,
                       "Type must be registered with CGS_SERIALIZABLE");
 
-        detail::BinaryReader reader{data};
-
-        // Verify magic bytes
-        uint8_t magic[4]{};
-        for (auto& m : magic) {
-            if (!reader.readPrimitive(m)) {
-                return GameResult<T>::err(
-                    GameError(ErrorCode::InvalidBinaryData, "truncated binary header"));
-            }
-        }
-        if (std::memcmp(magic, kBinaryMagic, 4) != 0) {
+        if (data.empty()) {
             return GameResult<T>::err(
-                GameError(ErrorCode::InvalidBinaryData, "invalid magic bytes"));
+                makeError(ErrorCode::InvalidBinaryData, "empty binary buffer"));
         }
 
-        // Schema version (stored for forward compatibility)
-        uint32_t version = 0;
-        if (!reader.readPrimitive(version)) {
+        kcenon::container::value_container vc;
+        auto res =
+            vc.deserialize(data, kcenon::container::value_container::serialization_format::msgpack);
+        if (res.is_err() || !vc.contains("__v")) {
             return GameResult<T>::err(
-                GameError(ErrorCode::InvalidBinaryData, "truncated version field"));
+                makeError(ErrorCode::InvalidBinaryData,
+                          res.is_err() ? res.error().message : "missing schema version field"));
         }
-
-        // Field count from the serialized data
-        uint32_t storedFieldCount = 0;
-        if (!reader.readPrimitive(storedFieldCount)) {
-            return GameResult<T>::err(
-                GameError(ErrorCode::InvalidBinaryData, "truncated field count"));
-        }
-
-        T obj{};
-        auto fields = SerializableTraits<T>::fields();
-        constexpr uint32_t currentFieldCount =
-            static_cast<uint32_t>(std::tuple_size_v<decltype(fields)>);
-
-        // Read min(stored, current) fields; extra fields keep defaults
-        uint32_t fieldsToRead = std::min(storedFieldCount, currentFieldCount);
-
-        detail::forEachField(fields, [&](const auto& fd, std::size_t idx) {
-            if (static_cast<uint32_t>(idx) < fieldsToRead) {
-                detail::readBinaryField(reader, obj.*(fd.pointer));
-            }
-        });
-
-        return GameResult<T>::ok(std::move(obj));
+        return fromContainer<T>(vc);
     }
 
-    // ── JSON serialization ──────────────────────────────────────────────
+    // ── JSON (via kcenon::container::json_serializer) ───────────────────
 
-    /// Serialize an object to JSON string with schema version.
+    /// Serialize an object to JSON string via kcenon::container::value_container.
     template <typename T>
     [[nodiscard]] std::string serializeJson(const T& obj) const {
         static_assert(detail::is_serializable_v<T>,
                       "Type must be registered with CGS_SERIALIZABLE");
 
-        std::ostringstream out;
-        out << "{\"__v\":" << SerializableTraits<T>::schema_version;
-
-        auto fields = SerializableTraits<T>::fields();
-        detail::forEachField(fields, [&](const auto& fd, std::size_t) {
-            out << ',';
-            detail::writeJsonField(out, fd.name, obj.*(fd.pointer));
-        });
-
-        out << '}';
-        return out.str();
+        auto vc = toContainer(obj);
+        auto res =
+            vc.serialize_string(kcenon::container::value_container::serialization_format::json);
+        return res.is_ok() ? std::move(res).value() : std::string("{}");
     }
 
-    /// Deserialize an object from JSON string.
-    /// Unrecognized keys are skipped; missing keys retain default values.
+    /// Deserialize an object from JSON string (supports both kcenon::container
+    /// {"header":...,"values":{...}} JSON and flat JSON objects).
     template <typename T>
     [[nodiscard]] GameResult<T> deserializeJson(std::string_view json) const {
         static_assert(detail::is_serializable_v<T>,
                       "Type must be registered with CGS_SERIALIZABLE");
 
-        detail::JsonReader reader{json};
-
-        if (!reader.expect('{')) {
-            return GameResult<T>::err(GameError(ErrorCode::InvalidJsonData, "expected '{'"));
+        auto trimmed = detail::trimJsonWhitespace(json);
+        if (trimmed.size() < 2 || trimmed.front() != '{' || trimmed.back() != '}') {
+            return GameResult<T>::err(
+                makeError(ErrorCode::InvalidJsonData, "expected JSON object"));
         }
 
-        T obj{};
+        YAML::Node root;
+        try {
+            root = YAML::Load(std::string(trimmed));
+        } catch (const YAML::Exception& e) {
+            return GameResult<T>::err(makeError(ErrorCode::InvalidJsonData,
+                                                std::string("JSON parse error: ") + e.what()));
+        }
+
+        if (!root.IsMap()) {
+            return GameResult<T>::err(
+                makeError(ErrorCode::InvalidJsonData, "expected JSON object"));
+        }
+
+        YAML::Node fieldsNode =
+            (root["header"] && root["values"] && root["values"].IsMap()) ? root["values"] : root;
+
+        kcenon::container::value_container vc;
         auto fields = SerializableTraits<T>::fields();
-
-        bool first = true;
-        while (true) {
-            reader.skipWhitespace();
-            if (reader.pos >= reader.data.size()) {
-                return GameResult<T>::err(
-                    GameError(ErrorCode::InvalidJsonData, "unexpected end of JSON"));
-            }
-            if (reader.data[reader.pos] == '}') {
-                ++reader.pos;
-                break;
-            }
-
-            if (!first) {
-                if (!reader.expect(',')) {
-                    return GameResult<T>::err(
-                        GameError(ErrorCode::InvalidJsonData, "expected ','"));
+        detail::forEachField(fields, [&](const auto& fd, std::size_t) {
+            if (auto node = fieldsNode[fd.name]; node && !node.IsNull()) {
+                using FieldType = std::decay_t<decltype(std::declval<const T&>().*(fd.pointer))>;
+                try {
+                    FieldType val = node.template as<FieldType>();
+                    detail::setContainerField(vc, fd.name, val);
+                } catch (const YAML::Exception&) {
+                    // Ignore mismatched field types during lenient schema evolution.
                 }
             }
-            first = false;
+        });
 
-            // Read key
-            std::string key;
-            if (!reader.readQuotedString(key)) {
-                return GameResult<T>::err(
-                    GameError(ErrorCode::InvalidJsonData, "expected key string"));
-            }
-            if (!reader.expect(':')) {
-                return GameResult<T>::err(GameError(ErrorCode::InvalidJsonData, "expected ':'"));
-            }
-
-            // Skip version field
-            if (key == "__v") {
-                reader.skipValue();
-                continue;
-            }
-
-            // Match against known fields
-            bool matched = false;
-            detail::forEachField(fields, [&](const auto& fd, std::size_t) {
-                if (matched)
-                    return;
-                if (key != fd.name)
-                    return;
-
-                using FieldType = std::remove_reference_t<decltype(obj.*(fd.pointer))>;
-                std::string rawVal;
-                if (reader.readRawValue(rawVal)) {
-                    FieldType val{};
-                    if (detail::parseJsonValue(rawVal, val)) {
-                        obj.*(fd.pointer) = std::move(val);
-                    }
-                    matched = true;
-                }
-            });
-
-            if (!matched) {
-                reader.skipValue();
-            }
-        }
-
-        return GameResult<T>::ok(std::move(obj));
+        return fromContainer<T>(vc);
     }
 
     // ── Singleton ───────────────────────────────────────────────────────
 
-    /// Access the global GameSerializer instance.
     static GameSerializer& instance();
 
 private:
@@ -589,20 +363,6 @@ private:
 }  // namespace cgs::foundation
 
 // ── CGS_SERIALIZABLE macro ──────────────────────────────────────────────────
-/// Register a type for serialization with field descriptors and version.
-///
-/// @param Type     The struct/class type to register.
-/// @param Version  Schema version number (uint32_t).
-/// @param ...      field("name", &Type::member) descriptors.
-///
-/// Example:
-/// @code
-///   CGS_SERIALIZABLE(PlayerData, 1,
-///       field("id", &PlayerData::id),
-///       field("name", &PlayerData::name),
-///       field("level", &PlayerData::level)
-///   );
-/// @endcode
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define CGS_SERIALIZABLE(Type, Version, ...)                \
     template <>                                             \

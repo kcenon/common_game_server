@@ -15,7 +15,7 @@
 #include "cgs/service/token_provider.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/service/token_blacklist.hpp"
 
 #include "crypto_utils.hpp"
@@ -28,7 +28,7 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
+using cgs::foundation::makeError;
 
 // ---------------------------------------------------------------------------
 // Minimal JSON helpers (no external dependency)
@@ -225,7 +225,7 @@ cgs::foundation::GameResult<TokenClaims> TokenProvider::validateAccessToken(
     auto parts = split(token, '.', 3);
     if (parts.size() != 3) {
         return cgs::foundation::GameResult<TokenClaims>::err(
-            GameError(ErrorCode::InvalidToken, "malformed JWT: expected 3 parts"));
+            makeError(ErrorCode::InvalidToken, "malformed JWT: expected 3 parts"));
     }
 
     // Decode header to determine algorithm.
@@ -238,13 +238,13 @@ cgs::foundation::GameResult<TokenClaims> TokenProvider::validateAccessToken(
     if (alg == "RS256") {
         // RS256 verification requires public key.
         if (rsaPublicKeyPem_.empty()) {
-            return cgs::foundation::GameResult<TokenClaims>::err(GameError(
+            return cgs::foundation::GameResult<TokenClaims>::err(makeError(
                 ErrorCode::InvalidToken, "RS256 token received but no public key configured"));
         }
         auto sigBytes = detail::base64urlDecode(parts[2]);
         if (!detail::rsaSha256Verify(rsaPublicKeyPem_, signingInput, sigBytes)) {
             return cgs::foundation::GameResult<TokenClaims>::err(
-                GameError(ErrorCode::InvalidToken, "invalid RS256 signature"));
+                makeError(ErrorCode::InvalidToken, "invalid RS256 signature"));
         }
     } else if (alg == "HS256") {
         // HS256 verification.
@@ -252,18 +252,18 @@ cgs::foundation::GameResult<TokenClaims> TokenProvider::validateAccessToken(
         auto expectedSig = detail::base64urlEncode(expectedMac.data(), expectedMac.size());
         if (!detail::constantTimeEqual(expectedSig, parts[2])) {
             return cgs::foundation::GameResult<TokenClaims>::err(
-                GameError(ErrorCode::InvalidToken, "invalid HS256 signature"));
+                makeError(ErrorCode::InvalidToken, "invalid HS256 signature"));
         }
     } else {
         return cgs::foundation::GameResult<TokenClaims>::err(
-            GameError(ErrorCode::InvalidToken, "unsupported JWT algorithm: " + alg));
+            makeError(ErrorCode::InvalidToken, "unsupported JWT algorithm: " + alg));
     }
 
     // Decode payload.
     auto payloadJson = detail::base64urlDecodeString(parts[1]);
     if (payloadJson.empty()) {
         return cgs::foundation::GameResult<TokenClaims>::err(
-            GameError(ErrorCode::InvalidToken, "failed to decode payload"));
+            makeError(ErrorCode::InvalidToken, "failed to decode payload"));
     }
 
     // Parse claims.
@@ -279,13 +279,13 @@ cgs::foundation::GameResult<TokenClaims> TokenProvider::validateAccessToken(
     auto now = std::chrono::system_clock::now();
     if (now > claims.expiresAt) {
         return cgs::foundation::GameResult<TokenClaims>::err(
-            GameError(ErrorCode::TokenExpired, "access token has expired"));
+            makeError(ErrorCode::TokenExpired, "access token has expired"));
     }
 
     // Check blacklist.
     if (blacklist_ && !claims.jti.empty() && blacklist_->isRevoked(claims.jti)) {
         return cgs::foundation::GameResult<TokenClaims>::err(
-            GameError(ErrorCode::TokenRevoked, "access token has been revoked"));
+            makeError(ErrorCode::TokenRevoked, "access token has been revoked"));
     }
 
     return cgs::foundation::GameResult<TokenClaims>::ok(std::move(claims));

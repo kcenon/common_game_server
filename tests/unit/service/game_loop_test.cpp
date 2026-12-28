@@ -1,15 +1,16 @@
 /// @file game_loop_test.cpp
 /// @brief Unit tests for GameLoop and MapInstanceManager.
 
-#include <gtest/gtest.h>
+#include "cgs/service/game_loop.hpp"
+
+#include "cgs/service/map_instance_manager.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <thread>
 #include <vector>
 
-#include "cgs/service/game_loop.hpp"
-#include "cgs/service/map_instance_manager.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using namespace std::chrono_literals;
@@ -20,7 +21,7 @@ using namespace std::chrono_literals;
 
 class GameLoopTest : public ::testing::Test {
 protected:
-    GameLoop loop_{20}; // 20 Hz
+    GameLoop loop_{20};  // 20 Hz
 };
 
 TEST_F(GameLoopTest, DefaultTickRate) {
@@ -80,16 +81,14 @@ TEST_F(GameLoopTest, TickCallbackIsInvoked) {
     (void)loop_.tick();
 
     EXPECT_EQ(callCount, 1);
-    EXPECT_NEAR(receivedDt, 0.05f, 0.001f); // 20Hz → 50ms → 0.05s
+    EXPECT_NEAR(receivedDt, 0.05f, 0.001f);  // 20Hz → 50ms → 0.05s
 }
 
 TEST_F(GameLoopTest, MetricsCallbackNotCalledOnManualTick) {
     // Metrics callback is only invoked from the thread loop,
     // not from manual tick().
     int metricsCount = 0;
-    loop_.setMetricsCallback([&](const TickMetrics&) {
-        ++metricsCount;
-    });
+    loop_.setMetricsCallback([&](const TickMetrics&) { ++metricsCount; });
 
     (void)loop_.tick();
     EXPECT_EQ(metricsCount, 0);
@@ -109,20 +108,18 @@ TEST_F(GameLoopTest, StartAndStopLifecycle) {
 
 TEST_F(GameLoopTest, DoubleStartReturnsFalse) {
     EXPECT_TRUE(loop_.start());
-    EXPECT_FALSE(loop_.start()); // Already running.
+    EXPECT_FALSE(loop_.start());  // Already running.
     loop_.stop();
 }
 
 TEST_F(GameLoopTest, StopWhenNotRunningIsSafe) {
-    loop_.stop(); // No-op, should not crash.
+    loop_.stop();  // No-op, should not crash.
 }
 
 TEST_F(GameLoopTest, ThreadedTickCallbackInvocation) {
     std::atomic<int> callCount{0};
 
-    loop_.setTickCallback([&](float) {
-        callCount.fetch_add(1);
-    });
+    loop_.setTickCallback([&](float) { callCount.fetch_add(1); });
 
     EXPECT_TRUE(loop_.start());
     std::this_thread::sleep_for(250ms);
@@ -191,7 +188,7 @@ TEST_F(GameLoopTest, DestructorStopsRunningLoop) {
     loop->setTickCallback([](float) {});
     EXPECT_TRUE(loop->start());
     EXPECT_TRUE(loop->isRunning());
-    delete loop; // Should call stop() in destructor.
+    delete loop;  // Should call stop() in destructor.
 }
 
 // ============================================================================
@@ -200,7 +197,7 @@ TEST_F(GameLoopTest, DestructorStopsRunningLoop) {
 
 class MapInstanceManagerTest : public ::testing::Test {
 protected:
-    MapInstanceManager mgr_{100}; // Max 100 instances.
+    MapInstanceManager mgr_{100};  // Max 100 instances.
 };
 
 TEST_F(MapInstanceManagerTest, InitialCountIsZero) {
@@ -209,8 +206,8 @@ TEST_F(MapInstanceManagerTest, InitialCountIsZero) {
 
 TEST_F(MapInstanceManagerTest, CreateInstance) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
-    EXPECT_EQ(result.value(), 1u); // First instance gets ID 1.
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result.value(), 1u);  // First instance gets ID 1.
 
     EXPECT_EQ(mgr_.instanceCount(), 1u);
 }
@@ -220,9 +217,9 @@ TEST_F(MapInstanceManagerTest, CreateMultipleInstances) {
     auto r2 = mgr_.createInstance(1);
     auto r3 = mgr_.createInstance(2);
 
-    ASSERT_TRUE(r1.hasValue());
-    ASSERT_TRUE(r2.hasValue());
-    ASSERT_TRUE(r3.hasValue());
+    ASSERT_TRUE(r1.is_ok());
+    ASSERT_TRUE(r2.is_ok());
+    ASSERT_TRUE(r3.is_ok());
 
     EXPECT_NE(r1.value(), r2.value());
     EXPECT_NE(r2.value(), r3.value());
@@ -235,14 +232,14 @@ TEST_F(MapInstanceManagerTest, CreateInstanceRespectMaxLimit) {
     auto r2 = small.createInstance(1);
     auto r3 = small.createInstance(1);
 
-    EXPECT_TRUE(r1.hasValue());
-    EXPECT_TRUE(r2.hasValue());
-    EXPECT_TRUE(r3.hasError());
+    EXPECT_TRUE(r1.is_ok());
+    EXPECT_TRUE(r2.is_ok());
+    EXPECT_TRUE(r3.is_err());
 }
 
 TEST_F(MapInstanceManagerTest, GetInstanceReturnsInfo) {
     auto result = mgr_.createInstance(42, cgs::game::MapType::Dungeon, 50);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto info = mgr_.getInstance(result.value());
     ASSERT_TRUE(info.has_value());
@@ -260,31 +257,31 @@ TEST_F(MapInstanceManagerTest, GetNonexistentInstanceReturnsNullopt) {
 
 TEST_F(MapInstanceManagerTest, DestroyEmptyInstance) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto destroyResult = mgr_.destroyInstance(result.value());
-    EXPECT_TRUE(destroyResult.hasValue());
+    EXPECT_TRUE(destroyResult.is_ok());
     EXPECT_EQ(mgr_.instanceCount(), 0u);
 }
 
 TEST_F(MapInstanceManagerTest, DestroyNonexistentInstanceFails) {
     auto result = mgr_.destroyInstance(999);
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST_F(MapInstanceManagerTest, DestroyInstanceWithPlayersFails) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     EXPECT_TRUE(mgr_.addPlayer(result.value()));
 
     auto destroyResult = mgr_.destroyInstance(result.value());
-    EXPECT_TRUE(destroyResult.hasError());
+    EXPECT_TRUE(destroyResult.is_err());
 }
 
 TEST_F(MapInstanceManagerTest, AddAndRemovePlayer) {
     auto result = mgr_.createInstance(1, cgs::game::MapType::OpenWorld, 10);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.addPlayer(id));
@@ -304,24 +301,24 @@ TEST_F(MapInstanceManagerTest, AddPlayerToNonexistentInstanceFails) {
 
 TEST_F(MapInstanceManagerTest, RemovePlayerFromEmptyInstanceFails) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     EXPECT_FALSE(mgr_.removePlayer(result.value()));
 }
 
 TEST_F(MapInstanceManagerTest, AddPlayerRespectMaxPlayers) {
     auto result = mgr_.createInstance(1, cgs::game::MapType::OpenWorld, 2);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.addPlayer(id));
     EXPECT_TRUE(mgr_.addPlayer(id));
-    EXPECT_FALSE(mgr_.addPlayer(id)); // Full.
+    EXPECT_FALSE(mgr_.addPlayer(id));  // Full.
 }
 
 TEST_F(MapInstanceManagerTest, StateTransitionActiveToDraining) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.setInstanceState(id, InstanceState::Draining));
@@ -332,7 +329,7 @@ TEST_F(MapInstanceManagerTest, StateTransitionActiveToDraining) {
 
 TEST_F(MapInstanceManagerTest, StateTransitionDrainingToShuttingDown) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.setInstanceState(id, InstanceState::Draining));
@@ -344,7 +341,7 @@ TEST_F(MapInstanceManagerTest, StateTransitionDrainingToShuttingDown) {
 
 TEST_F(MapInstanceManagerTest, InvalidStateTransitionActiveToShuttingDown) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     // Cannot skip Draining.
     EXPECT_FALSE(mgr_.setInstanceState(result.value(), InstanceState::ShuttingDown));
@@ -352,7 +349,7 @@ TEST_F(MapInstanceManagerTest, InvalidStateTransitionActiveToShuttingDown) {
 
 TEST_F(MapInstanceManagerTest, CannotTransitionBackToActive) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.setInstanceState(id, InstanceState::Draining));
@@ -361,7 +358,7 @@ TEST_F(MapInstanceManagerTest, CannotTransitionBackToActive) {
 
 TEST_F(MapInstanceManagerTest, CannotAddPlayerToDrainingInstance) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.setInstanceState(id, InstanceState::Draining));
@@ -370,7 +367,7 @@ TEST_F(MapInstanceManagerTest, CannotAddPlayerToDrainingInstance) {
 
 TEST_F(MapInstanceManagerTest, CanRemovePlayerFromDrainingInstance) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.addPlayer(id));
@@ -398,8 +395,8 @@ TEST_F(MapInstanceManagerTest, GetInstancesByState) {
     auto r2 = mgr_.createInstance(1);
     (void)mgr_.createInstance(2);
 
-    ASSERT_TRUE(r1.hasValue());
-    ASSERT_TRUE(r2.hasValue());
+    ASSERT_TRUE(r1.is_ok());
+    ASSERT_TRUE(r2.is_ok());
 
     EXPECT_TRUE(mgr_.setInstanceState(r1.value(), InstanceState::Draining));
 
@@ -414,7 +411,7 @@ TEST_F(MapInstanceManagerTest, InstanceCountByState) {
     auto r1 = mgr_.createInstance(1);
     (void)mgr_.createInstance(1);
 
-    ASSERT_TRUE(r1.hasValue());
+    ASSERT_TRUE(r1.is_ok());
     EXPECT_TRUE(mgr_.setInstanceState(r1.value(), InstanceState::Draining));
 
     EXPECT_EQ(mgr_.instanceCount(InstanceState::Active), 1u);
@@ -426,8 +423,8 @@ TEST_F(MapInstanceManagerTest, FindEmptyInstances) {
     auto r1 = mgr_.createInstance(1);
     auto r2 = mgr_.createInstance(1);
 
-    ASSERT_TRUE(r1.hasValue());
-    ASSERT_TRUE(r2.hasValue());
+    ASSERT_TRUE(r1.is_ok());
+    ASSERT_TRUE(r2.is_ok());
 
     EXPECT_TRUE(mgr_.addPlayer(r1.value()));
 
@@ -441,9 +438,9 @@ TEST_F(MapInstanceManagerTest, FindAvailableInstances) {
     auto r2 = mgr_.createInstance(1, cgs::game::MapType::OpenWorld, 2);
     auto r3 = mgr_.createInstance(2, cgs::game::MapType::OpenWorld, 2);
 
-    ASSERT_TRUE(r1.hasValue());
-    ASSERT_TRUE(r2.hasValue());
-    ASSERT_TRUE(r3.hasValue());
+    ASSERT_TRUE(r1.is_ok());
+    ASSERT_TRUE(r2.is_ok());
+    ASSERT_TRUE(r3.is_ok());
 
     // Fill up r1.
     EXPECT_TRUE(mgr_.addPlayer(r1.value()));
@@ -467,7 +464,7 @@ TEST_F(MapInstanceManagerTest, InstanceCreatedAtTimestamp) {
     auto result = mgr_.createInstance(1);
     auto after = std::chrono::steady_clock::now();
 
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto info = mgr_.getInstance(result.value());
     ASSERT_TRUE(info.has_value());
 
@@ -484,9 +481,9 @@ TEST_F(MapInstanceManagerTest, MapTypePreserved) {
     auto r2 = mgr_.createInstance(2, cgs::game::MapType::Dungeon);
     auto r3 = mgr_.createInstance(3, cgs::game::MapType::Battleground);
 
-    ASSERT_TRUE(r1.hasValue());
-    ASSERT_TRUE(r2.hasValue());
-    ASSERT_TRUE(r3.hasValue());
+    ASSERT_TRUE(r1.is_ok());
+    ASSERT_TRUE(r2.is_ok());
+    ASSERT_TRUE(r3.is_ok());
 
     EXPECT_EQ(mgr_.getInstance(r1.value())->type, cgs::game::MapType::OpenWorld);
     EXPECT_EQ(mgr_.getInstance(r2.value())->type, cgs::game::MapType::Dungeon);
@@ -495,7 +492,7 @@ TEST_F(MapInstanceManagerTest, MapTypePreserved) {
 
 TEST_F(MapInstanceManagerTest, DestroyAfterDrainingAndEmpty) {
     auto result = mgr_.createInstance(1);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     auto id = result.value();
 
     EXPECT_TRUE(mgr_.addPlayer(id));
@@ -504,6 +501,6 @@ TEST_F(MapInstanceManagerTest, DestroyAfterDrainingAndEmpty) {
     EXPECT_TRUE(mgr_.setInstanceState(id, InstanceState::ShuttingDown));
 
     auto destroyResult = mgr_.destroyInstance(id);
-    EXPECT_TRUE(destroyResult.hasValue());
+    EXPECT_TRUE(destroyResult.is_ok());
     EXPECT_EQ(mgr_.instanceCount(), 0u);
 }

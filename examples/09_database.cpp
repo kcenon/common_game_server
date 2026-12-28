@@ -19,7 +19,6 @@
 
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/game_database.hpp"
-#include "cgs/foundation/game_error.hpp"
 #include "cgs/foundation/game_result.hpp"
 
 #include <cstdlib>
@@ -31,8 +30,8 @@ using cgs::foundation::DatabaseType;
 using cgs::foundation::ErrorCode;
 using cgs::foundation::errorSubsystem;
 using cgs::foundation::GameDatabase;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 using cgs::foundation::PreparedStatement;
 
 int main() {
@@ -45,27 +44,24 @@ int main() {
     config.connectionTimeout = std::chrono::seconds(5);
 
     std::cout << "config: " << config.connectionString << "\n";
-    std::cout << "pool: " << config.minConnections << ".."
-              << config.maxConnections << " connections\n";
+    std::cout << "pool: " << config.minConnections << ".." << config.maxConnections
+              << " connections\n";
 
     // ── Step 2: Build a prepared statement offline and bind parameters.
     //
     // PreparedStatement does not need a live connection to bind and
     // resolve — it just tracks the template and the bound values.
-    PreparedStatement stmt("SELECT id, name, level FROM players "
-                            "WHERE level >= $min_level AND guild_id = $guild "
-                            "ORDER BY name LIMIT $limit");
-    stmt.bindInt("min_level", 30)
-        .bindString("guild", "Knights of Valor")
-        .bindInt("limit", 10);
+    PreparedStatement stmt(
+        "SELECT id, name, level FROM players "
+        "WHERE level >= $min_level AND guild_id = $guild "
+        "ORDER BY name LIMIT $limit");
+    stmt.bindInt("min_level", 30).bindString("guild", "Knights of Valor").bindInt("limit", 10);
 
     std::cout << "resolved SQL:\n  " << stmt.resolve() << "\n";
 
     // ── Step 3: Re-bind with different parameters. ──────────────────────
     stmt.clearBindings();
-    stmt.bindInt("min_level", 50)
-        .bindString("guild", "Shadow Covenant")
-        .bindInt("limit", 5);
+    stmt.bindInt("min_level", 50).bindString("guild", "Shadow Covenant").bindInt("limit", 5);
 
     std::cout << "re-resolved SQL:\n  " << stmt.resolve() << "\n";
 
@@ -77,11 +73,10 @@ int main() {
     GameDatabase db;
     auto connectResult = db.connect(config);
 
-    if (!connectResult) {
+    if (connectResult.is_err()) {
         const auto& err = connectResult.error();
-        std::cout << "connect failed [" << errorSubsystem(err.code())
-                  << "/" << static_cast<uint32_t>(err.code())
-                  << "]: " << err.message() << "\n";
+        std::cout << "connect failed [" << errorSubsystem(cgs::foundation::errorCode(err)) << "/"
+                  << err.code << "]: " << err.message << "\n";
         // Continue — the rest of the example does not need a live DB.
     } else {
         std::cout << "connected; pool size = " << db.poolSize() << "\n";
@@ -90,15 +85,14 @@ int main() {
     }
 
     // ── Step 5: Demonstrate constructing an error "as if" something
-    //         failed so the caller can see how to build a GameError
+    //         failed so the caller can see how to build an error_info
     //         for their own subsystem boundaries.
     const auto simulatedFailure = GameResult<int>::err(
-        GameError(ErrorCode::QueryFailed,
-                  "syntax error near ',' at position 42"));
-    if (!simulatedFailure) {
+        makeError(ErrorCode::QueryFailed, "syntax error near ',' at position 42"));
+    if (simulatedFailure.is_err()) {
         std::cout << "simulated query failure: "
-                  << errorSubsystem(simulatedFailure.error().code())
-                  << "/" << simulatedFailure.error().message() << "\n";
+                  << errorSubsystem(cgs::foundation::errorCode(simulatedFailure.error())) << "/"
+                  << simulatedFailure.error().message << "\n";
     }
 
     return EXIT_SUCCESS;

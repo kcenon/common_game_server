@@ -1,14 +1,14 @@
-#include <gtest/gtest.h>
-
-#include <string>
-#include <string_view>
-#include <vector>
-
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/plugin/iplugin.hpp"
 #include "cgs/plugin/plugin_export.hpp"
 #include "cgs/plugin/plugin_manager.hpp"
 #include "cgs/plugin/plugin_types.hpp"
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::plugin;
 using cgs::foundation::ErrorCode;
@@ -33,17 +33,11 @@ public:
         return initResult;
     }
 
-    void OnUpdate(float deltaTime) override {
-        updateCalls.push_back(deltaTime);
-    }
+    void OnUpdate(float deltaTime) override { updateCalls.push_back(deltaTime); }
 
-    void OnShutdown() override {
-        shutdownCalled = true;
-    }
+    void OnShutdown() override { shutdownCalled = true; }
 
-    void OnUnload() override {
-        unloadCalled = true;
-    }
+    void OnUnload() override { unloadCalled = true; }
 
     // Controls for test scenarios.
     bool loadResult = true;
@@ -64,8 +58,7 @@ private:
 class BadVersionPlugin : public TestPlugin {
 public:
     BadVersionPlugin() : TestPlugin("BadVersionPlugin") {
-        badInfo_ = {
-            "BadVersionPlugin", "Wrong API version", {1, 0, 0}, {}, 999};
+        badInfo_ = {"BadVersionPlugin", "Wrong API version", {1, 0, 0}, {}, 999};
     }
 
     const PluginInfo& GetInfo() const override { return badInfo_; }
@@ -77,17 +70,13 @@ private:
 /// Plugin that fails OnLoad.
 class FailLoadPlugin : public TestPlugin {
 public:
-    FailLoadPlugin() : TestPlugin("FailLoadPlugin") {
-        loadResult = false;
-    }
+    FailLoadPlugin() : TestPlugin("FailLoadPlugin") { loadResult = false; }
 };
 
 /// Plugin that fails OnInit.
 class FailInitPlugin : public TestPlugin {
 public:
-    FailInitPlugin() : TestPlugin("FailInitPlugin") {
-        initResult = false;
-    }
+    FailInitPlugin() : TestPlugin("FailInitPlugin") { initResult = false; }
 };
 
 /// Plugin that declares a dependency on TestPlugin.
@@ -95,10 +84,10 @@ class DependentPlugin : public TestPlugin {
 public:
     DependentPlugin() : TestPlugin("DependentPlugin") {
         depInfo_ = {"DependentPlugin",
-                     "Depends on TestPlugin",
-                     {1, 0, 0},
-                     {"TestPlugin"},
-                     kPluginApiVersion};
+                    "Depends on TestPlugin",
+                    {1, 0, 0},
+                    {"TestPlugin"},
+                    kPluginApiVersion};
     }
 
     const PluginInfo& GetInfo() const override { return depInfo_; }
@@ -111,11 +100,8 @@ private:
 class CircularPlugin : public TestPlugin {
 public:
     CircularPlugin() : TestPlugin("CircularPlugin") {
-        circInfo_ = {"CircularPlugin",
-                      "Circular dep",
-                      {1, 0, 0},
-                      {"DependentPlugin"},
-                      kPluginApiVersion};
+        circInfo_ = {
+            "CircularPlugin", "Circular dep", {1, 0, 0}, {"DependentPlugin"}, kPluginApiVersion};
     }
 
     const PluginInfo& GetInfo() const override { return circInfo_; }
@@ -174,10 +160,8 @@ TEST(PluginInfoTest, DefaultApiVersion) {
 
 TEST(PluginStateTest, InitialStateIsUnloaded) {
     // Verify the enum values exist and have expected ordering.
-    EXPECT_LT(static_cast<int>(PluginState::Unloaded),
-              static_cast<int>(PluginState::Loaded));
-    EXPECT_LT(static_cast<int>(PluginState::Loaded),
-              static_cast<int>(PluginState::Initialized));
+    EXPECT_LT(static_cast<int>(PluginState::Unloaded), static_cast<int>(PluginState::Loaded));
+    EXPECT_LT(static_cast<int>(PluginState::Loaded), static_cast<int>(PluginState::Initialized));
 }
 
 // ===========================================================================
@@ -198,8 +182,8 @@ TEST(PluginManagerTest, GetPluginReturnsNullForUnknown) {
 TEST(PluginManagerTest, GetPluginStateReturnsErrorForUnknown) {
     PluginManager mgr;
     auto result = mgr.GetPluginState("nonexistent");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginNotFound);
 }
 
 // ===========================================================================
@@ -218,7 +202,7 @@ CGS_PLUGIN_REGISTER(StaticTestPlugin, "StaticTestPlugin");
 TEST(PluginManagerTest, RegisterStaticPluginsLoadsPlugin) {
     PluginManager mgr;
     auto result = mgr.RegisterStaticPlugins();
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
 
     EXPECT_GE(mgr.PluginCount(), 1u);
     EXPECT_NE(mgr.GetPlugin("StaticTestPlugin"), nullptr);
@@ -226,16 +210,16 @@ TEST(PluginManagerTest, RegisterStaticPluginsLoadsPlugin) {
 
 TEST(PluginManagerTest, StaticPluginIsInLoadedState) {
     PluginManager mgr;
-    ASSERT_TRUE(mgr.RegisterStaticPlugins().hasValue());
+    ASSERT_TRUE(mgr.RegisterStaticPlugins().is_ok());
 
     auto stateResult = mgr.GetPluginState("StaticTestPlugin");
-    ASSERT_TRUE(stateResult.hasValue());
+    ASSERT_TRUE(stateResult.is_ok());
     EXPECT_EQ(stateResult.value(), PluginState::Loaded);
 }
 
 TEST(PluginManagerTest, StaticPluginOnLoadCalled) {
     PluginManager mgr;
-    ASSERT_TRUE(mgr.RegisterStaticPlugins().hasValue());
+    ASSERT_TRUE(mgr.RegisterStaticPlugins().is_ok());
 
     auto* plugin = dynamic_cast<StaticTestPlugin*>(mgr.GetPlugin("StaticTestPlugin"));
     ASSERT_NE(plugin, nullptr);
@@ -265,11 +249,9 @@ public:
         // Save and replace the registry.
         auto saved = std::move(registry);
         registry.clear();
-        registry.push_back(
-            {"LifecyclePlugin",
-             []() -> std::unique_ptr<IPlugin> {
-                 return std::make_unique<LifecyclePlugin>();
-             }});
+        registry.push_back({"LifecyclePlugin", []() -> std::unique_ptr<IPlugin> {
+                                return std::make_unique<LifecyclePlugin>();
+                            }});
 
         auto result = mgr.RegisterStaticPlugins();
 
@@ -285,17 +267,17 @@ TEST(PluginManagerTest, InitPluginTransitionsToInitialized) {
     ASSERT_NE(mgr.GetPlugin("LifecyclePlugin"), nullptr);
 
     auto result = mgr.InitPlugin("LifecyclePlugin");
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
 
     auto stateResult = mgr.GetPluginState("LifecyclePlugin");
-    ASSERT_TRUE(stateResult.hasValue());
+    ASSERT_TRUE(stateResult.is_ok());
     EXPECT_EQ(stateResult.value(), PluginState::Initialized);
 }
 
 TEST(PluginManagerTest, InitPluginCallsOnInit) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
 
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
 
     auto* plugin = dynamic_cast<LifecyclePlugin*>(mgr.GetPlugin("LifecyclePlugin"));
     ASSERT_NE(plugin, nullptr);
@@ -304,23 +286,23 @@ TEST(PluginManagerTest, InitPluginCallsOnInit) {
 
 TEST(PluginManagerTest, InitPluginFailsIfNotLoaded) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
 
     // Try to init again — should fail (already Initialized, not Loaded).
     auto result = mgr.InitPlugin("LifecyclePlugin");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginInvalidState);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginInvalidState);
 }
 
 TEST(PluginManagerTest, ActivatePluginTransitionsToActive) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
 
     auto result = mgr.ActivatePlugin("LifecyclePlugin");
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
 
     auto stateResult = mgr.GetPluginState("LifecyclePlugin");
-    ASSERT_TRUE(stateResult.hasValue());
+    ASSERT_TRUE(stateResult.is_ok());
     EXPECT_EQ(stateResult.value(), PluginState::Active);
 }
 
@@ -329,14 +311,14 @@ TEST(PluginManagerTest, ActivatePluginFailsIfNotInitialized) {
 
     // Plugin is in Loaded state, not Initialized.
     auto result = mgr.ActivatePlugin("LifecyclePlugin");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginInvalidState);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginInvalidState);
 }
 
 TEST(PluginManagerTest, UpdateAllCallsOnUpdate) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
-    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
+    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").is_ok());
 
     mgr.UpdateAll(0.016f);
     mgr.UpdateAll(0.033f);
@@ -360,22 +342,22 @@ TEST(PluginManagerTest, UpdateAllSkipsNonActivePlugins) {
 
 TEST(PluginManagerTest, ShutdownPluginTransitionsToLoaded) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
-    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
+    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").is_ok());
 
     auto result = mgr.ShutdownPlugin("LifecyclePlugin");
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
 
     auto stateResult = mgr.GetPluginState("LifecyclePlugin");
-    ASSERT_TRUE(stateResult.hasValue());
+    ASSERT_TRUE(stateResult.is_ok());
     EXPECT_EQ(stateResult.value(), PluginState::Loaded);
 }
 
 TEST(PluginManagerTest, ShutdownPluginCallsOnShutdown) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
-    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").hasValue());
-    ASSERT_TRUE(mgr.ShutdownPlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
+    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").is_ok());
+    ASSERT_TRUE(mgr.ShutdownPlugin("LifecyclePlugin").is_ok());
 
     auto* plugin = dynamic_cast<LifecyclePlugin*>(mgr.GetPlugin("LifecyclePlugin"));
     ASSERT_NE(plugin, nullptr);
@@ -387,8 +369,8 @@ TEST(PluginManagerTest, ShutdownPluginFailsIfNotActiveOrInitialized) {
 
     // Plugin is Loaded, not Active or Initialized.
     auto result = mgr.ShutdownPlugin("LifecyclePlugin");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginInvalidState);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginInvalidState);
 }
 
 TEST(PluginManagerTest, UnloadPluginRemovesIt) {
@@ -396,7 +378,7 @@ TEST(PluginManagerTest, UnloadPluginRemovesIt) {
     EXPECT_EQ(mgr.PluginCount(), 1u);
 
     auto result = mgr.UnloadPlugin("LifecyclePlugin");
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
 
     EXPECT_EQ(mgr.PluginCount(), 0u);
     EXPECT_EQ(mgr.GetPlugin("LifecyclePlugin"), nullptr);
@@ -408,19 +390,19 @@ TEST(PluginManagerTest, UnloadPluginCallsOnUnload) {
     ASSERT_NE(mgr.GetPlugin("LifecyclePlugin"), nullptr);
     // OnUnload is called internally before the object is destroyed.
     // We verify it doesn't crash and the plugin is removed.
-    ASSERT_TRUE(mgr.UnloadPlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.UnloadPlugin("LifecyclePlugin").is_ok());
     EXPECT_EQ(mgr.PluginCount(), 0u);
 }
 
 TEST(PluginManagerTest, UnloadPluginFailsIfActive) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
-    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
+    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").is_ok());
 
     // Cannot unload an active plugin — must shutdown first.
     auto result = mgr.UnloadPlugin("LifecyclePlugin");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginInvalidState);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginInvalidState);
 }
 
 // ===========================================================================
@@ -431,13 +413,13 @@ TEST(PluginManagerTest, FullLifecycleRoundTrip) {
     auto mgr = LifecyclePluginFactory::CreateWithPlugin();
 
     // Load → Init → Activate → Update → Shutdown → Unload.
-    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").hasValue());
-    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.InitPlugin("LifecyclePlugin").is_ok());
+    ASSERT_TRUE(mgr.ActivatePlugin("LifecyclePlugin").is_ok());
 
     mgr.UpdateAll(0.016f);
 
-    ASSERT_TRUE(mgr.ShutdownPlugin("LifecyclePlugin").hasValue());
-    ASSERT_TRUE(mgr.UnloadPlugin("LifecyclePlugin").hasValue());
+    ASSERT_TRUE(mgr.ShutdownPlugin("LifecyclePlugin").is_ok());
+    ASSERT_TRUE(mgr.UnloadPlugin("LifecyclePlugin").is_ok());
 
     EXPECT_EQ(mgr.PluginCount(), 0u);
 }
@@ -468,26 +450,22 @@ TEST(PluginManagerTest, InitializeAllResolveDependencies) {
     auto& registry = StaticPluginRegistry();
     auto sizeBefore = registry.size();
 
-    registry.push_back({"PluginA",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<DepPluginA>();
-                         }});
-    registry.push_back({"PluginB",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<DepPluginB>();
-                         }});
+    registry.push_back(
+        {"PluginA", []() -> std::unique_ptr<IPlugin> { return std::make_unique<DepPluginA>(); }});
+    registry.push_back(
+        {"PluginB", []() -> std::unique_ptr<IPlugin> { return std::make_unique<DepPluginB>(); }});
 
-    ASSERT_TRUE(mgr.RegisterStaticPlugins().hasValue());
+    ASSERT_TRUE(mgr.RegisterStaticPlugins().is_ok());
     registry.resize(sizeBefore);
 
     // InitializeAll should resolve dependencies and init A before B.
     auto result = mgr.InitializeAll();
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
 
     auto stateA = mgr.GetPluginState("PluginA");
     auto stateB = mgr.GetPluginState("PluginB");
-    ASSERT_TRUE(stateA.hasValue());
-    ASSERT_TRUE(stateB.hasValue());
+    ASSERT_TRUE(stateA.is_ok());
+    ASSERT_TRUE(stateB.is_ok());
     EXPECT_EQ(stateA.value(), PluginState::Initialized);
     EXPECT_EQ(stateB.value(), PluginState::Initialized);
 }
@@ -498,27 +476,25 @@ TEST(PluginManagerTest, ShutdownAllReverseOrder) {
     auto& registry = StaticPluginRegistry();
     auto sizeBefore = registry.size();
 
-    registry.push_back({"ShutA",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<TestPlugin>("ShutA");
-                         }});
-    registry.push_back({"ShutB",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<TestPlugin>("ShutB");
-                         }});
+    registry.push_back({"ShutA", []() -> std::unique_ptr<IPlugin> {
+                            return std::make_unique<TestPlugin>("ShutA");
+                        }});
+    registry.push_back({"ShutB", []() -> std::unique_ptr<IPlugin> {
+                            return std::make_unique<TestPlugin>("ShutB");
+                        }});
 
-    ASSERT_TRUE(mgr.RegisterStaticPlugins().hasValue());
+    ASSERT_TRUE(mgr.RegisterStaticPlugins().is_ok());
     registry.resize(sizeBefore);
 
-    ASSERT_TRUE(mgr.InitializeAll().hasValue());
-    ASSERT_TRUE(mgr.ActivateAll().hasValue());
+    ASSERT_TRUE(mgr.InitializeAll().is_ok());
+    ASSERT_TRUE(mgr.ActivateAll().is_ok());
 
     mgr.ShutdownAll();
 
     auto stateA = mgr.GetPluginState("ShutA");
     auto stateB = mgr.GetPluginState("ShutB");
-    ASSERT_TRUE(stateA.hasValue());
-    ASSERT_TRUE(stateB.hasValue());
+    ASSERT_TRUE(stateA.is_ok());
+    ASSERT_TRUE(stateB.is_ok());
     EXPECT_EQ(stateA.value(), PluginState::Loaded);
     EXPECT_EQ(stateB.value(), PluginState::Loaded);
 }
@@ -533,20 +509,18 @@ TEST(PluginManagerTest, DuplicateLoadReturnsError) {
     auto& registry = StaticPluginRegistry();
     auto sizeBefore = registry.size();
 
-    registry.push_back({"DupPlugin",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<TestPlugin>("DupPlugin");
-                         }});
-    registry.push_back({"DupPlugin",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<TestPlugin>("DupPlugin");
-                         }});
+    registry.push_back({"DupPlugin", []() -> std::unique_ptr<IPlugin> {
+                            return std::make_unique<TestPlugin>("DupPlugin");
+                        }});
+    registry.push_back({"DupPlugin", []() -> std::unique_ptr<IPlugin> {
+                            return std::make_unique<TestPlugin>("DupPlugin");
+                        }});
 
     auto result = mgr.RegisterStaticPlugins();
     registry.resize(sizeBefore);
 
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginAlreadyLoaded);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginAlreadyLoaded);
 }
 
 TEST(PluginManagerTest, ApiVersionMismatchReturnsError) {
@@ -555,16 +529,15 @@ TEST(PluginManagerTest, ApiVersionMismatchReturnsError) {
     auto& registry = StaticPluginRegistry();
     auto sizeBefore = registry.size();
 
-    registry.push_back({"BadVersionPlugin",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<BadVersionPlugin>();
-                         }});
+    registry.push_back({"BadVersionPlugin", []() -> std::unique_ptr<IPlugin> {
+                            return std::make_unique<BadVersionPlugin>();
+                        }});
 
     auto result = mgr.RegisterStaticPlugins();
     registry.resize(sizeBefore);
 
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginVersionMismatch);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginVersionMismatch);
 }
 
 TEST(PluginManagerTest, OnLoadFailureReturnsError) {
@@ -573,16 +546,15 @@ TEST(PluginManagerTest, OnLoadFailureReturnsError) {
     auto& registry = StaticPluginRegistry();
     auto sizeBefore = registry.size();
 
-    registry.push_back({"FailLoadPlugin",
-                         []() -> std::unique_ptr<IPlugin> {
-                             return std::make_unique<FailLoadPlugin>();
-                         }});
+    registry.push_back({"FailLoadPlugin", []() -> std::unique_ptr<IPlugin> {
+                            return std::make_unique<FailLoadPlugin>();
+                        }});
 
     auto result = mgr.RegisterStaticPlugins();
     registry.resize(sizeBefore);
 
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginLoadFailed);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginLoadFailed);
 }
 
 TEST(PluginManagerTest, OnInitFailureSetsErrorState) {
@@ -591,44 +563,43 @@ TEST(PluginManagerTest, OnInitFailureSetsErrorState) {
     auto& registry = StaticPluginRegistry();
     auto sizeBefore = registry.size();
 
-    registry.push_back({"FailInitPlugin",
-                         []() -> std::unique_ptr<IPlugin> {
-                             auto p = std::make_unique<FailInitPlugin>();
-                             p->loadResult = true;
-                             return p;
-                         }});
+    registry.push_back({"FailInitPlugin", []() -> std::unique_ptr<IPlugin> {
+                            auto p = std::make_unique<FailInitPlugin>();
+                            p->loadResult = true;
+                            return p;
+                        }});
 
-    ASSERT_TRUE(mgr.RegisterStaticPlugins().hasValue());
+    ASSERT_TRUE(mgr.RegisterStaticPlugins().is_ok());
     registry.resize(sizeBefore);
 
     auto result = mgr.InitPlugin("FailInitPlugin");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginInitFailed);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginInitFailed);
 
     auto stateResult = mgr.GetPluginState("FailInitPlugin");
-    ASSERT_TRUE(stateResult.hasValue());
+    ASSERT_TRUE(stateResult.is_ok());
     EXPECT_EQ(stateResult.value(), PluginState::Error);
 }
 
 TEST(PluginManagerTest, InitNonExistentPluginReturnsError) {
     PluginManager mgr;
     auto result = mgr.InitPlugin("nonexistent");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginNotFound);
 }
 
 TEST(PluginManagerTest, ShutdownNonExistentPluginReturnsError) {
     PluginManager mgr;
     auto result = mgr.ShutdownPlugin("nonexistent");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginNotFound);
 }
 
 TEST(PluginManagerTest, UnloadNonExistentPluginReturnsError) {
     PluginManager mgr;
     auto result = mgr.UnloadPlugin("nonexistent");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginNotFound);
 }
 
 // ===========================================================================
@@ -638,8 +609,8 @@ TEST(PluginManagerTest, UnloadNonExistentPluginReturnsError) {
 TEST(PluginManagerTest, LoadPluginFileNotFoundReturnsError) {
     PluginManager mgr;
     auto result = mgr.LoadPlugin("/nonexistent/path/plugin.so");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PluginLoadFailed);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PluginLoadFailed);
 }
 
 // ===========================================================================
@@ -647,14 +618,14 @@ TEST(PluginManagerTest, LoadPluginFileNotFoundReturnsError) {
 // ===========================================================================
 
 TEST(PluginManagerTest, SetContextIsPassedToPlugins) {
-    cgs::foundation::ServiceLocator locator;
+    kcenon::common::di::service_container container;
     PluginContext ctx;
-    ctx.services = &locator;
+    ctx.services = &container;
 
     PluginManager mgr;
     mgr.SetContext(ctx);
 
-    EXPECT_EQ(mgr.GetContext().services, &locator);
+    EXPECT_EQ(mgr.GetContext().services, &container);
 }
 
 // ===========================================================================
@@ -668,8 +639,7 @@ TEST(PluginManagerTest, SetContextIsPassedToPlugins) {
 class ExportTestPlugin : public IPlugin {
 public:
     const PluginInfo& GetInfo() const override {
-        static PluginInfo info{"ExportTestPlugin", "Export test", {1, 0, 0}, {},
-                               kPluginApiVersion};
+        static PluginInfo info{"ExportTestPlugin", "Export test", {1, 0, 0}, {}, kPluginApiVersion};
         return info;
     }
     bool OnLoad(PluginContext& /*ctx*/) override { return true; }
@@ -695,15 +665,14 @@ TEST(PluginManagerTest, DestructorCleansUpActivePlugins) {
         PluginManager mgr;
         auto& registry = StaticPluginRegistry();
         auto sizeBefore = registry.size();
-        registry.push_back({"DtorPlugin",
-                             []() -> std::unique_ptr<IPlugin> {
-                                 return std::make_unique<TestPlugin>("DtorPlugin");
-                             }});
-        ASSERT_TRUE(mgr.RegisterStaticPlugins().hasValue());
+        registry.push_back({"DtorPlugin", []() -> std::unique_ptr<IPlugin> {
+                                return std::make_unique<TestPlugin>("DtorPlugin");
+                            }});
+        ASSERT_TRUE(mgr.RegisterStaticPlugins().is_ok());
         registry.resize(sizeBefore);
 
-        ASSERT_TRUE(mgr.InitPlugin("DtorPlugin").hasValue());
-        ASSERT_TRUE(mgr.ActivatePlugin("DtorPlugin").hasValue());
+        ASSERT_TRUE(mgr.InitPlugin("DtorPlugin").is_ok());
+        ASSERT_TRUE(mgr.ActivatePlugin("DtorPlugin").is_ok());
         // mgr destructor should call ShutdownAll + UnloadAll.
     }
     // If we reach here without crashing, the test passes.

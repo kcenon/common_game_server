@@ -1,12 +1,13 @@
-#include <gtest/gtest.h>
+#include "cgs/foundation/database_adapter.hpp"
+
+#include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "cgs/foundation/database_adapter.hpp"
-#include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::foundation;
 
@@ -24,10 +25,10 @@ TEST(DatabaseErrorCodeTest, SubsystemLookup) {
     EXPECT_EQ(errorSubsystem(ErrorCode::PreparedStatementFailed), "Database");
 }
 
-TEST(DatabaseErrorCodeTest, GameErrorSubsystem) {
-    GameError err(ErrorCode::QueryFailed, "test error");
-    EXPECT_EQ(err.subsystem(), "Database");
-    EXPECT_EQ(err.message(), "test error");
+TEST(DatabaseErrorCodeTest, ErrorInfoSubsystem) {
+    auto err = makeError(ErrorCode::QueryFailed, "test error");
+    EXPECT_EQ(err.module, "Database");
+    EXPECT_EQ(err.message, "test error");
 }
 
 // ===========================================================================
@@ -77,8 +78,7 @@ TEST(PreparedStatementTest, StringBinding) {
 TEST(PreparedStatementTest, StringBindingEscapesSingleQuotes) {
     PreparedStatement stmt("SELECT * FROM players WHERE name = $name");
     stmt.bindString("name", "O'Brien");
-    EXPECT_EQ(stmt.resolve(),
-              "SELECT * FROM players WHERE name = 'O''Brien'");
+    EXPECT_EQ(stmt.resolve(), "SELECT * FROM players WHERE name = 'O''Brien'");
 }
 
 TEST(PreparedStatementTest, BoolBinding) {
@@ -91,8 +91,7 @@ TEST(PreparedStatementTest, NullBinding) {
     PreparedStatement stmt("UPDATE players SET guild = $guild WHERE id = $id");
     stmt.bindNull("guild");
     stmt.bindInt("id", 1);
-    EXPECT_EQ(stmt.resolve(),
-              "UPDATE players SET guild = NULL WHERE id = 1");
+    EXPECT_EQ(stmt.resolve(), "UPDATE players SET guild = NULL WHERE id = 1");
 }
 
 TEST(PreparedStatementTest, DoubleBinding) {
@@ -104,12 +103,10 @@ TEST(PreparedStatementTest, DoubleBinding) {
 }
 
 TEST(PreparedStatementTest, MultipleParameters) {
-    PreparedStatement stmt(
-        "SELECT * FROM players WHERE level >= $min AND level <= $max");
+    PreparedStatement stmt("SELECT * FROM players WHERE level >= $min AND level <= $max");
     stmt.bindInt("min", 10);
     stmt.bindInt("max", 50);
-    EXPECT_EQ(stmt.resolve(),
-              "SELECT * FROM players WHERE level >= 10 AND level <= 50");
+    EXPECT_EQ(stmt.resolve(), "SELECT * FROM players WHERE level >= 10 AND level <= 50");
 }
 
 TEST(PreparedStatementTest, NoParameters) {
@@ -145,8 +142,7 @@ TEST(PreparedStatementTest, ChainedBinding) {
 
 TEST(PreparedStatementTest, PrefixSafeParameterMatching) {
     // $min should not match $min_level
-    PreparedStatement stmt(
-        "SELECT * FROM p WHERE level > $min AND exp > $min_level");
+    PreparedStatement stmt("SELECT * FROM p WHERE level > $min AND exp > $min_level");
     stmt.bindInt("min", 5);
     stmt.bindInt("min_level", 100);
     auto resolved = stmt.resolve();
@@ -185,29 +181,29 @@ TEST(GameDatabaseTest, MoveAssignment) {
 TEST(GameDatabaseTest, QueryWhenNotConnected) {
     GameDatabase db;
     auto result = db.query("SELECT 1");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::NotConnected);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::NotConnected);
 }
 
 TEST(GameDatabaseTest, ExecuteWhenNotConnected) {
     GameDatabase db;
     auto result = db.execute("INSERT INTO t VALUES (1)");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::NotConnected);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::NotConnected);
 }
 
 TEST(GameDatabaseTest, PrepareWhenNotConnected) {
     GameDatabase db;
     auto result = db.prepare("SELECT $id");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::NotConnected);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::NotConnected);
 }
 
 TEST(GameDatabaseTest, BeginTransactionWhenNotConnected) {
     GameDatabase db;
     auto result = db.beginTransaction();
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::NotConnected);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::NotConnected);
 }
 
 // ===========================================================================
@@ -216,7 +212,7 @@ TEST(GameDatabaseTest, BeginTransactionWhenNotConnected) {
 
 TEST(GameDatabaseTest, DisconnectWhenNotConnected) {
     GameDatabase db;
-    db.disconnect(); // Should not crash
+    db.disconnect();  // Should not crash
     EXPECT_FALSE(db.isConnected());
 }
 

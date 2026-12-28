@@ -30,6 +30,7 @@ RUN curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0
     && ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests \
     && make -j"$(nproc)" \
     && make install_sw \
+    && cd /tmp \
     && rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0 \
     && git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx \
     && cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \

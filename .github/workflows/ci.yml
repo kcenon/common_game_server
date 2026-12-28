@@ -62,36 +62,49 @@ jobs:
             cmake \
             ninja-build \
             pkg-config \
+            python3 \
             libpq-dev \
-            libpqxx-dev \
             libsqlite3-dev \
             libyaml-cpp-dev \
             libgtest-dev
 
-      - name: Cache OpenSSL 3.5.0 (Ubuntu)
+      - name: Cache OpenSSL 3.5.0 and C++20 libpqxx 7.9.2 (Ubuntu)
         if: runner.os == 'Linux'
-        id: cache-openssl
+        id: cache-deps
         uses: actions/cache@v4
         with:
-          path: /opt/openssl-3.5
-          key: openssl-3.5.0-linux-x64-v2
+          path: /opt/cgs-deps
+          key: cgs-deps-openssl3.5.0-pqxx7.9.2-linux-x64-v1
 
-      - name: Build OpenSSL 3.5.0 (Ubuntu)
-        if: runner.os == 'Linux' && steps.cache-openssl.outputs.cache-hit != 'true'
+      - name: Build OpenSSL 3.5.0 and C++20 libpqxx 7.9.2 (Ubuntu)
+        if: runner.os == 'Linux' && steps.cache-deps.outputs.cache-hit != 'true'
         run: |
           curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz
           echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c -
           tar -xzf /tmp/openssl.tar.gz -C /tmp
           cd /tmp/openssl-3.5.0
-          ./Configure --prefix=/opt/openssl-3.5 --libdir=lib no-tests
+          ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests
           make -j"$(nproc)"
           sudo make install_sw
           rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0
 
+          git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx
+          cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSKIP_BUILD_TEST=ON \
+            -DBUILD_DOC=OFF \
+            -DCMAKE_INSTALL_PREFIX=/opt/cgs-deps
+          cmake --build /tmp/libpqxx/build -j"$(nproc)"
+          sudo cmake --install /tmp/libpqxx/build
+          rm -rf /tmp/libpqxx
+
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install ninja pkg-config openssl@3 yaml-cpp googletest sqlite3 libpq libpqxx
+          brew install ninja pkg-config openssl@3 yaml-cpp googletest sqlite3
 
       - name: Configure CMake (Ubuntu)
         if: runner.os == 'Linux'
@@ -99,8 +112,8 @@ jobs:
           cmake -S common_game_server -B common_game_server/build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DOPENSSL_ROOT_DIR=/opt/openssl-3.5 \
-            -DCMAKE_PREFIX_PATH=/opt/openssl-3.5 \
+            -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+            -DCMAKE_PREFIX_PATH=/opt/cgs-deps \
             -DCGS_BUILD_TESTS=ON \
             -DCGS_BUILD_EXAMPLES=ON \
             -DCGS_BUILD_SERVICES=ON \
@@ -110,14 +123,13 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           OPENSSL_PREFIX="$(brew --prefix openssl@3)"
-          LIBPQ_PREFIX="$(brew --prefix libpq)"
           cmake -S common_game_server -B common_game_server/build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DCMAKE_C_COMPILER=/usr/bin/clang \
             -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
             -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
-            -DCMAKE_PREFIX_PATH="$OPENSSL_PREFIX;$LIBPQ_PREFIX" \
+            -DCMAKE_PREFIX_PATH="$OPENSSL_PREFIX" \
             -DCGS_BUILD_TESTS=ON \
             -DCGS_BUILD_EXAMPLES=ON \
             -DCGS_BUILD_SERVICES=ON \
@@ -130,7 +142,7 @@ jobs:
 
       - name: Run unit tests and loopback example
         env:
-          LD_LIBRARY_PATH: /opt/openssl-3.5/lib
+          LD_LIBRARY_PATH: /opt/cgs-deps/lib
         run: |
           ctest --test-dir common_game_server/build \
             --output-on-failure \

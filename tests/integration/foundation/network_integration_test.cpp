@@ -6,6 +6,7 @@
 
 #include "cgs/foundation/game_network_manager.hpp"
 #include "cgs/foundation/network_adapter.hpp"
+#include "cgs/service/service_rpc.hpp"
 
 #include <gtest/gtest.h>
 
@@ -15,11 +16,14 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <kcenon/network/facade/dtls_facade.h>
+#include <kcenon/network/facade/quic_facade.h>
 #include <kcenon/network/facade/tcp_facade.h>
 #include <kcenon/network/facade/udp_facade.h>
 #include <kcenon/network/facade/websocket_facade.h>
 #include <kcenon/network/interfaces/connection_observer.h>
 #include <kcenon/network/interfaces/i_protocol_client.h>
+#include <kcenon/network/transport_security.h>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -127,6 +131,63 @@ public:
         return awaitConnection(kWSConnectTimeout);
     }
 
+    /// Create a QUIC client (TLS 1.3 strict) and connect to the given port.
+    bool connectQUIC(uint16_t port, const std::string& caPath) {
+        facade::quic_facade::client_config cfg{};
+        cfg.client_id = "test-quic-client";
+        cfg.host = "127.0.0.1";
+        cfg.port = port;
+        cfg.timeout = kConnectTimeout;
+        tls_policy_config pol{};
+        pol.ca_bundle_path = caPath;
+        pol.server_name = "localhost";
+        cfg.security = transport_security::tls_strict(pol);
+        auto res = facade::quic_facade::create_client(cfg);
+        if (res.is_err()) {
+            return false;
+        }
+        client_ = res.value();
+        attachDirectCallbacks();
+        auto startRes = client_->start("127.0.0.1", port);
+        if (startRes.is_err()) {
+            return false;
+        }
+        return awaitConnectedPoll(kConnectTimeout);
+    }
+
+    /// Create a DTLS 1.2+ client (TLS strict) and connect to the given port.
+    bool connectDTLS(uint16_t port, const std::string& caPath) {
+        facade::dtls_facade::client_config cfg{};
+        cfg.client_id = "test-dtls-client";
+        cfg.host = "127.0.0.1";
+        cfg.port = port;
+        cfg.timeout = kConnectTimeout;
+        tls_policy_config pol{};
+        pol.ca_bundle_path = caPath;
+        pol.server_name = "localhost";
+        cfg.security = transport_security::tls_strict(pol);
+        auto res = facade::dtls_facade::create_client(cfg);
+        if (res.is_err()) {
+            return false;
+        }
+        client_ = res.value();
+        attachDirectCallbacks();
+        auto startRes = client_->start("127.0.0.1", port);
+        if (startRes.is_err()) {
+            return false;
+        }
+        return awaitConnectedPoll(kConnectTimeout);
+    }
+
+    /// Send raw bytes (e.g. for testing fragmented TCP stream reassembly).
+    bool sendRaw(std::vector<uint8_t> bytes) {
+        if (!client_) {
+            return false;
+        }
+        auto result = client_->send(std::move(bytes));
+        return result.is_ok();
+    }
+
     /// Send a NetworkMessage (serialized to wire format).
     bool sendMessage(const NetworkMessage& msg) {
         if (!client_)
@@ -185,6 +246,39 @@ private:
             .on_error([](std::error_code /*ec*/) {});
 
         client_->set_observer(adapter);
+    }
+
+    /// Attach direct callbacks for QUIC and DTLS clients.
+    void attachDirectCallbacks() {
+        client_->set_connected_callback([this]() {
+            connected_.store(true);
+            std::call_once(connectedOnce_, [this] { connectedPromise_.set_value(); });
+        });
+        client_->set_receive_callback([this](const std::vector<uint8_t>& data) {
+            std::lock_guard<std::mutex> lock(recvMutex_);
+            receivedMessages_.push_back(data);
+            recvCV_.notify_one();
+        });
+        client_->set_disconnected_callback([this]() {
+            disconnected_.store(true);
+            connected_.store(false);
+            std::call_once(disconnectedOnce_, [this] { disconnectedPromise_.set_value(); });
+        });
+    }
+
+    bool awaitConnectedPoll(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (client_ && client_->is_connected()) {
+                connected_.store(true);
+                return true;
+            }
+            if (connected_.load()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return client_ && client_->is_connected();
     }
 
     /// Wait for the connected state via callback or is_connected() poll.
@@ -630,4 +724,111 @@ TEST_F(NetworkIntegrationTest, TCPPingPong) {
     ASSERT_TRUE(pong.has_value());
     EXPECT_EQ(pong->opcode, kPongOpcode);
     EXPECT_EQ(std::string(pong->payload.begin(), pong->payload.end()), "ping!");
+}
+
+// ===========================================================================
+// QUIC Loopback Test (RFC 9000 over OpenSSL 3.5+ native QUIC)
+// ===========================================================================
+
+TEST_F(NetworkIntegrationTest, QUICLoopback) {
+    auto certsRes = cgs::service::generateSelfSignedTlsCerts("net_quic");
+    ASSERT_TRUE(certsRes.is_ok()) << certsRes.error().message;
+    const auto& certs = certsRes.value();
+
+    registerEchoHandler(kEchoOpcode);
+
+    TlsConfig tls;
+    tls.certPath = certs.certPath;
+    tls.keyPath = certs.keyPath;
+    tls.bindAddress = "127.0.0.1";
+
+    auto listenResult = mgr_->listen(0, Protocol::QUIC, tls);
+    ASSERT_TRUE(listenResult.is_ok()) << listenResult.error().message;
+    const uint16_t port = mgr_->boundPort(Protocol::QUIC);
+    ASSERT_GT(port, 0u);
+
+    TestClient client;
+    ASSERT_TRUE(client.connectQUIC(port, certs.certPath)) << "QUIC client failed to connect";
+
+    auto sent = makeMessage(kEchoOpcode, "Hello QUIC");
+    ASSERT_TRUE(client.sendMessage(sent));
+
+    auto received = client.waitForMessage();
+    ASSERT_TRUE(received.has_value()) << "No QUIC echo response received";
+    EXPECT_EQ(received->opcode, kEchoOpcode);
+    EXPECT_EQ(received->payload, sent.payload);
+}
+
+// ===========================================================================
+// DTLS Loopback Test (DTLS 1.2+ with stateless cookie exchange)
+// ===========================================================================
+
+TEST_F(NetworkIntegrationTest, DTLSLoopback) {
+    auto certsRes = cgs::service::generateSelfSignedTlsCerts("net_dtls");
+    ASSERT_TRUE(certsRes.is_ok()) << certsRes.error().message;
+    const auto& certs = certsRes.value();
+
+    registerEchoHandler(kEchoOpcode);
+
+    TlsConfig tls;
+    tls.certPath = certs.certPath;
+    tls.keyPath = certs.keyPath;
+    tls.bindAddress = "127.0.0.1";
+    tls.requireCookieExchange = true;
+
+    auto listenResult = mgr_->listen(0, Protocol::DTLS, tls);
+    ASSERT_TRUE(listenResult.is_ok()) << listenResult.error().message;
+    const uint16_t port = mgr_->boundPort(Protocol::DTLS);
+    ASSERT_GT(port, 0u);
+
+    TestClient client;
+    ASSERT_TRUE(client.connectDTLS(port, certs.certPath)) << "DTLS client failed to connect";
+
+    auto sent = makeMessage(kEchoOpcode, "Hello DTLS");
+    ASSERT_TRUE(client.sendMessage(sent));
+
+    auto received = client.waitForMessage();
+    ASSERT_TRUE(received.has_value()) << "No DTLS echo response received";
+    EXPECT_EQ(received->opcode, kEchoOpcode);
+    EXPECT_EQ(received->payload, sent.payload);
+}
+
+// ===========================================================================
+// TCP Fragmented Frame Reassembly + Default Handler Fallback
+// ===========================================================================
+
+TEST_F(NetworkIntegrationTest, DefaultHandlerAndFragmentedTcpFrames) {
+    constexpr uint16_t kUnregisteredOpcode = 0x0555;
+
+    mgr_->setDefaultHandler([this](SessionId sid, const NetworkMessage& msg) {
+        auto reply = makeMessage(static_cast<uint16_t>(msg.opcode + 1),
+                                 std::string(msg.payload.begin(), msg.payload.end()));
+        (void)mgr_->send(sid, reply);
+    });
+
+    auto listenResult = mgr_->listen(0, Protocol::TCP);
+    ASSERT_TRUE(listenResult.is_ok()) << listenResult.error().message;
+    const uint16_t port = mgr_->boundPort(Protocol::TCP);
+    ASSERT_GT(port, 0u);
+
+    std::this_thread::sleep_for(kStartupDelay);
+
+    TestClient client;
+    ASSERT_TRUE(client.connectTCP(port));
+
+    auto msg = makeMessage(kUnregisteredOpcode, "fragmented-stream-payload");
+    auto wire = msg.serialize();
+    ASSERT_GT(wire.size(), 8u);
+
+    // Split the single framed message across two separate TCP writes.
+    std::vector<uint8_t> part1(wire.begin(), wire.begin() + 4);
+    std::vector<uint8_t> part2(wire.begin() + 4, wire.end());
+    ASSERT_TRUE(client.sendRaw(std::move(part1)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ASSERT_TRUE(client.sendRaw(std::move(part2)));
+
+    auto reply = client.waitForMessage();
+    ASSERT_TRUE(reply.has_value()) << "Reassembled reply not received";
+    EXPECT_EQ(reply->opcode, static_cast<uint16_t>(kUnregisteredOpcode + 1));
+    EXPECT_EQ(reply->payload, msg.payload);
 }

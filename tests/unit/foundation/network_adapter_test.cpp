@@ -29,6 +29,10 @@ TEST(NetworkErrorCodeTest, SubsystemLookup) {
     EXPECT_EQ(errorSubsystem(ErrorCode::ListenFailed), "Network");
     EXPECT_EQ(errorSubsystem(ErrorCode::SessionNotFound), "Network");
     EXPECT_EQ(errorSubsystem(ErrorCode::InvalidMessage), "Network");
+    EXPECT_EQ(errorSubsystem(ErrorCode::BackpressureSaturated), "Network");
+    EXPECT_EQ(errorSubsystem(ErrorCode::RpcError), "Network");
+    EXPECT_EQ(errorSubsystem(ErrorCode::RpcUnavailable), "Network");
+    EXPECT_EQ(errorSubsystem(ErrorCode::RpcTimeout), "Network");
 }
 
 TEST(NetworkErrorCodeTest, ErrorInfoSubsystem) {
@@ -300,6 +304,8 @@ TEST(ProtocolTest, ProtocolNames) {
     EXPECT_EQ(protocolName(Protocol::TCP), "TCP");
     EXPECT_EQ(protocolName(Protocol::UDP), "UDP");
     EXPECT_EQ(protocolName(Protocol::WebSocket), "WebSocket");
+    EXPECT_EQ(protocolName(Protocol::QUIC), "QUIC");
+    EXPECT_EQ(protocolName(Protocol::DTLS), "DTLS");
 }
 
 // ===========================================================================
@@ -494,6 +500,42 @@ TEST(GameNetworkManagerTest, TlsListenRejectsMissingKey) {
     auto result = mgr.listen(8443, Protocol::TCP, tls);
     ASSERT_TRUE(result.is_err());
     EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::TlsCertificateInvalid);
+}
+
+TEST(GameNetworkManagerTest, QuicAndDtlsRequireTls) {
+    GameNetworkManager mgr;
+
+    auto quicRes = mgr.listen(0, Protocol::QUIC);
+    ASSERT_TRUE(quicRes.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(quicRes.error()), ErrorCode::TlsCertificateInvalid);
+
+    auto dtlsRes = mgr.listen(0, Protocol::DTLS);
+    ASSERT_TRUE(dtlsRes.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(dtlsRes.error()), ErrorCode::TlsCertificateInvalid);
+
+    TlsConfig invalidTls;
+    auto quicTlsRes = mgr.listen(0, Protocol::QUIC, invalidTls);
+    ASSERT_TRUE(quicTlsRes.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(quicTlsRes.error()), ErrorCode::TlsCertificateInvalid);
+
+    auto dtlsTlsRes = mgr.listen(0, Protocol::DTLS, invalidTls);
+    ASSERT_TRUE(dtlsTlsRes.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(dtlsTlsRes.error()), ErrorCode::TlsCertificateInvalid);
+}
+
+TEST(GameNetworkManagerTest, BackpressureAndDefaultHandlerControls) {
+    GameNetworkManager mgr;
+    EXPECT_EQ(mgr.maxPendingOutboundMessages(), 256u);
+    mgr.setMaxPendingOutboundMessages(64u);
+    EXPECT_EQ(mgr.maxPendingOutboundMessages(), 64u);
+    EXPECT_EQ(mgr.pendingOutboundCount(SessionId(1)), 0u);
+    EXPECT_EQ(mgr.totalPendingOutboundCount(), 0u);
+    EXPECT_EQ(mgr.flushPendingOutbound(), 0u);
+    EXPECT_EQ(mgr.boundPort(Protocol::TCP), 0u);
+    EXPECT_EQ(mgr.boundPort(Protocol::QUIC), 0u);
+    EXPECT_EQ(mgr.boundPort(Protocol::DTLS), 0u);
+
+    mgr.setDefaultHandler([](SessionId, const NetworkMessage&) {});
 }
 
 // ===========================================================================

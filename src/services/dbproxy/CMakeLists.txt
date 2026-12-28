@@ -3,9 +3,10 @@ add_library(cgs_service_dbproxy
     query_cache.cpp
     connection_pool_manager.cpp
     dbproxy_server.cpp
+    dbproxy_grpc.cpp
 )
 target_link_libraries(cgs_service_dbproxy
-    PUBLIC cgs_core
+    PUBLIC cgs_core cgs_service_runner
     PRIVATE cgs::foundation_database
 )
 add_library(cgs::service_dbproxy ALIAS cgs_service_dbproxy)

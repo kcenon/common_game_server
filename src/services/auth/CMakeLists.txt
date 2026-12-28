@@ -10,12 +10,13 @@ add_library(cgs_service_auth
     token_store.cpp
     rate_limiter.cpp
     auth_server.cpp
+    auth_grpc.cpp
 )
 target_include_directories(cgs_service_auth
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 )
 target_link_libraries(cgs_service_auth
-    PUBLIC cgs_core cgs_foundation_database
+    PUBLIC cgs_core cgs_foundation_database cgs_service_runner
     PRIVATE OpenSSL::Crypto logger_system::logger_system
 )
 add_library(cgs::service_auth ALIAS cgs_service_auth)

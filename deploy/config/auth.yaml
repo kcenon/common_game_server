@@ -6,3 +6,6 @@ auth:
   min_password_length: 8
   rate_limit_max_attempts: 5
   rate_limit_window_seconds: 60
+  rpc:
+    bind_address: "0.0.0.0"
+    port: 9001

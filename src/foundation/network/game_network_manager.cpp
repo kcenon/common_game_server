@@ -5,18 +5,44 @@
 
 // kcenon facade headers (hidden behind PIMPL)
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <kcenon/network/facade/dtls_facade.h>
+#include <kcenon/network/facade/quic_facade.h>
 #include <kcenon/network/facade/tcp_facade.h>
 #include <kcenon/network/facade/udp_facade.h>
 #include <kcenon/network/facade/websocket_facade.h>
 #include <kcenon/network/interfaces/i_protocol_server.h>
 #include <kcenon/network/interfaces/i_session.h>
+#include <kcenon/network/result.h>
+#include <kcenon/network/transport_security.h>
 #include <mutex>
 #include <shared_mutex>
+#include <tuple>
 #include <unordered_map>
 
 namespace cgs::foundation {
+
+namespace {
+
+constexpr std::size_t kMinFrameSize = 6;                    // 4-byte length + 2-byte opcode
+constexpr std::size_t kMaxFrameSize = 16u * 1024u * 1024u;  // 16 MiB safety bound
+
+[[nodiscard]] bool isStreamProtocol(Protocol proto) noexcept {
+    return proto == Protocol::TCP || proto == Protocol::QUIC;
+}
+
+[[nodiscard]] bool requiresTls(Protocol proto) noexcept {
+    return proto == Protocol::QUIC || proto == Protocol::DTLS;
+}
+
+[[nodiscard]] bool supportsTls(Protocol proto) noexcept {
+    return proto == Protocol::TCP || proto == Protocol::QUIC || proto == Protocol::DTLS;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // NetworkMessage serialization
@@ -48,8 +74,7 @@ std::vector<uint8_t> NetworkMessage::serialize() const {
 
 std::optional<NetworkMessage> NetworkMessage::deserialize(const uint8_t* data, std::size_t size) {
     // Minimum: 4 (length) + 2 (opcode) = 6 bytes
-    constexpr std::size_t kHeaderSize = 6;
-    if (size < kHeaderSize) {
+    if (size < kMinFrameSize) {
         return std::nullopt;
     }
 
@@ -58,16 +83,16 @@ std::optional<NetworkMessage> NetworkMessage::deserialize(const uint8_t* data, s
         (static_cast<uint32_t>(data[0]) << 24) | (static_cast<uint32_t>(data[1]) << 16) |
         (static_cast<uint32_t>(data[2]) << 8) | static_cast<uint32_t>(data[3]);
 
-    if (totalLen < kHeaderSize || totalLen > size) {
+    if (totalLen < kMinFrameSize || totalLen > size) {
         return std::nullopt;
     }
 
     NetworkMessage msg;
     msg.opcode = static_cast<uint16_t>((static_cast<uint16_t>(data[4]) << 8) | data[5]);
 
-    const auto payloadSize = totalLen - kHeaderSize;
+    const auto payloadSize = totalLen - kMinFrameSize;
     if (payloadSize > 0) {
-        msg.payload.assign(data + kHeaderSize, data + kHeaderSize + payloadSize);
+        msg.payload.assign(data + kMinFrameSize, data + kMinFrameSize + payloadSize);
     }
 
     return msg;
@@ -82,33 +107,50 @@ std::optional<NetworkMessage> NetworkMessage::deserialize(const std::vector<uint
 // ---------------------------------------------------------------------------
 
 struct GameNetworkManager::Impl {
+    // Per-session stream frame reassembly buffer (TCP and QUIC).
+    struct SessionRxState {
+        std::mutex mu;
+        std::vector<uint8_t> buffer;
+    };
+
+    // Per-session bounded outbound queue for transport backpressure.
+    struct SessionTxQueue {
+        std::mutex mu;
+        std::deque<std::vector<uint8_t>> pending;
+    };
+
     // Active protocol servers keyed by protocol
     std::unordered_map<Protocol, std::shared_ptr<kcenon::network::interfaces::i_protocol_server>>
         servers;
 
-    // Internal session data: maps our SessionId → kcenon session + metadata
+    // Internal session data: maps our SessionId -> kcenon session + metadata
     struct InternalSession {
-        Protocol protocol;
-        std::string kcSessionId;  // kcenon's string session ID
+        Protocol protocol = Protocol::TCP;
+        std::string kcSessionId;
         std::shared_ptr<kcenon::network::interfaces::i_session> kcSession;
+        std::shared_ptr<SessionRxState> rxState;
+        std::shared_ptr<SessionTxQueue> txQueue;
         SessionInfo info;
     };
 
     std::unordered_map<SessionId, InternalSession> sessions;
-    // Reverse lookup: kcenon string ID → our SessionId
+    // Reverse lookup: kcenon string ID -> our SessionId
     std::unordered_map<std::string, SessionId> reverseMap;
 
-    // Opcode → handler
+    // Opcode -> handler, plus optional fallback handler
     std::unordered_map<uint16_t, MessageHandler> handlers;
+    MessageHandler defaultHandler;
 
     std::atomic<uint64_t> nextSessionId{1};
+    std::atomic<std::size_t> maxPendingOutbound{256};
+
+    mutable std::shared_mutex serverMutex;
     mutable std::shared_mutex sessionMutex;
     mutable std::shared_mutex handlerMutex;
 
     // Back-pointer for signal emission (non-owning, always valid during Impl lifetime)
     GameNetworkManager* owner = nullptr;
 
-    // Allocate a new SessionId
     SessionId allocateSessionId() {
         return SessionId(nextSessionId.fetch_add(1, std::memory_order_relaxed));
     }
@@ -124,10 +166,22 @@ struct GameNetworkManager::Impl {
                 tcp_facade::server_config cfg{};
                 cfg.port = port;
                 if (tls != nullptr) {
+                    if (!tls->bindAddress.empty()) {
+                        cfg.bind_address = tls->bindAddress;
+                    }
                     cfg.use_ssl = true;
                     cfg.cert_path = tls->certPath;
                     cfg.key_path = tls->keyPath;
                     cfg.tls_version = "TLSv1.3";
+                    if (tls->verifyPeer && !tls->caPath.empty()) {
+                        kcenon::network::tls_policy_config pol{};
+                        pol.cert_chain_path = tls->certPath;
+                        pol.private_key_path = tls->keyPath;
+                        pol.ca_bundle_path = tls->caPath;
+                        pol.verify_peer = true;
+                        cfg.security = kcenon::network::transport_security::tls_strict(pol);
+                        cfg.explicit_security = true;
+                    }
                 }
                 auto res = tcp_facade::create_server(cfg);
                 return res.is_ok() ? res.value() : nullptr;
@@ -145,8 +199,188 @@ struct GameNetworkManager::Impl {
                 auto res = websocket_facade::create_server(cfg);
                 return res.is_ok() ? res.value() : nullptr;
             }
+            case Protocol::QUIC: {
+                if (tls == nullptr) {
+                    return nullptr;
+                }
+                quic_facade::server_config cfg{};
+                cfg.server_id = "cgs_quic_server";
+                cfg.bind_address = tls->bindAddress.empty() ? "0.0.0.0" : tls->bindAddress;
+                cfg.port = port;
+                kcenon::network::tls_policy_config pol{};
+                pol.cert_chain_path = tls->certPath;
+                pol.private_key_path = tls->keyPath;
+                // Only set ca_bundle_path on servers when mTLS is requested; setting it
+                // activates SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT.
+                if (tls->verifyPeer && !tls->caPath.empty()) {
+                    pol.ca_bundle_path = tls->caPath;
+                }
+                cfg.security = kcenon::network::transport_security::tls_strict(pol);
+                if (!tls->alpnProtocols.empty()) {
+                    cfg.alpn_protocols = tls->alpnProtocols;
+                }
+                auto res = quic_facade::create_server(cfg);
+                return res.is_ok() ? res.value() : nullptr;
+            }
+            case Protocol::DTLS: {
+                if (tls == nullptr) {
+                    return nullptr;
+                }
+                dtls_facade::server_config cfg{};
+                cfg.server_id = "cgs_dtls_server";
+                cfg.bind_address = tls->bindAddress.empty() ? "0.0.0.0" : tls->bindAddress;
+                cfg.port = port;
+                cfg.require_cookie_exchange = tls->requireCookieExchange;
+                kcenon::network::tls_policy_config pol{};
+                pol.cert_chain_path = tls->certPath;
+                pol.private_key_path = tls->keyPath;
+                if (tls->verifyPeer && !tls->caPath.empty()) {
+                    pol.ca_bundle_path = tls->caPath;
+                }
+                cfg.security = kcenon::network::transport_security::tls_strict(pol);
+                auto res = dtls_facade::create_server(cfg);
+                return res.is_ok() ? res.value() : nullptr;
+            }
         }
         return nullptr;
+    }
+
+    // Drain any queued outbound frames for a single session.
+    std::size_t drainQueue(const std::shared_ptr<kcenon::network::interfaces::i_session>& kcSession,
+                           const std::shared_ptr<SessionTxQueue>& txQueue) {
+        if (!kcSession || !txQueue) {
+            return 0;
+        }
+        std::size_t flushed = 0;
+        std::lock_guard<std::mutex> lock(txQueue->mu);
+        while (!txQueue->pending.empty()) {
+            if (!kcSession->is_connected()) {
+                txQueue->pending.clear();
+                break;
+            }
+            auto attempt = txQueue->pending.front();
+            auto res = kcSession->send(std::move(attempt));
+            if (res.is_ok()) {
+                txQueue->pending.pop_front();
+                ++flushed;
+                continue;
+            }
+            break;
+        }
+        return flushed;
+    }
+
+    std::size_t drainSession(SessionId sid) {
+        std::shared_ptr<kcenon::network::interfaces::i_session> kcSession;
+        std::shared_ptr<SessionTxQueue> txQueue;
+        {
+            std::shared_lock lock(sessionMutex);
+            auto it = sessions.find(sid);
+            if (it == sessions.end()) {
+                return 0;
+            }
+            kcSession = it->second.kcSession;
+            txQueue = it->second.txQueue;
+        }
+        return drainQueue(kcSession, txQueue);
+    }
+
+    GameResult<void> sendOrEnqueue(
+        SessionId sid,
+        const std::shared_ptr<kcenon::network::interfaces::i_session>& kcSession,
+        const std::shared_ptr<SessionTxQueue>& txQueue,
+        std::vector<uint8_t> wireData) {
+        if (!kcSession || !kcSession->is_connected()) {
+            return GameResult<void>::err(
+                makeError(ErrorCode::ConnectionLost,
+                          "session " + std::to_string(sid.value()) + " is closed"));
+        }
+
+        const auto maxQueue = maxPendingOutbound.load(std::memory_order_relaxed);
+        bool backpressureOverflow = false;
+
+        {
+            std::lock_guard<std::mutex> lock(txQueue->mu);
+
+            // Preserve FIFO order by flushing any previously queued frames first.
+            while (!txQueue->pending.empty()) {
+                auto attempt = txQueue->pending.front();
+                auto res = kcSession->send(std::move(attempt));
+                if (res.is_ok()) {
+                    txQueue->pending.pop_front();
+                    continue;
+                }
+                if (res.error().code == kcenon::network::error_code::backpressure_saturated) {
+                    if (txQueue->pending.size() < maxQueue) {
+                        txQueue->pending.push_back(std::move(wireData));
+                        return GameResult<void>::ok(std::monostate{});
+                    }
+                    backpressureOverflow = true;
+                    break;
+                }
+                return GameResult<void>::err(
+                    makeError(ErrorCode::SendFailed,
+                              "send failed for session " + std::to_string(sid.value())));
+            }
+
+            if (!backpressureOverflow) {
+                if (maxQueue == 0) {
+                    auto res = kcSession->send(std::move(wireData));
+                    if (res.is_ok()) {
+                        return GameResult<void>::ok(std::monostate{});
+                    }
+                    if (res.error().code == kcenon::network::error_code::backpressure_saturated) {
+                        backpressureOverflow = true;
+                    } else {
+                        return GameResult<void>::err(
+                            makeError(ErrorCode::SendFailed,
+                                      "send failed for session " + std::to_string(sid.value())));
+                    }
+                } else {
+                    auto attempt = wireData;
+                    auto res = kcSession->send(std::move(attempt));
+                    if (res.is_ok()) {
+                        return GameResult<void>::ok(std::monostate{});
+                    }
+                    if (res.error().code == kcenon::network::error_code::backpressure_saturated) {
+                        if (txQueue->pending.size() < maxQueue) {
+                            txQueue->pending.push_back(std::move(wireData));
+                            return GameResult<void>::ok(std::monostate{});
+                        }
+                        backpressureOverflow = true;
+                    } else {
+                        return GameResult<void>::err(
+                            makeError(ErrorCode::SendFailed,
+                                      "send failed for session " + std::to_string(sid.value())));
+                    }
+                }
+            }
+        }
+
+        if (backpressureOverflow) {
+            owner->onError.emit(sid, ErrorCode::BackpressureSaturated);
+            return GameResult<void>::err(
+                makeError(ErrorCode::BackpressureSaturated,
+                          "outbound queue saturated for session " + std::to_string(sid.value())));
+        }
+
+        return GameResult<void>::ok(std::monostate{});
+    }
+
+    void dispatchMessage(SessionId sid, const NetworkMessage& msg) {
+        MessageHandler handler;
+        {
+            std::shared_lock lock(handlerMutex);
+            auto it = handlers.find(msg.opcode);
+            if (it != handlers.end()) {
+                handler = it->second;
+            } else if (defaultHandler) {
+                handler = defaultHandler;
+            }
+        }
+        if (handler) {
+            handler(sid, msg);
+        }
     }
 
     // Wire up kcenon callbacks to our internal dispatch
@@ -162,6 +396,8 @@ struct GameNetworkManager::Impl {
                 internal.protocol = protocol;
                 internal.kcSessionId = kcId;
                 internal.kcSession = kcSession;
+                internal.rxState = std::make_shared<SessionRxState>();
+                internal.txQueue = std::make_shared<SessionTxQueue>();
                 internal.info.id = sid;
                 internal.info.protocol = protocol;
                 internal.info.remoteAddress = kcId;
@@ -174,12 +410,16 @@ struct GameNetworkManager::Impl {
                     reverseMap.emplace(kcId, sid);
                 }
 
+                // Drain queued backpressure frames whenever the session becomes writable.
+                kcSession->set_writability_callback([this, sid]() { (void)drainSession(sid); });
+
                 owner->onConnected.emit(sid);
             });
 
         server->set_receive_callback(
-            [this](std::string_view kcId, const std::vector<uint8_t>& data) {
+            [this, protocol](std::string_view kcId, const std::vector<uint8_t>& data) {
                 SessionId sid;
+                std::shared_ptr<SessionRxState> rxState;
                 {
                     std::shared_lock lock(sessionMutex);
                     auto it = reverseMap.find(std::string(kcId));
@@ -187,44 +427,80 @@ struct GameNetworkManager::Impl {
                         return;
                     }
                     sid = it->second;
-                    // Update last activity
                     auto sit = sessions.find(sid);
                     if (sit != sessions.end()) {
                         sit->second.info.lastActivity = std::chrono::steady_clock::now();
+                        rxState = sit->second.rxState;
                     }
                 }
 
-                // Parse all messages from the buffer. TCP streams may
-                // deliver multiple serialized messages in a single callback.
-                constexpr std::size_t kMinFrameSize = 6;  // 4 length + 2 opcode
-                std::size_t offset = 0;
+                std::vector<NetworkMessage> frames;
+                bool frameError = false;
 
-                while (offset + kMinFrameSize <= data.size()) {
-                    auto remaining = data.size() - offset;
-                    auto msg = NetworkMessage::deserialize(data.data() + offset, remaining);
-                    if (!msg) {
-                        owner->onError.emit(sid, ErrorCode::InvalidMessage);
-                        break;
+                if (isStreamProtocol(protocol) && rxState) {
+                    std::lock_guard<std::mutex> rxLock(rxState->mu);
+                    rxState->buffer.insert(rxState->buffer.end(), data.begin(), data.end());
+
+                    std::size_t offset = 0;
+                    while (rxState->buffer.size() - offset >= kMinFrameSize) {
+                        const uint8_t* ptr = rxState->buffer.data() + offset;
+                        const uint32_t totalLen = (static_cast<uint32_t>(ptr[0]) << 24) |
+                                                  (static_cast<uint32_t>(ptr[1]) << 16) |
+                                                  (static_cast<uint32_t>(ptr[2]) << 8) |
+                                                  static_cast<uint32_t>(ptr[3]);
+                        if (totalLen < kMinFrameSize || totalLen > kMaxFrameSize) {
+                            rxState->buffer.clear();
+                            offset = 0;
+                            frameError = true;
+                            break;
+                        }
+                        if (rxState->buffer.size() - offset < totalLen) {
+                            // Incomplete frame — wait for remaining stream bytes.
+                            break;
+                        }
+                        auto msg = NetworkMessage::deserialize(ptr, totalLen);
+                        if (!msg) {
+                            rxState->buffer.clear();
+                            offset = 0;
+                            frameError = true;
+                            break;
+                        }
+                        frames.push_back(std::move(*msg));
+                        offset += totalLen;
                     }
 
-                    // Read total length from header to advance the offset
-                    uint32_t totalLen = (static_cast<uint32_t>(data[offset]) << 24) |
-                                        (static_cast<uint32_t>(data[offset + 1]) << 16) |
-                                        (static_cast<uint32_t>(data[offset + 2]) << 8) |
-                                        static_cast<uint32_t>(data[offset + 3]);
-                    offset += totalLen;
-
-                    MessageHandler handler;
-                    {
-                        std::shared_lock lock(handlerMutex);
-                        auto it = handlers.find(msg->opcode);
-                        if (it != handlers.end()) {
-                            handler = it->second;
+                    if (offset > 0) {
+                        if (offset >= rxState->buffer.size()) {
+                            rxState->buffer.clear();
+                        } else {
+                            rxState->buffer.erase(
+                                rxState->buffer.begin(),
+                                rxState->buffer.begin() + static_cast<std::ptrdiff_t>(offset));
                         }
                     }
-                    if (handler) {
-                        handler(sid, *msg);
+                } else {
+                    std::size_t offset = 0;
+                    while (offset + kMinFrameSize <= data.size()) {
+                        const auto remaining = data.size() - offset;
+                        auto msg = NetworkMessage::deserialize(data.data() + offset, remaining);
+                        if (!msg) {
+                            frameError = true;
+                            break;
+                        }
+                        const uint32_t totalLen = (static_cast<uint32_t>(data[offset]) << 24) |
+                                                  (static_cast<uint32_t>(data[offset + 1]) << 16) |
+                                                  (static_cast<uint32_t>(data[offset + 2]) << 8) |
+                                                  static_cast<uint32_t>(data[offset + 3]);
+                        offset += totalLen;
+                        frames.push_back(std::move(*msg));
                     }
+                }
+
+                for (const auto& msg : frames) {
+                    dispatchMessage(sid, msg);
+                }
+                if (frameError) {
+                    owner->onError.emit(sid, ErrorCode::InvalidMessage);
                 }
             });
 
@@ -254,8 +530,12 @@ struct GameNetworkManager::Impl {
                 }
                 sid = it->second;
             }
-            // Map system error to our ErrorCode
-            auto code = ec ? ErrorCode::NetworkError : ErrorCode::Success;
+            auto code = ErrorCode::Success;
+            if (ec) {
+                code = (ec.value() == kcenon::network::error_code::backpressure_saturated)
+                           ? ErrorCode::BackpressureSaturated
+                           : ErrorCode::NetworkError;
+            }
             owner->onError.emit(sid, code);
         });
     }
@@ -275,7 +555,12 @@ GameNetworkManager::~GameNetworkManager() {
     }
 }
 
-GameNetworkManager::GameNetworkManager(GameNetworkManager&&) noexcept = default;
+GameNetworkManager::GameNetworkManager(GameNetworkManager&& other) noexcept
+    : impl_(std::move(other.impl_)) {
+    if (impl_) {
+        impl_->owner = this;
+    }
+}
 
 GameNetworkManager& GameNetworkManager::operator=(GameNetworkManager&& other) noexcept {
     if (this != &other) {
@@ -295,11 +580,19 @@ GameNetworkManager& GameNetworkManager::operator=(GameNetworkManager&& other) no
 // ---------------------------------------------------------------------------
 
 GameResult<void> GameNetworkManager::listen(uint16_t port, Protocol protocol) {
-    // Check if already listening on this protocol
-    if (impl_->servers.count(protocol) > 0) {
+    if (requiresTls(protocol)) {
         return GameResult<void>::err(
-            makeError(ErrorCode::AlreadyExists,
-                      std::string("already listening on ") + std::string(protocolName(protocol))));
+            makeError(ErrorCode::TlsCertificateInvalid,
+                      std::string(protocolName(protocol)) + " requires TLS configuration"));
+    }
+
+    {
+        std::shared_lock lock(impl_->serverMutex);
+        if (impl_->servers.count(protocol) > 0) {
+            return GameResult<void>::err(makeError(
+                ErrorCode::AlreadyExists,
+                std::string("already listening on ") + std::string(protocolName(protocol))));
+        }
     }
 
     auto server = impl_->createServer(protocol, port);
@@ -319,6 +612,7 @@ GameResult<void> GameNetworkManager::listen(uint16_t port, Protocol protocol) {
                                                    " server on port " + std::to_string(port)));
     }
 
+    std::unique_lock lock(impl_->serverMutex);
     impl_->servers.emplace(protocol, std::move(server));
     return GameResult<void>::ok(std::monostate{});
 }
@@ -330,24 +624,24 @@ GameResult<void> GameNetworkManager::listen(uint16_t port, Protocol protocol) {
 GameResult<void> GameNetworkManager::listen(uint16_t port,
                                             Protocol protocol,
                                             const TlsConfig& tls) {
-    // TLS is only supported over TCP.
-    if (protocol != Protocol::TCP) {
+    if (!supportsTls(protocol)) {
         return GameResult<void>::err(
             makeError(ErrorCode::TlsNotSupported,
                       std::string(protocolName(protocol)) + " does not support TLS"));
     }
 
-    // Validate TLS configuration.
     if (!tls.isValid()) {
         return GameResult<void>::err(makeError(ErrorCode::TlsCertificateInvalid,
                                                "TLS config requires both certPath and keyPath"));
     }
 
-    // Check if already listening on this protocol
-    if (impl_->servers.count(protocol) > 0) {
-        return GameResult<void>::err(
-            makeError(ErrorCode::AlreadyExists,
-                      std::string("already listening on ") + std::string(protocolName(protocol))));
+    {
+        std::shared_lock lock(impl_->serverMutex);
+        if (impl_->servers.count(protocol) > 0) {
+            return GameResult<void>::err(makeError(
+                ErrorCode::AlreadyExists,
+                std::string("already listening on ") + std::string(protocolName(protocol))));
+        }
     }
 
     auto server = impl_->createServer(protocol, port, &tls);
@@ -361,13 +655,28 @@ GameResult<void> GameNetworkManager::listen(uint16_t port,
 
     auto result = server->start(port);
     if (result.is_err()) {
-        return GameResult<void>::err(
-            makeError(ErrorCode::TlsHandshakeFailed,
-                      "failed to start TLS server on port " + std::to_string(port)));
+        return GameResult<void>::err(makeError(ErrorCode::TlsHandshakeFailed,
+                                               "failed to start TLS " +
+                                                   std::string(protocolName(protocol)) +
+                                                   " server on port " + std::to_string(port)));
     }
 
+    std::unique_lock lock(impl_->serverMutex);
     impl_->servers.emplace(protocol, std::move(server));
     return GameResult<void>::ok(std::monostate{});
+}
+
+// ---------------------------------------------------------------------------
+// boundPort()
+// ---------------------------------------------------------------------------
+
+uint16_t GameNetworkManager::boundPort(Protocol protocol) const {
+    std::shared_lock lock(impl_->serverMutex);
+    auto it = impl_->servers.find(protocol);
+    if (it == impl_->servers.end() || !it->second) {
+        return 0;
+    }
+    return it->second->bound_port();
 }
 
 // ---------------------------------------------------------------------------
@@ -375,13 +684,21 @@ GameResult<void> GameNetworkManager::listen(uint16_t port,
 // ---------------------------------------------------------------------------
 
 GameResult<void> GameNetworkManager::stop(Protocol protocol) {
-    auto it = impl_->servers.find(protocol);
-    if (it == impl_->servers.end()) {
-        return GameResult<void>::err(makeError(
-            ErrorCode::NotFound, std::string(protocolName(protocol)) + " server not running"));
+    std::shared_ptr<kcenon::network::interfaces::i_protocol_server> server;
+    {
+        std::unique_lock lock(impl_->serverMutex);
+        auto it = impl_->servers.find(protocol);
+        if (it == impl_->servers.end()) {
+            return GameResult<void>::err(makeError(
+                ErrorCode::NotFound, std::string(protocolName(protocol)) + " server not running"));
+        }
+        server = std::move(it->second);
+        impl_->servers.erase(it);
     }
 
-    (void)it->second->stop();
+    if (server) {
+        (void)server->stop();
+    }
 
     // Clean up sessions for this protocol
     {
@@ -396,7 +713,6 @@ GameResult<void> GameNetworkManager::stop(Protocol protocol) {
         }
     }
 
-    impl_->servers.erase(it);
     return GameResult<void>::ok(std::monostate{});
 }
 
@@ -405,10 +721,18 @@ GameResult<void> GameNetworkManager::stop(Protocol protocol) {
 // ---------------------------------------------------------------------------
 
 void GameNetworkManager::stopAll() {
-    for (auto& [proto, server] : impl_->servers) {
-        (void)server->stop();
+    std::unordered_map<Protocol, std::shared_ptr<kcenon::network::interfaces::i_protocol_server>>
+        toStop;
+    {
+        std::unique_lock lock(impl_->serverMutex);
+        toStop.swap(impl_->servers);
     }
-    impl_->servers.clear();
+
+    for (auto& [proto, server] : toStop) {
+        if (server) {
+            (void)server->stop();
+        }
+    }
 
     std::unique_lock lock(impl_->sessionMutex);
     impl_->sessions.clear();
@@ -421,6 +745,7 @@ void GameNetworkManager::stopAll() {
 
 GameResult<void> GameNetworkManager::send(SessionId session, const NetworkMessage& msg) {
     std::shared_ptr<kcenon::network::interfaces::i_session> kcSession;
+    std::shared_ptr<Impl::SessionTxQueue> txQueue;
     {
         std::shared_lock lock(impl_->sessionMutex);
         auto it = impl_->sessions.find(session);
@@ -430,16 +755,10 @@ GameResult<void> GameNetworkManager::send(SessionId session, const NetworkMessag
                           "session " + std::to_string(session.value()) + " not found"));
         }
         kcSession = it->second.kcSession;
+        txQueue = it->second.txQueue;
     }
 
-    auto wireData = msg.serialize();
-    auto result = kcSession->send(std::move(wireData));
-    if (result.is_err()) {
-        return GameResult<void>::err(makeError(
-            ErrorCode::SendFailed, "send failed for session " + std::to_string(session.value())));
-    }
-
-    return GameResult<void>::ok(std::monostate{});
+    return impl_->sendOrEnqueue(session, kcSession, txQueue, msg.serialize());
 }
 
 // ---------------------------------------------------------------------------
@@ -449,13 +768,23 @@ GameResult<void> GameNetworkManager::send(SessionId session, const NetworkMessag
 GameResult<void> GameNetworkManager::broadcast(const NetworkMessage& msg) {
     auto wireData = msg.serialize();
 
-    std::shared_lock lock(impl_->sessionMutex);
-    for (auto& [sid, internal] : impl_->sessions) {
-        if (internal.kcSession && internal.kcSession->is_connected()) {
-            // Copy for each send (kcenon takes by rvalue)
-            auto copy = wireData;
-            (void)internal.kcSession->send(std::move(copy));
+    std::vector<std::tuple<SessionId,
+                           std::shared_ptr<kcenon::network::interfaces::i_session>,
+                           std::shared_ptr<Impl::SessionTxQueue>>>
+        snapshot;
+    {
+        std::shared_lock lock(impl_->sessionMutex);
+        snapshot.reserve(impl_->sessions.size());
+        for (const auto& [sid, internal] : impl_->sessions) {
+            if (internal.kcSession && internal.kcSession->is_connected()) {
+                snapshot.emplace_back(sid, internal.kcSession, internal.txQueue);
+            }
         }
+    }
+
+    for (const auto& [sid, kcSession, txQueue] : snapshot) {
+        auto copy = wireData;
+        (void)impl_->sendOrEnqueue(sid, kcSession, txQueue, std::move(copy));
     }
     return GameResult<void>::ok(std::monostate{});
 }
@@ -482,7 +811,76 @@ void GameNetworkManager::close(SessionId session) {
 }
 
 // ---------------------------------------------------------------------------
-// registerHandler() / unregisterHandler()
+// Backpressure control
+// ---------------------------------------------------------------------------
+
+void GameNetworkManager::setMaxPendingOutboundMessages(std::size_t maxMessages) {
+    impl_->maxPendingOutbound.store(maxMessages, std::memory_order_relaxed);
+}
+
+std::size_t GameNetworkManager::maxPendingOutboundMessages() const {
+    return impl_->maxPendingOutbound.load(std::memory_order_relaxed);
+}
+
+std::size_t GameNetworkManager::pendingOutboundCount(SessionId id) const {
+    std::shared_ptr<Impl::SessionTxQueue> txQueue;
+    {
+        std::shared_lock lock(impl_->sessionMutex);
+        auto it = impl_->sessions.find(id);
+        if (it == impl_->sessions.end()) {
+            return 0;
+        }
+        txQueue = it->second.txQueue;
+    }
+    if (!txQueue) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(txQueue->mu);
+    return txQueue->pending.size();
+}
+
+std::size_t GameNetworkManager::totalPendingOutboundCount() const {
+    std::vector<std::shared_ptr<Impl::SessionTxQueue>> queues;
+    {
+        std::shared_lock lock(impl_->sessionMutex);
+        queues.reserve(impl_->sessions.size());
+        for (const auto& [sid, internal] : impl_->sessions) {
+            if (internal.txQueue) {
+                queues.push_back(internal.txQueue);
+            }
+        }
+    }
+    std::size_t total = 0;
+    for (const auto& q : queues) {
+        std::lock_guard<std::mutex> lock(q->mu);
+        total += q->pending.size();
+    }
+    return total;
+}
+
+std::size_t GameNetworkManager::flushPendingOutbound() {
+    std::vector<std::pair<std::shared_ptr<kcenon::network::interfaces::i_session>,
+                          std::shared_ptr<Impl::SessionTxQueue>>>
+        snapshot;
+    {
+        std::shared_lock lock(impl_->sessionMutex);
+        snapshot.reserve(impl_->sessions.size());
+        for (const auto& [sid, internal] : impl_->sessions) {
+            if (internal.kcSession && internal.txQueue) {
+                snapshot.emplace_back(internal.kcSession, internal.txQueue);
+            }
+        }
+    }
+
+    std::size_t flushed = 0;
+    for (const auto& [kcSession, txQueue] : snapshot) {
+        flushed += impl_->drainQueue(kcSession, txQueue);
+    }
+    return flushed;
+}
+
+// ---------------------------------------------------------------------------
+// registerHandler() / unregisterHandler() / setDefaultHandler()
 // ---------------------------------------------------------------------------
 
 void GameNetworkManager::registerHandler(uint16_t opcode, MessageHandler handler) {
@@ -493,6 +891,11 @@ void GameNetworkManager::registerHandler(uint16_t opcode, MessageHandler handler
 void GameNetworkManager::unregisterHandler(uint16_t opcode) {
     std::unique_lock lock(impl_->handlerMutex);
     impl_->handlers.erase(opcode);
+}
+
+void GameNetworkManager::setDefaultHandler(MessageHandler handler) {
+    std::unique_lock lock(impl_->handlerMutex);
+    impl_->defaultHandler = std::move(handler);
 }
 
 // ---------------------------------------------------------------------------

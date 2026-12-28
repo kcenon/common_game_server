@@ -1,17 +1,21 @@
 /// @file main.cpp
 /// @brief Lobby service entry point.
 ///
-/// Standalone executable for the lobby server.
+/// Standalone executable for the lobby server exposing
+/// cgs.lobby.v1.LobbyService over gRPC/HTTP2+TLS.
 
 #include "cgs/foundation/config_manager.hpp"
 #include "cgs/foundation/game_metrics.hpp"
 #include "cgs/service/health_server.hpp"
+#include "cgs/service/lobby_grpc.hpp"
 #include "cgs/service/lobby_server.hpp"
 #include "cgs/service/lobby_types.hpp"
 #include "cgs/service/service_runner.hpp"
 
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <string>
 
 namespace {
 
@@ -61,6 +65,39 @@ cgs::service::LobbyConfig buildLobbyConfig(const cgs::foundation::ConfigManager&
     return cfg;
 }
 
+cgs::service::ServiceRpcServerConfig buildLobbyRpcConfig(
+    const cgs::foundation::ConfigManager& config) {
+    cgs::service::ServiceRpcServerConfig rpc;
+    rpc.serviceName = std::string(cgs::service::LobbyGrpcServer::kServiceName);
+    rpc.port = 9002;
+
+    auto port = config.get<int>("lobby.rpc.port");
+    if (port.is_ok() && port.value() >= 0 && port.value() <= 65535) {
+        rpc.port = static_cast<uint16_t>(port.value());
+    }
+    auto bindAddr = config.get<std::string>("lobby.rpc.bind_address");
+    if (bindAddr.is_ok() && !bindAddr.value().empty()) {
+        rpc.bindAddress = std::move(bindAddr).value();
+    }
+    auto certPath = config.get<std::string>("lobby.rpc.tls.cert_path");
+    if (certPath.is_ok()) {
+        rpc.tls.certPath = std::move(certPath).value();
+    }
+    auto keyPath = config.get<std::string>("lobby.rpc.tls.key_path");
+    if (keyPath.is_ok()) {
+        rpc.tls.keyPath = std::move(keyPath).value();
+    }
+    auto caPath = config.get<std::string>("lobby.rpc.tls.ca_path");
+    if (caPath.is_ok()) {
+        rpc.tls.caPath = std::move(caPath).value();
+    }
+    auto verifyPeer = config.get<bool>("lobby.rpc.tls.verify_peer");
+    if (verifyPeer.is_ok()) {
+        rpc.tls.verifyPeer = verifyPeer.value();
+    }
+    return rpc;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -79,7 +116,10 @@ int main(int argc, char* argv[]) {
     }
 
     auto& metrics = cgs::foundation::GameMetrics::instance();
-    cgs::service::HealthServer health({.port = 9102, .serviceName = "lobby"}, metrics);
+    cgs::service::HealthServerConfig healthCfg;
+    healthCfg.port = 9102;
+    healthCfg.serviceName = "lobby";
+    cgs::service::HealthServer health(healthCfg, metrics);
 
     auto healthResult = health.start();
     if (healthResult.is_err()) {
@@ -88,25 +128,41 @@ int main(int argc, char* argv[]) {
     }
 
     auto lobbyCfg = buildLobbyConfig(config);
-    cgs::service::LobbyServer server(lobbyCfg);
+    auto server = std::make_shared<cgs::service::LobbyServer>(lobbyCfg);
 
-    auto startResult = server.start();
+    auto startResult = server->start();
     if (startResult.is_err()) {
         std::cerr << "Failed to start lobby server: " << startResult.error().message << "\n";
+        health.stop();
+        return EXIT_FAILURE;
+    }
+
+    cgs::service::LobbyGrpcServer grpcServer(server, buildLobbyRpcConfig(config));
+    auto rpcStart = grpcServer.start();
+    if (rpcStart.is_err()) {
+        std::cerr << "Failed to start lobby gRPC server: " << rpcStart.error().message << "\n";
+        server->stop();
+        health.stop();
         return EXIT_FAILURE;
     }
 
     (void)bootstrap.registerShutdownHook("health_stop",
                                          [&](std::chrono::milliseconds) { health.stop(); });
     (void)bootstrap.registerShutdownHook("lobby_stop",
-                                         [&](std::chrono::milliseconds) { server.stop(); });
-    (void)bootstrap.registerShutdownHook(
-        "health_unready", [&](std::chrono::milliseconds) { health.setReady(false); });
+                                         [&](std::chrono::milliseconds) { server->stop(); });
+    (void)bootstrap.registerShutdownHook("lobby_grpc_stop",
+                                         [&](std::chrono::milliseconds) { grpcServer.stop(); });
+    (void)bootstrap.registerShutdownHook("health_unready", [&](std::chrono::milliseconds) {
+        grpcServer.setServing(false);
+        health.setReady(false);
+    });
 
     health.setReady(true);
 
     std::cout << "Lobby server started (max_party: " << lobbyCfg.maxPartySize
-              << ", max_queue: " << lobbyCfg.queueConfig.maxQueueSize << ", health_port: 9102)\n";
+              << ", max_queue: " << lobbyCfg.queueConfig.maxQueueSize
+              << ", grpc_port: " << grpcServer.boundPort() << ", health_port: " << health.port()
+              << ")\n";
 
     bootstrap.waitForShutdown();
 

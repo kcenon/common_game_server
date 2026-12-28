@@ -6,12 +6,14 @@
 
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/game_result.hpp"
+#include "cgs/service/auth_grpc.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/gateway_session_manager.hpp"
 #include "cgs/service/route_table.hpp"
 #include "cgs/service/token_bucket.hpp"
 
 #include <atomic>
+#include <functional>
 #include <string>
 
 namespace cgs::service {
@@ -56,8 +58,10 @@ std::vector<uint8_t> statusPayload(bool success) {
 // -- Impl ---------------------------------------------------------------------
 
 struct GatewayServer::Impl {
+    using TokenValidatorFn = std::function<GameResult<TokenClaims>(std::string_view)>;
+
     GatewayConfig config;
-    std::shared_ptr<AuthServer> authServer;
+    TokenValidatorFn validateTokenFn;
 
     GatewaySessionManager sessions;
     RouteTable routes;
@@ -70,9 +74,9 @@ struct GatewayServer::Impl {
     std::atomic<uint64_t> authFailureCount{0};
     std::atomic<uint64_t> rateLimitHits{0};
 
-    explicit Impl(GatewayConfig cfg, std::shared_ptr<AuthServer> auth)
+    explicit Impl(GatewayConfig cfg, TokenValidatorFn validator)
         : config(std::move(cfg)),
-          authServer(std::move(auth)),
+          validateTokenFn(std::move(validator)),
           sessions(config.maxConnections),
           rateLimiter(config.rateLimitCapacity, config.rateLimitRefillRate) {}
 
@@ -89,7 +93,10 @@ struct GatewayServer::Impl {
                 }
 
                 std::string token(payload.begin(), payload.end());
-                auto validationResult = authServer->validateToken(token);
+                auto validationResult =
+                    validateTokenFn ? validateTokenFn(token)
+                                    : GameResult<TokenClaims>::err(makeError(
+                                          ErrorCode::RpcUnavailable, "auth validator unavailable"));
 
                 if (validationResult.is_err()) {
                     authFailureCount.fetch_add(1, std::memory_order_relaxed);
@@ -141,7 +148,26 @@ struct GatewayServer::Impl {
 // -- Construction / destruction / move ----------------------------------------
 
 GatewayServer::GatewayServer(GatewayConfig config, std::shared_ptr<AuthServer> authServer)
-    : impl_(std::make_unique<Impl>(std::move(config), std::move(authServer))) {}
+    : impl_(std::make_unique<Impl>(
+          std::move(config),
+          [auth = std::move(authServer)](std::string_view token) -> GameResult<TokenClaims> {
+              if (!auth) {
+                  return GameResult<TokenClaims>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth server unavailable"));
+              }
+              return auth->validateToken(token);
+          })) {}
+
+GatewayServer::GatewayServer(GatewayConfig config, std::shared_ptr<AuthGrpcClient> authClient)
+    : impl_(std::make_unique<Impl>(
+          std::move(config),
+          [client = std::move(authClient)](std::string_view token) -> GameResult<TokenClaims> {
+              if (!client) {
+                  return GameResult<TokenClaims>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth gRPC client unavailable"));
+              }
+              return client->validateToken(token);
+          })) {}
 
 GatewayServer::~GatewayServer() {
     if (impl_ && impl_->running.load()) {
@@ -287,6 +313,10 @@ std::vector<SessionId> GatewayServer::cleanupExpiredAuth() {
         handleDisconnect(sid);
     }
     return expired;
+}
+
+std::optional<ClientSession> GatewayServer::getSession(SessionId sessionId) const {
+    return impl_->sessions.getSession(sessionId);
 }
 
 // -- Statistics ---------------------------------------------------------------

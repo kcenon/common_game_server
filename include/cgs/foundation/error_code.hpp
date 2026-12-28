@@ -43,6 +43,10 @@ enum class ErrorCode : int {
     TlsHandshakeFailed = -1108,
     TlsCertificateInvalid = -1109,
     TlsNotSupported = -1110,
+    BackpressureSaturated = -1111,
+    RpcError = -1112,
+    RpcUnavailable = -1113,
+    RpcTimeout = -1114,
 
     // Database (-1200 to -1299)
     DatabaseError = -1200,

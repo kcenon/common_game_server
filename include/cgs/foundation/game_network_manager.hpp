@@ -23,7 +23,7 @@
 namespace cgs::foundation {
 
 /// Supported network transport protocols.
-enum class Protocol : uint8_t { TCP, UDP, WebSocket };
+enum class Protocol : uint8_t { TCP, UDP, WebSocket, QUIC, DTLS };
 
 /// Return the string name for a protocol.
 constexpr std::string_view protocolName(Protocol proto) {
@@ -34,15 +34,19 @@ constexpr std::string_view protocolName(Protocol proto) {
             return "UDP";
         case Protocol::WebSocket:
             return "WebSocket";
+        case Protocol::QUIC:
+            return "QUIC";
+        case Protocol::DTLS:
+            return "DTLS";
     }
     return "Unknown";
 }
 
 /// TLS configuration for encrypted transport (SRS-NFR-015).
 ///
-/// When passed to listen(), the server will require TLS 1.3 connections.
-/// Only TCP protocol is currently supported; requesting TLS on UDP or
-/// WebSocket returns ErrorCode::TlsNotSupported.
+/// Supported for TCP (TLS 1.3), QUIC (RFC 9000 over OpenSSL 3.5+ native QUIC),
+/// and DTLS (DTLS 1.2+ with stateless cookie exchange). Requesting TLS on
+/// UDP or WebSocket returns ErrorCode::TlsNotSupported.
 struct TlsConfig {
     /// Path to the PEM-encoded server certificate.
     std::string certPath;
@@ -50,11 +54,20 @@ struct TlsConfig {
     /// Path to the PEM-encoded private key.
     std::string keyPath;
 
-    /// Optional path to CA certificate for client verification.
+    /// Optional path to CA certificate for client verification (mTLS).
     std::string caPath;
 
     /// Whether to verify client certificates (mutual TLS).
     bool verifyPeer = false;
+
+    /// Bind address for listeners that accept an explicit address (TCP/QUIC/DTLS).
+    std::string bindAddress = "0.0.0.0";
+
+    /// Optional ALPN protocol list (used by QUIC; defaults to kcenon-quic when empty).
+    std::vector<std::string> alpnProtocols;
+
+    /// Require DTLS stateless cookie exchange for DoS amplification defense.
+    bool requireCookieExchange = true;
 
     /// Validate that required fields are present.
     [[nodiscard]] bool isValid() const { return !certPath.empty() && !keyPath.empty(); }
@@ -135,10 +148,13 @@ public:
 
     /// Start listening with TLS enabled (SRS-NFR-015).
     ///
-    /// Enforces TLS 1.3 minimum and disables insecure cipher suites.
-    /// Currently supported for TCP only; other protocols return
-    /// ErrorCode::TlsNotSupported.
+    /// Supported for TCP (TLS 1.3), QUIC, and DTLS. Requesting TLS on UDP or
+    /// WebSocket returns ErrorCode::TlsNotSupported.
     [[nodiscard]] GameResult<void> listen(uint16_t port, Protocol protocol, const TlsConfig& tls);
+
+    /// Return the actual bound port for an active protocol server (useful with port 0).
+    /// Returns 0 if the protocol server is not currently running.
+    [[nodiscard]] uint16_t boundPort(Protocol protocol) const;
 
     /// Stop the server for a specific protocol.
     [[nodiscard]] GameResult<void> stop(Protocol protocol);
@@ -149,6 +165,8 @@ public:
     // ── Session I/O ─────────────────────────────────────────────────────────
 
     /// Send a framed NetworkMessage to a specific session.
+    /// Buffers outbound frames up to maxPendingOutboundMessages() when the
+    /// underlying kcenon session reports backpressure saturation.
     [[nodiscard]] GameResult<void> send(SessionId session, const NetworkMessage& msg);
 
     /// Broadcast a framed NetworkMessage to all connected sessions.
@@ -157,6 +175,26 @@ public:
     /// Close a specific session.
     void close(SessionId session);
 
+    // ── Backpressure control ────────────────────────────────────────────────
+
+    /// Configure the per-session bounded outbound queue limit for backpressure.
+    /// Default is 256 messages. Setting 0 disables queueing and fails immediately
+    /// with ErrorCode::BackpressureSaturated when the transport send queue is full.
+    void setMaxPendingOutboundMessages(std::size_t maxMessages);
+
+    /// Return the current per-session outbound backpressure queue limit.
+    [[nodiscard]] std::size_t maxPendingOutboundMessages() const;
+
+    /// Return the number of outbound messages queued for a specific session.
+    [[nodiscard]] std::size_t pendingOutboundCount(SessionId id) const;
+
+    /// Return the total number of outbound messages queued across all sessions.
+    [[nodiscard]] std::size_t totalPendingOutboundCount() const;
+
+    /// Attempt to flush all queued outbound messages across connected sessions.
+    /// Returns the number of frames flushed.
+    std::size_t flushPendingOutbound();
+
     // ── Message handlers ────────────────────────────────────────────────────
 
     /// Register a handler for a specific opcode.
@@ -164,6 +202,9 @@ public:
 
     /// Remove the handler for a specific opcode.
     void unregisterHandler(uint16_t opcode);
+
+    /// Register a fallback handler invoked when no opcode-specific handler exists.
+    void setDefaultHandler(MessageHandler handler);
 
     // ── Queries ─────────────────────────────────────────────────────────────
 

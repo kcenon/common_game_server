@@ -521,8 +521,16 @@ TEST_F(PersistenceManagerTest, DoubleStartFails) {
 // ServiceBootstrap (kcenon::common::di::unified_bootstrapper): Shutdown hooks
 // ===========================================================================
 
+namespace {
+kcenon::common::di::bootstrapper_options makeTestBootstrapOptions() {
+    kcenon::common::di::bootstrapper_options opts;
+    opts.register_signal_handlers = false;
+    return opts;
+}
+}  // namespace
+
 TEST(ServiceBootstrapShutdownTest, HooksExecuteInReverseOrder) {
-    ServiceBootstrap bootstrap({.register_signal_handlers = false});
+    ServiceBootstrap bootstrap(makeTestBootstrapOptions());
     std::vector<int> order;
 
     ASSERT_TRUE(
@@ -548,7 +556,7 @@ TEST(ServiceBootstrapShutdownTest, HooksExecuteInReverseOrder) {
 }
 
 TEST(ServiceBootstrapShutdownTest, ErrorInHookDoesNotStopOthers) {
-    ServiceBootstrap bootstrap({.register_signal_handlers = false});
+    ServiceBootstrap bootstrap(makeTestBootstrapOptions());
     std::vector<int> order;
 
     ASSERT_TRUE(
@@ -576,7 +584,7 @@ TEST(ServiceBootstrapShutdownTest, ErrorInHookDoesNotStopOthers) {
 }
 
 TEST(ServiceBootstrapShutdownTest, ShutdownWithNoCustomHooksIsSafe) {
-    ServiceBootstrap bootstrap({.register_signal_handlers = false});
+    ServiceBootstrap bootstrap(makeTestBootstrapOptions());
     EXPECT_FALSE(bootstrap.shutdownRequested());
     bootstrap.requestShutdown(false);
     EXPECT_TRUE(bootstrap.shutdownRequested());
@@ -584,7 +592,7 @@ TEST(ServiceBootstrapShutdownTest, ShutdownWithNoCustomHooksIsSafe) {
 }
 
 TEST(ServiceBootstrapShutdownTest, DrainTimeoutRespected) {
-    ServiceBootstrap bootstrap({.register_signal_handlers = false});
+    ServiceBootstrap bootstrap(makeTestBootstrapOptions());
     std::vector<int> order;
 
     ASSERT_TRUE(

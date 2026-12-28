@@ -2,9 +2,9 @@ name: Code Coverage
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 concurrency:
   group: coverage-${{ github.ref }}
@@ -14,80 +14,103 @@ jobs:
   coverage:
     name: Measure Code Coverage
     runs-on: ubuntu-24.04
-
-    env:
-      CONAN_PRESET: conan-debug
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout common_game_server
+        uses: actions/checkout@v4
+        with:
+          path: common_game_server
+
+      - name: Checkout 7 stable kcenon 2.0.0 dependencies
+        uses: ./common_game_server/.github/actions/checkout-kcenon-deps
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpq-dev lcov
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libpq-dev \
+            libpqxx-dev \
+            libsqlite3-dev \
+            libyaml-cpp-dev \
+            libgtest-dev \
+            lcov
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Conan
-        run: |
-          pip install conan
-          conan profile detect --force
-
-      - name: Cache Conan packages
+      - name: Cache OpenSSL 3.5.0
+        id: cache-openssl
         uses: actions/cache@v4
         with:
-          path: ~/.conan2
-          key: conan-coverage-${{ hashFiles('conanfile.py') }}
-          restore-keys: |
-            conan-coverage-
-            conan-Linux-Debug-
+          path: /opt/openssl-3.5
+          key: openssl-3.5.0-linux-x64-v2
 
-      - name: Install dependencies via Conan
+      - name: Build OpenSSL 3.5.0
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
         run: |
-          conan install . \
-            --output-folder=build \
-            --build=missing \
-            -s build_type=Debug
+          curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz
+          echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openssl.tar.gz -C /tmp
+          cd /tmp/openssl-3.5.0
+          ./Configure --prefix=/opt/openssl-3.5 --libdir=lib no-tests
+          make -j"$(nproc)"
+          sudo make install_sw
+          rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0
 
       - name: Configure CMake with coverage
         run: |
-          cmake --preset ${{ env.CONAN_PRESET }} \
+          cmake -S common_game_server -B common_game_server/build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DOPENSSL_ROOT_DIR=/opt/openssl-3.5 \
+            -DCMAKE_PREFIX_PATH=/opt/openssl-3.5 \
+            -DCGS_BUILD_TESTS=ON \
             -DCGS_ENABLE_COVERAGE=ON
 
       - name: Build
-        run: cmake --build --preset ${{ env.CONAN_PRESET }} -j$(nproc)
+        run: cmake --build common_game_server/build -j"$(nproc)"
 
       - name: Run unit tests
+        env:
+          LD_LIBRARY_PATH: /opt/openssl-3.5/lib
         run: |
-          ctest --preset ${{ env.CONAN_PRESET }} --output-on-failure \
+          ctest --test-dir common_game_server/build \
+            --output-on-failure \
             -LE "benchmark|integration" \
             -E "PerformanceTest|^common_|^network_|^database_|^thread_|GameServerTest\.PlayerSlotReused" \
-            -j$(nproc) || true
+            -j"$(nproc)" || true
 
       - name: Capture coverage with lcov
         run: |
           lcov --capture \
-            --directory build/ \
-            --output-file build/coverage.info \
+            --directory common_game_server/build/ \
+            --output-file common_game_server/build/coverage.info \
             --ignore-errors mismatch,gcov,negative
 
-          # Remove external/test/benchmark code from coverage
-          lcov --remove build/coverage.info \
+          lcov --remove common_game_server/build/coverage.info \
             '/usr/*' \
+            '/opt/*' \
+            '*/_kcenon/*' \
             '*/build/_deps/*' \
+            '*/common_system/*' \
+            '*/thread_system/*' \
+            '*/container_system/*' \
+            '*/logger_system/*' \
+            '*/monitoring_system/*' \
+            '*/database_system/*' \
+            '*/network_system/*' \
             '*/tests/*' \
             '*/benchmarks/*' \
             '*/test/*' \
-            --output-file build/coverage-filtered.info \
+            --output-file common_game_server/build/coverage-filtered.info \
             --ignore-errors unused,negative
 
       - name: Generate coverage report
         run: |
-          genhtml build/coverage-filtered.info \
-            --output-directory build/coverage-html \
+          genhtml common_game_server/build/coverage-filtered.info \
+            --output-directory common_game_server/build/coverage-html \
             --title "CGS Code Coverage" \
             --legend --show-details
 
@@ -95,19 +118,19 @@ jobs:
         run: |
           echo "## Code Coverage Summary" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          lcov --summary build/coverage-filtered.info 2>&1 | tee -a $GITHUB_STEP_SUMMARY
+          lcov --summary common_game_server/build/coverage-filtered.info 2>&1 | tee -a $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
       - name: Upload coverage HTML report
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
-          path: build/coverage-html/
+          path: common_game_server/build/coverage-html/
           retention-days: 30
 
       - name: Upload lcov data
         uses: actions/upload-artifact@v4
         with:
           name: coverage-lcov
-          path: build/coverage-filtered.info
+          path: common_game_server/build/coverage-filtered.info
           retention-days: 30

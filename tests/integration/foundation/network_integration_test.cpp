@@ -74,38 +74,54 @@ public:
     TestClient& operator=(const TestClient&) = delete;
 
     /// Create a TCP client and connect to the given port.
-    /// TCP facade auto-starts the connection inside create_client().
     bool connectTCP(uint16_t port) {
-        facade::tcp_facade tcp;
         facade::tcp_facade::client_config cfg{};
         cfg.host = "127.0.0.1";
         cfg.port = port;
         cfg.client_id = "test-tcp-client";
-        client_ = tcp.create_client(cfg);
+        cfg.auto_start = false;
+        auto res = facade::tcp_facade::create_client(cfg);
+        if (res.is_err()) {
+            return false;
+        }
+        client_ = res.value();
         attachObserver();
+        auto startRes = client_->start("127.0.0.1", port);
+        if (startRes.is_err()) {
+            return false;
+        }
         return awaitConnection(kConnectTimeout);
     }
 
     /// Create a UDP client and connect to the given port.
-    /// UDP facade auto-starts the connection inside create_client().
     bool connectUDP(uint16_t port) {
-        facade::udp_facade udp;
-        client_ = udp.create_client({
-            .host = "127.0.0.1",
-            .port = port,
-            .client_id = "test-udp-client"
-        });
+        facade::udp_facade::client_config cfg{};
+        cfg.host = "127.0.0.1";
+        cfg.port = port;
+        cfg.client_id = "test-udp-client";
+        cfg.auto_start = false;
+        auto res = facade::udp_facade::create_client(cfg);
+        if (res.is_err()) {
+            return false;
+        }
+        client_ = res.value();
         attachObserver();
+        auto startRes = client_->start("127.0.0.1", port);
+        if (startRes.is_err()) {
+            return false;
+        }
         return awaitConnection(kConnectTimeout);
     }
 
     /// Create a WebSocket client and connect to the given port.
-    /// WebSocket facade does NOT auto-start; start() is called explicitly.
     bool connectWS(uint16_t port) {
-        facade::websocket_facade ws;
-        client_ = ws.create_client({
-            .client_id = "test-ws-client"
-        });
+        facade::websocket_facade::client_config cfg{};
+        cfg.client_id = "test-ws-client";
+        auto res = facade::websocket_facade::create_client(cfg);
+        if (res.is_err()) {
+            return false;
+        }
+        client_ = res.value();
         attachObserver();
         auto result = client_->start("127.0.0.1", port);
         if (result.is_err()) {

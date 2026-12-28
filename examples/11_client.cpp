@@ -42,6 +42,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -88,20 +89,24 @@ public:
     /// Connect a TCP client to 127.0.0.1:port. Blocks up to `timeout`
     /// for the connected-state callback. Returns false on timeout.
     bool ConnectTCP(uint16_t port, std::chrono::milliseconds timeout) {
-        kcenon::network::facade::tcp_facade tcp;
         kcenon::network::facade::tcp_facade::client_config cfg{};
         cfg.host = "127.0.0.1";
         cfg.port = port;
         cfg.client_id = "tutorial-client";
+        cfg.auto_start = false;
 
-        // tcp_facade::create_client auto-starts the client, so the
-        // on_connected callback may fire before we even attach the
-        // observer. We handle that case by falling back to
-        // is_connected() below.
-        client_ = tcp.create_client(cfg);
+        auto res = kcenon::network::facade::tcp_facade::create_client(cfg);
+        if (res.is_err()) {
+            return false;
+        }
+        client_ = res.value();
         AttachObserver();
 
-        if (client_ && client_->is_connected()) {
+        auto startRes = client_->start("127.0.0.1", port);
+        if (startRes.is_err()) {
+            return false;
+        }
+        if (client_->is_connected()) {
             connected_.store(true);
             return true;
         }

@@ -114,14 +114,13 @@ struct GameNetworkManager::Impl {
     }
 
     // Create a protocol server with the given port and optional TLS config.
-    // Note: UDP facade auto-starts the server during creation, so the
-    // caller must skip the explicit start() call for UDP.
+    // Auto-start is disabled for UDP so callbacks are registered before the
+    // socket starts receiving datagrams.
     std::shared_ptr<kcenon::network::interfaces::i_protocol_server> createServer(
         Protocol protocol, uint16_t port, const TlsConfig* tls = nullptr) {
         using namespace kcenon::network::facade;
         switch (protocol) {
             case Protocol::TCP: {
-                tcp_facade facade;
                 tcp_facade::server_config cfg{};
                 cfg.port = port;
                 if (tls != nullptr) {
@@ -130,19 +129,21 @@ struct GameNetworkManager::Impl {
                     cfg.key_path = tls->keyPath;
                     cfg.tls_version = "TLSv1.3";
                 }
-                return facade.create_server(cfg);
+                auto res = tcp_facade::create_server(cfg);
+                return res.is_ok() ? res.value() : nullptr;
             }
             case Protocol::UDP: {
-                udp_facade facade;
                 udp_facade::server_config cfg{};
                 cfg.port = port;
-                return facade.create_server(cfg);
+                cfg.auto_start = false;
+                auto res = udp_facade::create_server(cfg);
+                return res.is_ok() ? res.value() : nullptr;
             }
             case Protocol::WebSocket: {
-                websocket_facade facade;
                 websocket_facade::server_config cfg{};
                 cfg.port = port;
-                return facade.create_server(cfg);
+                auto res = websocket_facade::create_server(cfg);
+                return res.is_ok() ? res.value() : nullptr;
             }
         }
         return nullptr;
@@ -310,15 +311,12 @@ GameResult<void> GameNetworkManager::listen(uint16_t port, Protocol protocol) {
 
     impl_->setupCallbacks(server, protocol);
 
-    // UDP facade auto-starts the server during creation, so skip explicit start.
-    if (protocol != Protocol::UDP) {
-        auto result = server->start(port);
-        if (result.is_err()) {
-            return GameResult<void>::err(GameError(ErrorCode::ListenFailed,
-                                                   "failed to start " +
-                                                       std::string(protocolName(protocol)) +
-                                                       " server on port " + std::to_string(port)));
-        }
+    auto result = server->start(port);
+    if (result.is_err()) {
+        return GameResult<void>::err(GameError(ErrorCode::ListenFailed,
+                                               "failed to start " +
+                                                   std::string(protocolName(protocol)) +
+                                                   " server on port " + std::to_string(port)));
     }
 
     impl_->servers.emplace(protocol, std::move(server));

@@ -130,7 +130,7 @@ cgs_add_example(cgs_example_11_client 11_client.cpp)
 target_link_libraries(cgs_example_11_client PRIVATE
     cgs::foundation_common
     cgs::foundation_network
-    network_system
+    network_system::network_system
 )
 
 # Convenience aggregate target: `cmake --build build-debug --target cgs_examples`

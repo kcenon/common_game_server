@@ -98,15 +98,17 @@ TEST_F(NetworkThroughputTest, TCPMessageThroughput) {
 
     std::this_thread::sleep_for(kStartupDelay);
 
-    // Create client — TCP facade auto-starts the connection
-    facade::tcp_facade tcp;
+    // Create client with auto_start disabled so observer is attached first.
     facade::tcp_facade::client_config clientCfg{};
     clientCfg.host = "127.0.0.1";
     clientCfg.port = kBenchmarkPort;
     clientCfg.client_id = "bench-client";
-    auto client = tcp.create_client(clientCfg);
+    clientCfg.auto_start = false;
+    auto clientRes = facade::tcp_facade::create_client(clientCfg);
+    ASSERT_TRUE(clientRes.is_ok()) << "Failed to create TCP client";
+    auto client = clientRes.value();
 
-    // Attach observer (connection already started by facade)
+    // Attach observer before starting connection
     std::promise<void> connectedPromise;
     auto connectedFuture = connectedPromise.get_future();
     std::once_flag connectedOnce;
@@ -122,6 +124,8 @@ TEST_F(NetworkThroughputTest, TCPMessageThroughput) {
     });
 
     client->set_observer(adapter);
+    auto startRes = client->start("127.0.0.1", kBenchmarkPort);
+    ASSERT_TRUE(startRes.is_ok()) << "Failed to start TCP client";
 
     // Wait for connection (handle race if already connected)
     if (!client->is_connected()) {

@@ -1,9 +1,9 @@
-# Dockerfile.gateway — Multi-stage build for the Gateway service executable.
+# Dockerfile.gateway -- Multi-stage build for the Gateway service executable.
 #
 # Build:  docker build -f deploy/docker/Dockerfile.gateway -t cgs-gateway .
 # Run:    docker run --rm -p 8080:8080 -p 8081:8081 cgs-gateway
 
-# ── Stage 1: Build ───────────────────────────────────────────────────────────
+# Stage 1: Build
 FROM ubuntu:24.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -11,48 +11,52 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         cmake \
+        ninja-build \
         git \
-        python3-pip \
-        python3-venv \
+        curl \
+        perl \
         libpq-dev \
+        libpqxx-dev \
+        libsqlite3-dev \
+        libyaml-cpp-dev \
         pkg-config \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m venv /opt/conan && \
-    /opt/conan/bin/pip install --no-cache-dir conan && \
-    ln -s /opt/conan/bin/conan /usr/local/bin/conan && \
-    conan profile detect --force
+RUN curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz \
+    && echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/openssl.tar.gz -C /tmp \
+    && cd /tmp/openssl-3.5.0 \
+    && ./Configure --prefix=/opt/openssl-3.5 --libdir=lib no-tests \
+    && make -j"$(nproc)" \
+    && make install_sw \
+    && rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0
 
 WORKDIR /src
-
-COPY conanfile.py CMakeLists.txt ./
-COPY cmake/ cmake/
-
-RUN conan install . \
-        --output-folder=build \
-        --build=missing \
-        -s build_type=Release \
-        -o build_tests=False \
-        -o build_benchmarks=False \
-        -o build_services=True
-
 COPY . .
 
 RUN cmake -S . -B build \
-        -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake \
+        -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DOPENSSL_ROOT_DIR=/opt/openssl-3.5 \
+        -DCMAKE_PREFIX_PATH=/opt/openssl-3.5 \
         -DCGS_BUILD_SERVICES=ON \
         -DCGS_BUILD_TESTS=OFF \
         -DCGS_BUILD_BENCHMARKS=OFF \
     && cmake --build build --target cgs_gateway_server -j"$(nproc)"
 
-# ── Stage 2: Runtime ─────────────────────────────────────────────────────────
+# Stage 2: Runtime
 FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libpq5 \
+        libpqxx-7.8 \
+        libsqlite3-0 \
+        libyaml-cpp0.8 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/openssl-3.5/lib /opt/openssl-3.5/lib
+RUN echo "/opt/openssl-3.5/lib" > /etc/ld.so.conf.d/openssl-3.5.conf && ldconfig
 
 RUN groupadd -r cgs && useradd -r -g cgs -d /opt/cgs cgs
 

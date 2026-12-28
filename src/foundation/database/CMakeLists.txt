@@ -4,6 +4,6 @@ add_library(cgs_foundation_database
 )
 target_link_libraries(cgs_foundation_database
     PUBLIC cgs_core
-    PRIVATE database
+    PRIVATE database_system::database_system
 )
 add_library(cgs::foundation_database ALIAS cgs_foundation_database)

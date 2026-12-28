@@ -3,6 +3,8 @@
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/game_result.hpp"
 
+#include <chrono>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -271,4 +273,154 @@ TEST(DatabaseAdapterTest, AggregateHeaderIncludesAll) {
     EXPECT_FALSE(db.isConnected());
     EXPECT_EQ(stmt.sql(), "SELECT 1");
     EXPECT_EQ(config.minConnections, 2u);
+}
+
+// ===========================================================================
+// PreparedStatement: native wire-protocol compile()
+// ===========================================================================
+
+TEST(PreparedStatementCompileTest, CompilesPostgresPositionalAndDeduplicates) {
+    PreparedStatement stmt(
+        "SELECT * FROM players WHERE id = $id AND name = '$literal' AND owner = $id AND lv >= $lv");
+    stmt.bindInt("id", 7).bindInt("lv", 20);
+
+    auto compiled = stmt.compile(DatabaseType::PostgreSQL);
+    ASSERT_TRUE(compiled.is_ok());
+    EXPECT_EQ(
+        compiled.value().sql,
+        "SELECT * FROM players WHERE id = $1 AND name = '$literal' AND owner = $1 AND lv >= $2");
+    ASSERT_EQ(compiled.value().params.size(), 2u);
+    EXPECT_EQ(std::get<std::int64_t>(compiled.value().params[0]), 7);
+    EXPECT_EQ(std::get<std::int64_t>(compiled.value().params[1]), 20);
+}
+
+TEST(PreparedStatementCompileTest, CompilesSqlitePositionalInOrder) {
+    PreparedStatement stmt("SELECT * FROM players WHERE id = $id OR owner = $id AND name = $name");
+    stmt.bindInt("id", 42).bindString("name", "O'Brien");
+
+    auto compiled = stmt.compile(DatabaseType::SQLite);
+    ASSERT_TRUE(compiled.is_ok());
+    EXPECT_EQ(compiled.value().sql, "SELECT * FROM players WHERE id = ? OR owner = ? AND name = ?");
+    ASSERT_EQ(compiled.value().params.size(), 3u);
+    EXPECT_EQ(std::get<std::int64_t>(compiled.value().params[0]), 42);
+    EXPECT_EQ(std::get<std::int64_t>(compiled.value().params[1]), 42);
+    EXPECT_EQ(std::get<std::string>(compiled.value().params[2]), "O'Brien");
+}
+
+TEST(PreparedStatementCompileTest, UnboundParameterReturnsError) {
+    PreparedStatement stmt("SELECT * FROM players WHERE id = $missing");
+    auto compiled = stmt.compile(DatabaseType::SQLite);
+    ASSERT_TRUE(compiled.is_err());
+    EXPECT_EQ(errorCode(compiled.error()), ErrorCode::PreparedStatementFailed);
+}
+
+// ===========================================================================
+// GameDatabase: live SQLite connection_pool, wire-bound prepared & transactions
+// ===========================================================================
+
+class GameDatabaseSqliteTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        const auto uniqueSuffix =
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        dbPath_ =
+            std::filesystem::temp_directory_path() / ("cgs_game_db_test_" + uniqueSuffix + ".db");
+        std::error_code ec;
+        std::filesystem::remove(dbPath_, ec);
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove(dbPath_, ec);
+        std::filesystem::remove(dbPath_.string() + "-wal", ec);
+        std::filesystem::remove(dbPath_.string() + "-shm", ec);
+    }
+
+    DatabaseConfig makeSqliteConfig(uint32_t minConns = 2, uint32_t maxConns = 4) const {
+        DatabaseConfig cfg;
+        cfg.connectionString = dbPath_.string();
+        cfg.dbType = DatabaseType::SQLite;
+        cfg.minConnections = minConns;
+        cfg.maxConnections = maxConns;
+        cfg.connectionTimeout = std::chrono::seconds(5);
+        return cfg;
+    }
+
+    std::filesystem::path dbPath_;
+};
+
+TEST_F(GameDatabaseSqliteTest, PooledConnectPreparedAndInjectionSafety) {
+    GameDatabase db;
+    ASSERT_TRUE(db.connect(makeSqliteConfig(2, 4)).is_ok());
+    EXPECT_TRUE(db.isConnected());
+    EXPECT_EQ(db.dbType(), DatabaseType::SQLite);
+    EXPECT_GE(db.poolSize(), 2u);
+    EXPECT_EQ(db.activeConnections(), 0u);
+
+    ASSERT_TRUE(db.execute("CREATE TABLE players ("
+                           "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                           "name TEXT NOT NULL, "
+                           "level INTEGER NOT NULL)")
+                    .is_ok());
+
+    const std::string injectionPayload = "'; DROP TABLE players; --";
+    PreparedStatement insertStmt("INSERT INTO players (name, level) VALUES ($name, $level)");
+    insertStmt.bindString("name", injectionPayload).bindInt("level", 99);
+    ASSERT_TRUE(db.executeCommand(insertStmt).is_ok());
+
+    PreparedStatement selectStmt("SELECT name, level FROM players WHERE name = $name");
+    selectStmt.bindString("name", injectionPayload);
+    auto rows = db.query(selectStmt);
+    ASSERT_TRUE(rows.is_ok());
+    ASSERT_EQ(rows.value().size(), 1u);
+    EXPECT_EQ(std::get<std::string>(rows.value()[0].at("name")), injectionPayload);
+    EXPECT_EQ(std::get<std::int64_t>(rows.value()[0].at("level")), 99);
+
+    auto asyncRows = db.queryAsync("SELECT COUNT(*) AS cnt FROM players").get();
+    ASSERT_TRUE(asyncRows.is_ok());
+    ASSERT_EQ(asyncRows.value().size(), 1u);
+    EXPECT_EQ(std::get<std::int64_t>(asyncRows.value()[0].at("cnt")), 1);
+
+    EXPECT_EQ(db.activeConnections(), 0u);
+    db.disconnect();
+    EXPECT_FALSE(db.isConnected());
+    EXPECT_EQ(db.poolSize(), 0u);
+}
+
+TEST_F(GameDatabaseSqliteTest, TransactionCommitAndAutoRollback) {
+    GameDatabase db;
+    ASSERT_TRUE(db.connect(makeSqliteConfig(1, 2)).is_ok());
+    ASSERT_TRUE(db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)").is_ok());
+
+    {
+        auto txn = db.beginTransaction();
+        ASSERT_TRUE(txn.is_ok());
+        EXPECT_TRUE(txn.value().isActive());
+        EXPECT_EQ(db.activeConnections(), 1u);
+
+        PreparedStatement ins("INSERT INTO items (id, label) VALUES ($id, $label)");
+        ins.bindInt("id", 1).bindString("label", "sword");
+        ASSERT_TRUE(txn.value().execute(ins).is_ok());
+        ASSERT_TRUE(txn.value().commit().is_ok());
+        EXPECT_FALSE(txn.value().isActive());
+    }
+    EXPECT_EQ(db.activeConnections(), 0u);
+
+    {
+        auto txn = db.beginTransaction();
+        ASSERT_TRUE(txn.is_ok());
+        PreparedStatement ins("INSERT INTO items (id, label) VALUES ($id, $label)");
+        ins.bindInt("id", 2).bindString("label", "rolled_back");
+        ASSERT_TRUE(txn.value().execute(ins).is_ok());
+        // Scope exit without commit() must auto-rollback and release lease.
+    }
+    EXPECT_EQ(db.activeConnections(), 0u);
+
+    auto rows = db.query("SELECT id, label FROM items ORDER BY id");
+    ASSERT_TRUE(rows.is_ok());
+    ASSERT_EQ(rows.value().size(), 1u);
+    EXPECT_EQ(std::get<std::int64_t>(rows.value()[0].at("id")), 1);
+    EXPECT_EQ(std::get<std::string>(rows.value()[0].at("label")), "sword");
+
+    db.disconnect();
 }

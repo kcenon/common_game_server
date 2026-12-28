@@ -9,6 +9,7 @@
 #include "cgs/service/query_cache.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -501,4 +502,92 @@ TEST(ConnectionPoolManagerPreparedTest, ExecuteReturnsNotStarted) {
     auto result = pool.execute(stmt);
     EXPECT_TRUE(result.is_err());
     EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
+}
+
+// ============================================================================
+// DBProxyServer: End-to-End SQLite Pool, Replica Routing & Cache Invalidation
+// ============================================================================
+
+class DBProxySqliteEndToEndTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        const auto suffix =
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        dbPath_ = std::filesystem::temp_directory_path() / ("cgs_dbproxy_test_" + suffix + ".db");
+        std::error_code ec;
+        std::filesystem::remove(dbPath_, ec);
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove(dbPath_, ec);
+        std::filesystem::remove(dbPath_.string() + "-wal", ec);
+        std::filesystem::remove(dbPath_.string() + "-shm", ec);
+    }
+
+    std::filesystem::path dbPath_;
+};
+
+TEST_F(DBProxySqliteEndToEndTest, WireBoundPreparedRoutingCacheAndInvalidation) {
+    DBProxyConfig cfg;
+    cfg.primary.connectionString = dbPath_.string();
+    cfg.primary.dbType = DatabaseType::SQLite;
+    cfg.primary.minConnections = 1;
+    cfg.primary.maxConnections = 3;
+
+    DBEndpointConfig replica;
+    replica.connectionString = dbPath_.string();
+    replica.dbType = DatabaseType::SQLite;
+    replica.minConnections = 1;
+    replica.maxConnections = 2;
+    cfg.replicas.push_back(replica);
+
+    cfg.cache.enabled = true;
+    cfg.cache.maxEntries = 128;
+    cfg.cache.defaultTtl = 60s;
+
+    DBProxyServer proxy(cfg);
+    ASSERT_TRUE(proxy.start().is_ok());
+    EXPECT_TRUE(proxy.isRunning());
+
+    ASSERT_TRUE(
+        proxy.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, score INT)")
+            .is_ok());
+
+    PreparedStatement insertStmt(
+        "INSERT INTO accounts (id, name, score) VALUES ($id, $name, $score)");
+    insertStmt.bindInt("id", 1).bindString("name", "Hero's Guild").bindInt("score", 100);
+    ASSERT_TRUE(proxy.execute(insertStmt).is_ok());
+
+    PreparedStatement selectStmt("SELECT name, score FROM accounts WHERE id = $id");
+    selectStmt.bindInt("id", 1);
+
+    auto q1 = proxy.query(selectStmt);
+    ASSERT_TRUE(q1.is_ok());
+    ASSERT_EQ(q1.value().size(), 1u);
+    EXPECT_EQ(std::get<std::string>(q1.value()[0].at("name")), "Hero's Guild");
+    EXPECT_EQ(std::get<std::int64_t>(q1.value()[0].at("score")), 100);
+
+    // Second read should hit the query cache.
+    auto q2 = proxy.query(selectStmt);
+    ASSERT_TRUE(q2.is_ok());
+    EXPECT_GT(proxy.cacheHitRate(), 0.0);
+    EXPECT_GE(proxy.cacheSize(), 1u);
+
+    // Parameterized UPDATE on primary must invalidate cached rows for accounts.
+    PreparedStatement updateStmt("UPDATE accounts SET score = $score WHERE id = $id");
+    updateStmt.bindInt("score", 250).bindInt("id", 1);
+    ASSERT_TRUE(proxy.execute(updateStmt).is_ok());
+
+    auto q3 = proxy.query(selectStmt);
+    ASSERT_TRUE(q3.is_ok());
+    ASSERT_EQ(q3.value().size(), 1u);
+    EXPECT_EQ(std::get<std::int64_t>(q3.value()[0].at("score")), 250);
+
+    auto stats = proxy.poolStats();
+    EXPECT_GE(stats.primaryTotal, 1u);
+    EXPECT_EQ(stats.replicaCount, 1u);
+
+    proxy.stop();
+    EXPECT_FALSE(proxy.isRunning());
 }

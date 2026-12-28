@@ -531,6 +531,7 @@ add_executable(cgs_service_reliability_tests
 target_link_libraries(cgs_service_reliability_tests PRIVATE
     cgs::service_runner
     cgs::foundation_monitoring
+    network_system::network_system
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_service_reliability_tests)

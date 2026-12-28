@@ -1,17 +1,22 @@
 #pragma once
 
 /// @file user_repository.hpp
-/// @brief User persistence interface and in-memory implementation.
+/// @brief User persistence interface, in-memory implementation, and persistent
+///        SQL (PostgreSQL / SQLite) implementation backed by GameDatabase.
 ///
 /// Abstracts user storage so the AuthServer can work with any backend
-/// (in-memory, SQL database via DatabaseAdapter, etc.).
+/// (in-memory for unit tests, PostgreSQL or SQLite via GameDatabase for
+/// production services).
 ///
 /// @see SRS-SVC-001.1
 /// @see SRS-SVC-001.2
 
+#include "cgs/foundation/game_database.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/service/auth_types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -45,7 +50,7 @@ public:
 
 /// Thread-safe in-memory user repository for testing and development.
 ///
-/// Production deployments should use a DatabaseAdapter-backed implementation.
+/// Production deployments should use DatabaseUserRepository.
 class InMemoryUserRepository : public IUserRepository {
 public:
     [[nodiscard]] std::optional<UserRecord> findById(uint64_t id) const override;
@@ -63,6 +68,30 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, UserRecord> users_;
     uint64_t nextId_ = 1;
+};
+
+/// Persistent SQL user repository backed by GameDatabase (PostgreSQL or SQLite)
+/// using wire-bound prepared statements.
+class DatabaseUserRepository : public IUserRepository {
+public:
+    explicit DatabaseUserRepository(std::shared_ptr<cgs::foundation::GameDatabase> db);
+
+    /// Create the cgs_auth_users table if it does not exist.
+    [[nodiscard]] cgs::foundation::GameResult<void> initializeSchema();
+
+    [[nodiscard]] std::optional<UserRecord> findById(uint64_t id) const override;
+
+    [[nodiscard]] std::optional<UserRecord> findByUsername(
+        std::string_view username) const override;
+
+    [[nodiscard]] std::optional<UserRecord> findByEmail(std::string_view email) const override;
+
+    uint64_t create(UserRecord record) override;
+
+    bool update(const UserRecord& record) override;
+
+private:
+    std::shared_ptr<cgs::foundation::GameDatabase> db_;
 };
 
 }  // namespace cgs::service

@@ -4,6 +4,7 @@
 /// Standalone executable for the authentication service.
 
 #include "cgs/foundation/config_manager.hpp"
+#include "cgs/foundation/game_database.hpp"
 #include "cgs/foundation/game_metrics.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/auth_types.hpp"
@@ -15,6 +16,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <string>
 
 namespace {
 
@@ -74,6 +77,40 @@ cgs::service::AuthConfig buildAuthConfig(const cgs::foundation::ConfigManager& c
     return cfg;
 }
 
+std::optional<cgs::foundation::DatabaseConfig> buildAuthDatabaseConfig(
+    const cgs::foundation::ConfigManager& config) {
+    auto connStr = config.get<std::string>("auth.database.connection_string");
+    if (connStr.is_err() || connStr.value().empty()) {
+        return std::nullopt;
+    }
+
+    cgs::foundation::DatabaseConfig dbCfg;
+    dbCfg.connectionString = std::move(connStr).value();
+
+    auto dbType = config.get<std::string>("auth.database.type");
+    if (dbType.is_ok() && dbType.value() == "sqlite") {
+        dbCfg.dbType = cgs::foundation::DatabaseType::SQLite;
+    } else if (dbType.is_ok() && dbType.value() == "postgresql") {
+        dbCfg.dbType = cgs::foundation::DatabaseType::PostgreSQL;
+    } else if (dbCfg.connectionString == ":memory:" ||
+               dbCfg.connectionString.find(".db") != std::string::npos ||
+               dbCfg.connectionString.find(".sqlite") != std::string::npos) {
+        dbCfg.dbType = cgs::foundation::DatabaseType::SQLite;
+    }
+
+    auto minConns = config.get<unsigned int>("auth.database.min_connections");
+    if (minConns.is_ok()) {
+        dbCfg.minConnections = minConns.value();
+    }
+
+    auto maxConns = config.get<unsigned int>("auth.database.max_connections");
+    if (maxConns.is_ok()) {
+        dbCfg.maxConnections = maxConns.value();
+    }
+
+    return dbCfg;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -92,7 +129,10 @@ int main(int argc, char* argv[]) {
     }
 
     auto& metrics = cgs::foundation::GameMetrics::instance();
-    cgs::service::HealthServer health({.port = 9101, .serviceName = "auth"}, metrics);
+    cgs::service::HealthServerConfig healthCfg;
+    healthCfg.port = 9101;
+    healthCfg.serviceName = "auth";
+    cgs::service::HealthServer health(healthCfg, metrics);
 
     auto healthResult = health.start();
     if (healthResult.is_err()) {
@@ -102,20 +142,61 @@ int main(int argc, char* argv[]) {
 
     auto authConfig = buildAuthConfig(config);
 
-    auto userRepo = std::make_shared<cgs::service::InMemoryUserRepository>();
-    auto tokenStore = std::make_shared<cgs::service::InMemoryTokenStore>();
+    std::shared_ptr<cgs::foundation::GameDatabase> authDb;
+    std::shared_ptr<cgs::service::IUserRepository> userRepo;
+    std::shared_ptr<cgs::service::ITokenStore> tokenStore;
+
+    if (auto dbCfg = buildAuthDatabaseConfig(config); dbCfg.has_value()) {
+        authDb = std::make_shared<cgs::foundation::GameDatabase>();
+        auto connRes = authDb->connect(*dbCfg);
+        if (connRes.is_err()) {
+            std::cerr << "Failed to connect auth database: " << connRes.error().message << "\n";
+            health.stop();
+            return EXIT_FAILURE;
+        }
+
+        auto dbUsers = std::make_shared<cgs::service::DatabaseUserRepository>(authDb);
+        auto userSchemaRes = dbUsers->initializeSchema();
+        if (userSchemaRes.is_err()) {
+            std::cerr << "Failed to initialize auth user schema: " << userSchemaRes.error().message
+                      << "\n";
+            authDb->disconnect();
+            health.stop();
+            return EXIT_FAILURE;
+        }
+
+        auto dbTokens = std::make_shared<cgs::service::DatabaseTokenStore>(authDb);
+        auto tokenSchemaRes = dbTokens->initializeSchema();
+        if (tokenSchemaRes.is_err()) {
+            std::cerr << "Failed to initialize auth token schema: "
+                      << tokenSchemaRes.error().message << "\n";
+            authDb->disconnect();
+            health.stop();
+            return EXIT_FAILURE;
+        }
+
+        userRepo = std::move(dbUsers);
+        tokenStore = std::move(dbTokens);
+    } else {
+        userRepo = std::make_shared<cgs::service::InMemoryUserRepository>();
+        tokenStore = std::make_shared<cgs::service::InMemoryTokenStore>();
+    }
 
     cgs::service::AuthServer server(authConfig, userRepo, tokenStore);
 
     (void)bootstrap.registerShutdownHook("health_stop",
                                          [&](std::chrono::milliseconds) { health.stop(); });
+    if (authDb) {
+        (void)bootstrap.registerShutdownHook(
+            "auth_db_disconnect", [&](std::chrono::milliseconds) { authDb->disconnect(); });
+    }
     (void)bootstrap.registerShutdownHook(
         "health_unready", [&](std::chrono::milliseconds) { health.setReady(false); });
 
     health.setReady(true);
 
     std::cout << "Auth service started (config: " << configPath.string()
-              << ", health_port: 9101)\n";
+              << ", health_port: " << health.port() << ")\n";
 
     bootstrap.waitForShutdown();
 

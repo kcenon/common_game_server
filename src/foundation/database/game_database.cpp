@@ -1,38 +1,39 @@
 /// @file game_database.cpp
-/// @brief GameDatabase implementation wrapping kcenon database_system.
+/// @brief GameDatabase implementation backed by kcenon::database::core::pool::connection_pool
+///        and wire-protocol prepared statements (PostgreSQL and SQLite).
 
 #include "cgs/foundation/game_database.hpp"
 
-// kcenon database_system headers (hidden behind PIMPL)
 #include <algorithm>
-#include <condition_variable>
+#include <atomic>
+#include <cctype>
+#include <kcenon/database/backends/postgresql_backend.h>
+#include <kcenon/database/backends/sqlite_backend.h>
+#include <kcenon/database/core/connection_pool.h>
 #include <kcenon/database/core/database_backend.h>
-#include <kcenon/database/core/database_context.h>
-#include <kcenon/database/database_manager.h>
-#include <kcenon/database/database_types.h>
 #include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace cgs::foundation {
 
+namespace {
+
 // ---------------------------------------------------------------------------
-// Helper: map CGS DatabaseType to kcenon database_types
+// Helpers: config parsing, value conversion, and SQL classification
 // ---------------------------------------------------------------------------
 
-static kcenon::database::database_types toKcenon(DatabaseType type) {
-    switch (type) {
-        case DatabaseType::PostgreSQL:
-            return kcenon::database::database_types::postgres;
-        case DatabaseType::SQLite:
-            return kcenon::database::database_types::sqlite;
+kcenon::database::core::connection_config parseConnectionConfig(const DatabaseConfig& config) {
+    auto cfg = kcenon::database::core::connection_config::from_string(config.connectionString);
+    if (config.dbType == DatabaseType::SQLite && cfg.database.empty()) {
+        cfg.database =
+            config.connectionString.empty() ? std::string(":memory:") : config.connectionString;
     }
-    return kcenon::database::database_types::postgres;
+    return cfg;
 }
 
-// ---------------------------------------------------------------------------
-// Helper: convert kcenon database_result to CGS QueryResult
-// ---------------------------------------------------------------------------
-
-static QueryResult convertResult(const kcenon::database::core::database_result& kcResult) {
+QueryResult convertResult(const kcenon::database::core::database_result& kcResult) {
     QueryResult result;
     result.reserve(kcResult.size());
 
@@ -63,6 +64,121 @@ static QueryResult convertResult(const kcenon::database::core::database_result& 
     }
     return result;
 }
+
+std::vector<kcenon::database::core::database_value> toKcenonParams(
+    const std::vector<DbValue>& params) {
+    std::vector<kcenon::database::core::database_value> out;
+    out.reserve(params.size());
+    for (const auto& val : params) {
+        std::visit(
+            [&out](const auto& arg) {
+                using T = std::decay_t<decltype(arg)>;
+                if constexpr (std::is_same_v<T, DbNull>) {
+                    out.emplace_back(nullptr);
+                } else {
+                    out.emplace_back(arg);
+                }
+            },
+            val);
+    }
+    return out;
+}
+
+bool isIdentStart(char c) noexcept {
+    const auto uc = static_cast<unsigned char>(c);
+    return std::isalpha(uc) != 0 || c == '_';
+}
+
+bool isIdentChar(char c) noexcept {
+    const auto uc = static_cast<unsigned char>(c);
+    return std::isalnum(uc) != 0 || c == '_';
+}
+
+bool startsWithKeyword(std::string_view sql, std::string_view keyword) noexcept {
+    std::size_t i = 0;
+    while (i < sql.size() && std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
+        ++i;
+    }
+    if (sql.size() - i < keyword.size()) {
+        return false;
+    }
+    for (std::size_t k = 0; k < keyword.size(); ++k) {
+        if (std::toupper(static_cast<unsigned char>(sql[i + k])) !=
+            std::toupper(static_cast<unsigned char>(keyword[k]))) {
+            return false;
+        }
+    }
+    if (i + keyword.size() == sql.size()) {
+        return true;
+    }
+    const char next = sql[i + keyword.size()];
+    return !isIdentChar(next);
+}
+
+bool containsReturningClause(std::string_view sql) noexcept {
+    constexpr std::string_view kReturning = "RETURNING";
+    if (sql.size() < kReturning.size()) {
+        return false;
+    }
+    bool inSingleQuote = false;
+    bool inDoubleQuote = false;
+    for (std::size_t i = 0; i < sql.size(); ++i) {
+        const char c = sql[i];
+        if (c == '\'' && !inDoubleQuote) {
+            if (inSingleQuote && i + 1 < sql.size() && sql[i + 1] == '\'') {
+                ++i;
+                continue;
+            }
+            inSingleQuote = !inSingleQuote;
+            continue;
+        }
+        if (c == '"' && !inSingleQuote) {
+            inDoubleQuote = !inDoubleQuote;
+            continue;
+        }
+        if (inSingleQuote || inDoubleQuote) {
+            continue;
+        }
+        if (i + kReturning.size() <= sql.size()) {
+            const bool leftBoundary = (i == 0 || !isIdentChar(sql[i - 1]));
+            const bool rightBoundary =
+                (i + kReturning.size() == sql.size() || !isIdentChar(sql[i + kReturning.size()]));
+            if (leftBoundary && rightBoundary) {
+                bool match = true;
+                for (std::size_t k = 0; k < kReturning.size(); ++k) {
+                    if (std::toupper(static_cast<unsigned char>(sql[i + k])) != kReturning[k]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool returnsResultRows(std::string_view sql) noexcept {
+    return startsWithKeyword(sql, "SELECT") || startsWithKeyword(sql, "WITH") ||
+           startsWithKeyword(sql, "PRAGMA") || containsReturningClause(sql);
+}
+
+ErrorCode mapAcquireErrorCode(std::string_view message) noexcept {
+    std::string lower;
+    lower.reserve(message.size());
+    for (char c : message) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (lower.find("timeout") != std::string::npos ||
+        lower.find("timed out") != std::string::npos) {
+        return ErrorCode::ConnectionPoolTimeout;
+    }
+    return ErrorCode::ConnectionPoolExhausted;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // PreparedStatement
@@ -99,6 +215,70 @@ std::string_view PreparedStatement::sql() const noexcept {
     return sql_;
 }
 
+GameResult<CompiledStatement> PreparedStatement::compile(DatabaseType dbType) const {
+    CompiledStatement out;
+    out.sql.reserve(sql_.size());
+
+    std::unordered_map<std::string, std::size_t> pgIndices;
+    bool inSingleQuote = false;
+    bool inDoubleQuote = false;
+
+    for (std::size_t i = 0; i < sql_.size(); ++i) {
+        const char c = sql_[i];
+
+        if (c == '\'' && !inDoubleQuote) {
+            out.sql.push_back(c);
+            if (inSingleQuote && i + 1 < sql_.size() && sql_[i + 1] == '\'') {
+                out.sql.push_back(sql_[++i]);
+                continue;
+            }
+            inSingleQuote = !inSingleQuote;
+            continue;
+        }
+        if (c == '"' && !inSingleQuote) {
+            out.sql.push_back(c);
+            inDoubleQuote = !inDoubleQuote;
+            continue;
+        }
+        if (inSingleQuote || inDoubleQuote) {
+            out.sql.push_back(c);
+            continue;
+        }
+
+        if (c == '$' && i + 1 < sql_.size() && isIdentStart(sql_[i + 1])) {
+            std::size_t end = i + 2;
+            while (end < sql_.size() && isIdentChar(sql_[end])) {
+                ++end;
+            }
+            std::string name = sql_.substr(i + 1, end - (i + 1));
+            auto it = params_.find(name);
+            if (it == params_.end()) {
+                return GameResult<CompiledStatement>::err(
+                    makeError(ErrorCode::PreparedStatementFailed, "unbound parameter: $" + name));
+            }
+
+            if (dbType == DatabaseType::PostgreSQL) {
+                auto [idxIt, inserted] = pgIndices.emplace(name, out.params.size() + 1);
+                if (inserted) {
+                    out.params.push_back(it->second);
+                }
+                out.sql.push_back('$');
+                out.sql += std::to_string(idxIt->second);
+            } else {
+                out.sql.push_back('?');
+                out.params.push_back(it->second);
+            }
+
+            i = end - 1;
+            continue;
+        }
+
+        out.sql.push_back(c);
+    }
+
+    return GameResult<CompiledStatement>::ok(std::move(out));
+}
+
 std::string PreparedStatement::resolve() const {
     std::string resolved = sql_;
 
@@ -112,7 +292,6 @@ std::string PreparedStatement::resolve() const {
                 if constexpr (std::is_same_v<T, DbNull>) {
                     replacement = "NULL";
                 } else if constexpr (std::is_same_v<T, std::string>) {
-                    // Escape single quotes for SQL safety
                     std::string escaped;
                     escaped.reserve(arg.size() + 2);
                     escaped += '\'';
@@ -135,13 +314,10 @@ std::string PreparedStatement::resolve() const {
             },
             val);
 
-        // Replace all occurrences of $name in the SQL string
         std::size_t pos = 0;
         while ((pos = resolved.find(placeholder, pos)) != std::string::npos) {
-            // Ensure we match the full parameter name (not a prefix)
             auto endPos = pos + placeholder.size();
-            if (endPos < resolved.size() &&
-                (std::isalnum(resolved[endPos]) || resolved[endPos] == '_')) {
+            if (endPos < resolved.size() && isIdentChar(resolved[endPos])) {
                 pos = endPos;
                 continue;
             }
@@ -158,48 +334,39 @@ void PreparedStatement::clearBindings() {
 }
 
 // ---------------------------------------------------------------------------
-// Connection pool entry
-// ---------------------------------------------------------------------------
-
-struct PooledConnection {
-    std::shared_ptr<kcenon::database::database_context> context;
-    std::shared_ptr<kcenon::database::database_manager> manager;
-    bool inUse = false;
-};
-
-// ---------------------------------------------------------------------------
 // Transaction::Impl
 // ---------------------------------------------------------------------------
 
 struct Transaction::Impl {
-    std::shared_ptr<kcenon::database::database_manager> manager;
-    // Callback to return the connection when the transaction ends
-    std::function<void(kcenon::database::database_manager*)> returnConnection;
+    kcenon::database::core::pool::pooled_connection lease;
+    DatabaseType dbType = DatabaseType::PostgreSQL;
     bool active = true;
-    bool ownsConnection = true;
 };
 
 Transaction::Transaction(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Transaction::~Transaction() {
-    if (impl_ && impl_->active) {
-        // Auto-rollback on destruction
-        (void)impl_->manager->rollback_transaction();
+    if (impl_ && impl_->active && impl_->lease.valid()) {
+        auto res = impl_->lease->rollback_transaction();
+        if (res.is_err()) {
+            impl_->lease.mark_broken();
+        }
         impl_->active = false;
-    }
-    if (impl_ && impl_->ownsConnection && impl_->returnConnection) {
-        impl_->returnConnection(impl_->manager.get());
+        impl_->lease.release();
     }
 }
 
 Transaction::Transaction(Transaction&& other) noexcept = default;
+
 Transaction& Transaction::operator=(Transaction&& other) noexcept {
     if (this != &other) {
-        if (impl_ && impl_->active) {
-            (void)impl_->manager->rollback_transaction();
-        }
-        if (impl_ && impl_->ownsConnection && impl_->returnConnection) {
-            impl_->returnConnection(impl_->manager.get());
+        if (impl_ && impl_->active && impl_->lease.valid()) {
+            auto res = impl_->lease->rollback_transaction();
+            if (res.is_err()) {
+                impl_->lease.mark_broken();
+            }
+            impl_->active = false;
+            impl_->lease.release();
         }
         impl_ = std::move(other.impl_);
     }
@@ -207,15 +374,19 @@ Transaction& Transaction::operator=(Transaction&& other) noexcept {
 }
 
 GameResult<void> Transaction::commit() {
-    if (!impl_ || !impl_->active) {
+    if (!impl_ || !impl_->active || !impl_->lease.valid()) {
         return GameResult<void>::err(
             makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
-    auto result = impl_->manager->commit_transaction();
+    auto result = impl_->lease->commit_transaction();
     impl_->active = false;
+    if (result.is_err()) {
+        impl_->lease.mark_broken();
+    }
+    impl_->lease.release();
 
-    if (!result.is_ok()) {
+    if (result.is_err()) {
         return GameResult<void>::err(
             makeError(ErrorCode::TransactionFailed, "commit failed: " + result.error().message));
     }
@@ -223,15 +394,19 @@ GameResult<void> Transaction::commit() {
 }
 
 GameResult<void> Transaction::rollback() {
-    if (!impl_ || !impl_->active) {
+    if (!impl_ || !impl_->active || !impl_->lease.valid()) {
         return GameResult<void>::err(
             makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
-    auto result = impl_->manager->rollback_transaction();
+    auto result = impl_->lease->rollback_transaction();
     impl_->active = false;
+    if (result.is_err()) {
+        impl_->lease.mark_broken();
+    }
+    impl_->lease.release();
 
-    if (!result.is_ok()) {
+    if (result.is_err()) {
         return GameResult<void>::err(
             makeError(ErrorCode::TransactionFailed, "rollback failed: " + result.error().message));
     }
@@ -239,13 +414,34 @@ GameResult<void> Transaction::rollback() {
 }
 
 GameResult<QueryResult> Transaction::query(std::string_view sql) {
-    if (!impl_ || !impl_->active) {
+    if (!impl_ || !impl_->active || !impl_->lease.valid()) {
         return GameResult<QueryResult>::err(
             makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
-    auto result = impl_->manager->select_query_result(std::string(sql));
-    if (!result.is_ok()) {
+    auto result = impl_->lease->select_query(std::string(sql));
+    if (result.is_err()) {
+        return GameResult<QueryResult>::err(
+            makeError(ErrorCode::QueryFailed, result.error().message));
+    }
+
+    return GameResult<QueryResult>::ok(convertResult(result.value()));
+}
+
+GameResult<QueryResult> Transaction::query(const PreparedStatement& stmt) {
+    if (!impl_ || !impl_->active || !impl_->lease.valid()) {
+        return GameResult<QueryResult>::err(
+            makeError(ErrorCode::TransactionFailed, "transaction not active"));
+    }
+
+    auto compiled = stmt.compile(impl_->dbType);
+    if (compiled.is_err()) {
+        return GameResult<QueryResult>::err(compiled.error());
+    }
+
+    auto kcParams = toKcenonParams(compiled.value().params);
+    auto result = impl_->lease->select_prepared(compiled.value().sql, kcParams);
+    if (result.is_err()) {
         return GameResult<QueryResult>::err(
             makeError(ErrorCode::QueryFailed, result.error().message));
     }
@@ -254,23 +450,41 @@ GameResult<QueryResult> Transaction::query(std::string_view sql) {
 }
 
 GameResult<uint64_t> Transaction::execute(std::string_view sql) {
-    if (!impl_ || !impl_->active) {
+    if (!impl_ || !impl_->active || !impl_->lease.valid()) {
         return GameResult<uint64_t>::err(
             makeError(ErrorCode::TransactionFailed, "transaction not active"));
     }
 
-    auto result = impl_->manager->execute_query_result(std::string(sql));
-    if (!result.is_ok()) {
+    auto result = impl_->lease->execute_query(std::string(sql));
+    if (result.is_err()) {
         return GameResult<uint64_t>::err(makeError(ErrorCode::QueryFailed, result.error().message));
     }
 
-    // execute_query_result returns VoidResult; affected row count not directly
-    // available, return 0 as a sentinel.
+    return GameResult<uint64_t>::ok(0);
+}
+
+GameResult<uint64_t> Transaction::execute(const PreparedStatement& stmt) {
+    if (!impl_ || !impl_->active || !impl_->lease.valid()) {
+        return GameResult<uint64_t>::err(
+            makeError(ErrorCode::TransactionFailed, "transaction not active"));
+    }
+
+    auto compiled = stmt.compile(impl_->dbType);
+    if (compiled.is_err()) {
+        return GameResult<uint64_t>::err(compiled.error());
+    }
+
+    auto kcParams = toKcenonParams(compiled.value().params);
+    auto result = impl_->lease->execute_prepared(compiled.value().sql, kcParams);
+    if (result.is_err()) {
+        return GameResult<uint64_t>::err(makeError(ErrorCode::QueryFailed, result.error().message));
+    }
+
     return GameResult<uint64_t>::ok(0);
 }
 
 bool Transaction::isActive() const noexcept {
-    return impl_ && impl_->active;
+    return impl_ && impl_->active && impl_->lease.valid();
 }
 
 // ---------------------------------------------------------------------------
@@ -279,80 +493,13 @@ bool Transaction::isActive() const noexcept {
 
 struct GameDatabase::Impl {
     DatabaseConfig config;
-
-    std::vector<PooledConnection> pool;
-    mutable std::mutex poolMutex;
-    std::condition_variable poolCv;
+    std::shared_ptr<kcenon::database::core::pool::connection_pool> pool;
+    mutable std::mutex stateMutex;
     std::atomic<bool> connected{false};
 
-    // Checkout a connection from the pool (blocking with timeout)
-    std::shared_ptr<kcenon::database::database_manager> checkout() {
-        std::unique_lock lock(poolMutex);
-        auto deadline = std::chrono::steady_clock::now() + config.connectionTimeout;
-
-        while (true) {
-            for (auto& conn : pool) {
-                if (!conn.inUse) {
-                    conn.inUse = true;
-                    return conn.manager;
-                }
-            }
-
-            // Try to grow pool if under max
-            if (pool.size() < config.maxConnections) {
-                auto conn = createConnection();
-                if (conn.manager) {
-                    conn.inUse = true;
-                    auto mgr = conn.manager;
-                    pool.push_back(std::move(conn));
-                    return mgr;
-                }
-            }
-
-            // Wait for a connection to be returned
-            if (poolCv.wait_until(lock, deadline) == std::cv_status::timeout) {
-                return nullptr;  // Pool exhausted
-            }
-        }
-    }
-
-    // Return a connection to the pool
-    void checkin(kcenon::database::database_manager* mgr) {
-        std::lock_guard lock(poolMutex);
-        for (auto& conn : pool) {
-            if (conn.manager.get() == mgr) {
-                conn.inUse = false;
-                poolCv.notify_one();
-                return;
-            }
-        }
-    }
-
-    // Create a new pooled connection
-    PooledConnection createConnection() {
-        PooledConnection conn;
-        conn.context = std::make_shared<kcenon::database::database_context>();
-        conn.manager = std::make_shared<kcenon::database::database_manager>(conn.context);
-
-        if (!conn.manager->set_mode(toKcenon(config.dbType))) {
-            conn.manager.reset();
-            return conn;
-        }
-
-        auto result = conn.manager->connect_result(config.connectionString);
-        if (!result.is_ok()) {
-            conn.manager.reset();
-            return conn;
-        }
-
-        conn.inUse = false;
-        return conn;
-    }
-
-    std::size_t countActive() const {
-        std::lock_guard lock(poolMutex);
-        return static_cast<std::size_t>(std::count_if(
-            pool.begin(), pool.end(), [](const PooledConnection& c) { return c.inUse; }));
+    std::shared_ptr<kcenon::database::core::pool::connection_pool> getPool() const {
+        std::lock_guard lock(stateMutex);
+        return pool;
     }
 };
 
@@ -385,27 +532,92 @@ GameDatabase& GameDatabase::operator=(GameDatabase&& other) noexcept {
 // ---------------------------------------------------------------------------
 
 GameResult<void> GameDatabase::connect(const DatabaseConfig& config) {
-    if (impl_->connected.load()) {
+    if (impl_->connected.load(std::memory_order_acquire)) {
         return GameResult<void>::err(makeError(ErrorCode::AlreadyExists, "already connected"));
     }
 
-    impl_->config = config;
+    auto parsedCfg = parseConnectionConfig(config);
+    const bool isSqliteMemory =
+        (config.dbType == DatabaseType::SQLite && parsedCfg.database == ":memory:");
 
-    // Create minimum number of connections
-    for (uint32_t i = 0; i < config.minConnections; ++i) {
-        auto conn = impl_->createConnection();
-        if (!conn.manager) {
-            // Disconnect any connections we already made
-            disconnect();
-            return GameResult<void>::err(makeError(ErrorCode::DatabaseError,
-                                                   "failed to create connection " +
-                                                       std::to_string(i + 1) + "/" +
-                                                       std::to_string(config.minConnections)));
+    kcenon::database::core::pool::pool_config poolCfg;
+    poolCfg.min_size = isSqliteMemory ? 1u : static_cast<std::size_t>(config.minConnections);
+    poolCfg.max_size =
+        isSqliteMemory ? 1u
+                       : std::max<std::size_t>(1u, static_cast<std::size_t>(config.maxConnections));
+    if (poolCfg.min_size > poolCfg.max_size) {
+        poolCfg.min_size = poolCfg.max_size;
+    }
+    poolCfg.acquire_timeout =
+        std::chrono::duration_cast<std::chrono::milliseconds>(config.connectionTimeout);
+    poolCfg.validate_on_acquire = true;
+
+    struct FactoryErrorState {
+        std::mutex mtx;
+        std::string firstError;
+    };
+    auto errorState = std::make_shared<FactoryErrorState>();
+    const DatabaseType dbType = config.dbType;
+
+    auto factory = [dbType,
+                    parsedCfg,
+                    isSqliteMemory,
+                    errorState]() -> std::unique_ptr<kcenon::database::core::database_backend> {
+        std::unique_ptr<kcenon::database::core::database_backend> backend;
+        switch (dbType) {
+            case DatabaseType::PostgreSQL:
+                backend = kcenon::database::backends::postgresql_backend::create();
+                break;
+            case DatabaseType::SQLite:
+                backend = kcenon::database::backends::sqlite_backend::create();
+                break;
         }
-        impl_->pool.push_back(std::move(conn));
+        if (!backend) {
+            std::lock_guard lock(errorState->mtx);
+            if (errorState->firstError.empty()) {
+                errorState->firstError = "unsupported database backend";
+            }
+            return nullptr;
+        }
+
+        auto initRes = backend->initialize(parsedCfg);
+        if (initRes.is_err()) {
+            std::lock_guard lock(errorState->mtx);
+            if (errorState->firstError.empty()) {
+                errorState->firstError = initRes.error().message;
+            }
+            return nullptr;
+        }
+
+        if (dbType == DatabaseType::SQLite && !isSqliteMemory) {
+            (void)backend->execute_query("PRAGMA journal_mode = WAL;");
+            (void)backend->execute_query("PRAGMA busy_timeout = 5000;");
+        }
+
+        return backend;
+    };
+
+    auto createdPool = kcenon::database::core::pool::connection_pool::create(poolCfg, factory);
+    auto stats = createdPool->stats();
+    if (poolCfg.min_size > 0 && stats.total_connections < poolCfg.min_size) {
+        createdPool->shutdown();
+        std::string detail;
+        {
+            std::lock_guard lock(errorState->mtx);
+            detail = errorState->firstError;
+        }
+        return GameResult<void>::err(
+            makeError(ErrorCode::DatabaseError,
+                      "failed to initialize connection pool" +
+                          (detail.empty() ? std::string{} : ": " + detail)));
     }
 
-    impl_->connected.store(true);
+    {
+        std::lock_guard lock(impl_->stateMutex);
+        impl_->config = config;
+        impl_->pool = std::move(createdPool);
+    }
+    impl_->connected.store(true, std::memory_order_release);
     return GameResult<void>::ok(std::monostate{});
 }
 
@@ -414,15 +626,16 @@ GameResult<void> GameDatabase::connect(const DatabaseConfig& config) {
 // ---------------------------------------------------------------------------
 
 void GameDatabase::disconnect() {
-    impl_->connected.store(false);
+    impl_->connected.store(false, std::memory_order_release);
 
-    std::lock_guard lock(impl_->poolMutex);
-    for (auto& conn : impl_->pool) {
-        if (conn.manager) {
-            (void)conn.manager->disconnect_result();
-        }
+    std::shared_ptr<kcenon::database::core::pool::connection_pool> localPool;
+    {
+        std::lock_guard lock(impl_->stateMutex);
+        localPool = std::move(impl_->pool);
     }
-    impl_->pool.clear();
+    if (localPool) {
+        localPool->shutdown();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -430,7 +643,7 @@ void GameDatabase::disconnect() {
 // ---------------------------------------------------------------------------
 
 bool GameDatabase::isConnected() const noexcept {
-    return impl_->connected.load();
+    return impl_->connected.load(std::memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -438,21 +651,26 @@ bool GameDatabase::isConnected() const noexcept {
 // ---------------------------------------------------------------------------
 
 GameResult<QueryResult> GameDatabase::query(std::string_view sql) {
-    if (!impl_->connected.load()) {
+    if (!impl_->connected.load(std::memory_order_acquire)) {
         return GameResult<QueryResult>::err(
             makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto mgr = impl_->checkout();
-    if (!mgr) {
+    auto pool = impl_->getPool();
+    if (!pool) {
         return GameResult<QueryResult>::err(
-            makeError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
+            makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto result = mgr->select_query_result(std::string(sql));
-    impl_->checkin(mgr.get());
+    auto leaseRes = pool->acquire();
+    if (leaseRes.is_err()) {
+        return GameResult<QueryResult>::err(
+            makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
+    }
 
-    if (!result.is_ok()) {
+    auto& lease = leaseRes.value();
+    auto result = lease->select_query(std::string(sql));
+    if (result.is_err()) {
         return GameResult<QueryResult>::err(
             makeError(ErrorCode::QueryFailed, result.error().message));
     }
@@ -465,21 +683,26 @@ GameResult<QueryResult> GameDatabase::query(std::string_view sql) {
 // ---------------------------------------------------------------------------
 
 GameResult<uint64_t> GameDatabase::execute(std::string_view sql) {
-    if (!impl_->connected.load()) {
+    if (!impl_->connected.load(std::memory_order_acquire)) {
         return GameResult<uint64_t>::err(
             makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto mgr = impl_->checkout();
-    if (!mgr) {
+    auto pool = impl_->getPool();
+    if (!pool) {
         return GameResult<uint64_t>::err(
-            makeError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
+            makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto result = mgr->execute_query_result(std::string(sql));
-    impl_->checkin(mgr.get());
+    auto leaseRes = pool->acquire();
+    if (leaseRes.is_err()) {
+        return GameResult<uint64_t>::err(
+            makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
+    }
 
-    if (!result.is_ok()) {
+    auto& lease = leaseRes.value();
+    auto result = lease->execute_query(std::string(sql));
+    if (result.is_err()) {
         return GameResult<uint64_t>::err(makeError(ErrorCode::QueryFailed, result.error().message));
     }
 
@@ -498,11 +721,11 @@ std::future<GameResult<QueryResult>> GameDatabase::queryAsync(std::string_view s
 }
 
 // ---------------------------------------------------------------------------
-// prepare()
+// prepare() & prepared execution
 // ---------------------------------------------------------------------------
 
 GameResult<PreparedStatement> GameDatabase::prepare(std::string_view sql) {
-    if (!impl_->connected.load()) {
+    if (!impl_->connected.load(std::memory_order_acquire)) {
         return GameResult<PreparedStatement>::err(
             makeError(ErrorCode::NotConnected, "not connected to database"));
     }
@@ -510,13 +733,81 @@ GameResult<PreparedStatement> GameDatabase::prepare(std::string_view sql) {
     return GameResult<PreparedStatement>::ok(PreparedStatement(std::string(sql)));
 }
 
-// ---------------------------------------------------------------------------
-// execute(PreparedStatement)
-// ---------------------------------------------------------------------------
+GameResult<QueryResult> GameDatabase::query(const PreparedStatement& stmt) {
+    if (!impl_->connected.load(std::memory_order_acquire)) {
+        return GameResult<QueryResult>::err(
+            makeError(ErrorCode::NotConnected, "not connected to database"));
+    }
+
+    auto pool = impl_->getPool();
+    if (!pool) {
+        return GameResult<QueryResult>::err(
+            makeError(ErrorCode::NotConnected, "not connected to database"));
+    }
+
+    auto compiled = stmt.compile(impl_->config.dbType);
+    if (compiled.is_err()) {
+        return GameResult<QueryResult>::err(compiled.error());
+    }
+
+    auto leaseRes = pool->acquire();
+    if (leaseRes.is_err()) {
+        return GameResult<QueryResult>::err(
+            makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
+    }
+
+    auto kcParams = toKcenonParams(compiled.value().params);
+    auto result = leaseRes.value()->select_prepared(compiled.value().sql, kcParams);
+    if (result.is_err()) {
+        return GameResult<QueryResult>::err(
+            makeError(ErrorCode::QueryFailed, result.error().message));
+    }
+
+    return GameResult<QueryResult>::ok(convertResult(result.value()));
+}
+
+GameResult<uint64_t> GameDatabase::executeCommand(const PreparedStatement& stmt) {
+    if (!impl_->connected.load(std::memory_order_acquire)) {
+        return GameResult<uint64_t>::err(
+            makeError(ErrorCode::NotConnected, "not connected to database"));
+    }
+
+    auto pool = impl_->getPool();
+    if (!pool) {
+        return GameResult<uint64_t>::err(
+            makeError(ErrorCode::NotConnected, "not connected to database"));
+    }
+
+    auto compiled = stmt.compile(impl_->config.dbType);
+    if (compiled.is_err()) {
+        return GameResult<uint64_t>::err(compiled.error());
+    }
+
+    auto leaseRes = pool->acquire();
+    if (leaseRes.is_err()) {
+        return GameResult<uint64_t>::err(
+            makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
+    }
+
+    auto kcParams = toKcenonParams(compiled.value().params);
+    auto result = leaseRes.value()->execute_prepared(compiled.value().sql, kcParams);
+    if (result.is_err()) {
+        return GameResult<uint64_t>::err(makeError(ErrorCode::QueryFailed, result.error().message));
+    }
+
+    return GameResult<uint64_t>::ok(0);
+}
 
 GameResult<QueryResult> GameDatabase::execute(const PreparedStatement& stmt) {
-    auto resolved = stmt.resolve();
-    return query(resolved);
+    if (returnsResultRows(stmt.sql())) {
+        return query(stmt);
+    }
+
+    auto cmdRes = executeCommand(stmt);
+    if (cmdRes.is_err()) {
+        return GameResult<QueryResult>::err(cmdRes.error());
+    }
+    return GameResult<QueryResult>::ok(QueryResult{});
 }
 
 // ---------------------------------------------------------------------------
@@ -524,34 +815,35 @@ GameResult<QueryResult> GameDatabase::execute(const PreparedStatement& stmt) {
 // ---------------------------------------------------------------------------
 
 GameResult<Transaction> GameDatabase::beginTransaction() {
-    if (!impl_->connected.load()) {
+    if (!impl_->connected.load(std::memory_order_acquire)) {
         return GameResult<Transaction>::err(
             makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto mgr = impl_->checkout();
-    if (!mgr) {
+    auto pool = impl_->getPool();
+    if (!pool) {
         return GameResult<Transaction>::err(
-            makeError(ErrorCode::ConnectionPoolExhausted, "no available connections in pool"));
+            makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto result = mgr->begin_transaction();
-    if (!result.is_ok()) {
-        impl_->checkin(mgr.get());
+    auto leaseRes = pool->acquire();
+    if (leaseRes.is_err()) {
+        return GameResult<Transaction>::err(
+            makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
+    }
+
+    auto& lease = leaseRes.value();
+    auto beginRes = lease->begin_transaction();
+    if (beginRes.is_err()) {
         return GameResult<Transaction>::err(
             makeError(ErrorCode::TransactionFailed,
-                      "failed to begin transaction: " + result.error().message));
+                      "failed to begin transaction: " + beginRes.error().message));
     }
 
     auto txnImpl = std::make_unique<Transaction::Impl>();
-    txnImpl->manager = mgr;
+    txnImpl->lease = std::move(lease);
+    txnImpl->dbType = impl_->config.dbType;
     txnImpl->active = true;
-    txnImpl->ownsConnection = true;
-    // Capture raw Impl pointer for the return-to-pool callback
-    auto* implPtr = impl_.get();
-    txnImpl->returnConnection = [implPtr](kcenon::database::database_manager* m) {
-        implPtr->checkin(m);
-    };
 
     return GameResult<Transaction>::ok(Transaction(std::move(txnImpl)));
 }
@@ -560,13 +852,19 @@ GameResult<Transaction> GameDatabase::beginTransaction() {
 // Pool information
 // ---------------------------------------------------------------------------
 
+DatabaseType GameDatabase::dbType() const noexcept {
+    std::lock_guard lock(impl_->stateMutex);
+    return impl_->config.dbType;
+}
+
 std::size_t GameDatabase::activeConnections() const noexcept {
-    return impl_->countActive();
+    auto pool = impl_->getPool();
+    return pool ? pool->stats().active_connections : 0u;
 }
 
 std::size_t GameDatabase::poolSize() const noexcept {
-    std::lock_guard lock(impl_->poolMutex);
-    return impl_->pool.size();
+    auto pool = impl_->getPool();
+    return pool ? pool->stats().total_connections : 0u;
 }
 
 }  // namespace cgs::foundation

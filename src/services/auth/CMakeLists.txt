@@ -15,7 +15,7 @@ target_include_directories(cgs_service_auth
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 )
 target_link_libraries(cgs_service_auth
-    PUBLIC cgs_core
+    PUBLIC cgs_core cgs_foundation_database
     PRIVATE OpenSSL::Crypto logger_system::logger_system
 )
 add_library(cgs::service_auth ALIAS cgs_service_auth)

@@ -177,16 +177,33 @@ GameResult<uint64_t> ConnectionPoolManager::execute(std::string_view sql) {
 // ── query(PreparedStatement) ────────────────────────────────────────────────
 
 GameResult<QueryResult> ConnectionPoolManager::query(const PreparedStatement& stmt) {
-    // Resolve to safe SQL with escaped parameters.
-    auto resolved = stmt.resolve();
-    return query(resolved);
+    if (!impl_->started) {
+        return GameResult<QueryResult>::err(
+            makeError(ErrorCode::DBProxyNotStarted, "connection pool manager not started"));
+    }
+
+    // Try a replica first using wire-bound prepared execution.
+    auto* replica = impl_->selectReplica();
+    if (replica) {
+        auto result = replica->query(stmt);
+        if (result.is_ok()) {
+            return result;
+        }
+        // Fall through to primary on replica failure.
+    }
+
+    return impl_->primaryDb.query(stmt);
 }
 
 // ── execute(PreparedStatement) ──────────────────────────────────────────────
 
 GameResult<uint64_t> ConnectionPoolManager::execute(const PreparedStatement& stmt) {
-    auto resolved = stmt.resolve();
-    return execute(resolved);
+    if (!impl_->started) {
+        return GameResult<uint64_t>::err(
+            makeError(ErrorCode::DBProxyNotStarted, "connection pool manager not started"));
+    }
+
+    return impl_->primaryDb.executeCommand(stmt);
 }
 
 // ── replicaCount() ──────────────────────────────────────────────────────────

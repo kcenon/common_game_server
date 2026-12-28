@@ -68,7 +68,7 @@ public:
     /// Check if the server is currently running.
     [[nodiscard]] bool isRunning() const;
 
-    /// Get the configured port.
+    /// Get the bound port when running, or the configured port when stopped.
     [[nodiscard]] uint16_t port() const;
 
 private:

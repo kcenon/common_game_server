@@ -12,5 +12,6 @@ target_link_libraries(cgs_service_runner
     PUBLIC cgs_foundation_common
     PUBLIC cgs_foundation_monitoring
     PUBLIC cgs_foundation_container
+    PRIVATE network_system::network_system
 )
 add_library(cgs::service_runner ALIAS cgs_service_runner)

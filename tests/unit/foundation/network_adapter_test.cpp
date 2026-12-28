@@ -1,4 +1,9 @@
-#include <gtest/gtest.h>
+#include "cgs/foundation/network_adapter.hpp"
+
+#include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_network_manager.hpp"
+#include "cgs/foundation/game_result.hpp"
+#include "cgs/foundation/signal.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -7,11 +12,7 @@
 #include <thread>
 #include <vector>
 
-#include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
-#include "cgs/foundation/game_network_manager.hpp"
-#include "cgs/foundation/network_adapter.hpp"
-#include "cgs/foundation/signal.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::foundation;
 
@@ -30,9 +31,9 @@ TEST(NetworkErrorCodeTest, SubsystemLookup) {
     EXPECT_EQ(errorSubsystem(ErrorCode::InvalidMessage), "Network");
 }
 
-TEST(NetworkErrorCodeTest, GameErrorSubsystem) {
-    GameError err(ErrorCode::SendFailed, "test");
-    EXPECT_EQ(err.subsystem(), "Network");
+TEST(NetworkErrorCodeTest, ErrorInfoSubsystem) {
+    auto err = makeError(ErrorCode::SendFailed, "test");
+    EXPECT_EQ(err.module, "Network");
 }
 
 // ===========================================================================
@@ -49,7 +50,7 @@ TEST(SignalTest, ConnectAndEmit) {
 
     sig.disconnect(id);
     sig.emit(99);
-    EXPECT_EQ(received, 42); // Should not change after disconnect
+    EXPECT_EQ(received, 42);  // Should not change after disconnect
 }
 
 TEST(SignalTest, MultipleSlots) {
@@ -59,7 +60,7 @@ TEST(SignalTest, MultipleSlots) {
     sig.connect([&](int v) { sum += v * 10; });
 
     sig.emit(3);
-    EXPECT_EQ(sum, 33); // 3 + 30
+    EXPECT_EQ(sum, 33);  // 3 + 30
 }
 
 TEST(SignalTest, MultipleArgs) {
@@ -79,13 +80,13 @@ TEST(SignalTest, MultipleArgs) {
 
 TEST(SignalTest, EmptySignalNoOp) {
     Signal<int> sig;
-    sig.emit(42); // Should not crash
+    sig.emit(42);  // Should not crash
     EXPECT_EQ(sig.slotCount(), 0u);
 }
 
 TEST(SignalTest, DisconnectInvalidId) {
     Signal<int> sig;
-    sig.disconnect(999); // Should not crash
+    sig.disconnect(999);  // Should not crash
 }
 
 TEST(SignalTest, SlotCount) {
@@ -169,9 +170,8 @@ TEST(SignalTest, ConcurrentConnectDisconnect) {
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&] {
             for (int i = 0; i < kOpsPerThread; ++i) {
-                auto id = sig.connect([&](int) {
-                    emitCount.fetch_add(1, std::memory_order_relaxed);
-                });
+                auto id =
+                    sig.connect([&](int) { emitCount.fetch_add(1, std::memory_order_relaxed); });
                 sig.emit(1);
                 sig.disconnect(id);
             }
@@ -196,7 +196,7 @@ TEST(NetworkMessageTest, SerializeDeserializeRoundtrip) {
     msg.payload = {0xDE, 0xAD, 0xBE, 0xEF};
 
     auto wire = msg.serialize();
-    ASSERT_GE(wire.size(), 6u + 4u); // header + payload
+    ASSERT_GE(wire.size(), 6u + 4u);  // header + payload
 
     auto parsed = NetworkMessage::deserialize(wire);
     ASSERT_TRUE(parsed.has_value());
@@ -210,7 +210,7 @@ TEST(NetworkMessageTest, EmptyPayload) {
     // payload is empty
 
     auto wire = msg.serialize();
-    EXPECT_EQ(wire.size(), 6u); // 4 (length) + 2 (opcode)
+    EXPECT_EQ(wire.size(), 6u);  // 4 (length) + 2 (opcode)
 
     auto parsed = NetworkMessage::deserialize(wire);
     ASSERT_TRUE(parsed.has_value());
@@ -276,7 +276,7 @@ TEST(NetworkMessageTest, MaxOpcode) {
 
 TEST(NetworkMessageTest, NetworkByteOrder) {
     NetworkMessage msg;
-    msg.opcode = 0x0102; // MSB=0x01, LSB=0x02
+    msg.opcode = 0x0102;  // MSB=0x01, LSB=0x02
     msg.payload = {0xAA};
 
     auto wire = msg.serialize();
@@ -331,9 +331,7 @@ TEST(GameNetworkManagerTest, MoveAssignment) {
 TEST(GameNetworkManagerTest, RegisterUnregisterHandler) {
     GameNetworkManager mgr;
     bool called = false;
-    mgr.registerHandler(0x01, [&](SessionId, const NetworkMessage&) {
-        called = true;
-    });
+    mgr.registerHandler(0x01, [&](SessionId, const NetworkMessage&) { called = true; });
     mgr.unregisterHandler(0x01);
     // No crash
 }
@@ -347,8 +345,8 @@ TEST(GameNetworkManagerTest, SendToInvalidSessionFails) {
     NetworkMessage msg;
     msg.opcode = 0x01;
     auto result = mgr.send(SessionId(999), msg);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::SessionNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::SessionNotFound);
 }
 
 // ===========================================================================
@@ -358,8 +356,8 @@ TEST(GameNetworkManagerTest, SendToInvalidSessionFails) {
 TEST(GameNetworkManagerTest, StopNonRunningServerFails) {
     GameNetworkManager mgr;
     auto result = mgr.stop(Protocol::TCP);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::NotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::NotFound);
 }
 
 // ===========================================================================
@@ -371,7 +369,7 @@ TEST(GameNetworkManagerTest, BroadcastNoSessions) {
     NetworkMessage msg;
     msg.opcode = 0x01;
     auto result = mgr.broadcast(msg);
-    EXPECT_TRUE(result.hasValue()); // No sessions, but not an error
+    EXPECT_TRUE(result.is_ok());  // No sessions, but not an error
 }
 
 // ===========================================================================
@@ -380,7 +378,7 @@ TEST(GameNetworkManagerTest, BroadcastNoSessions) {
 
 TEST(GameNetworkManagerTest, CloseInvalidSessionIsNoOp) {
     GameNetworkManager mgr;
-    mgr.close(SessionId(12345)); // Should not crash
+    mgr.close(SessionId(12345));  // Should not crash
 }
 
 // ===========================================================================
@@ -399,7 +397,7 @@ TEST(GameNetworkManagerTest, SessionInfoForInvalidSession) {
 
 TEST(GameNetworkManagerTest, StopAllNoServers) {
     GameNetworkManager mgr;
-    mgr.stopAll(); // Should not crash
+    mgr.stopAll();  // Should not crash
 }
 
 // ===========================================================================
@@ -454,8 +452,8 @@ TEST(GameNetworkManagerTest, TlsListenRejectsUdp) {
     tls.keyPath = "/path/to/key.pem";
 
     auto result = mgr.listen(8443, Protocol::UDP, tls);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::TlsNotSupported);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::TlsNotSupported);
 }
 
 TEST(GameNetworkManagerTest, TlsListenRejectsWebSocket) {
@@ -465,37 +463,37 @@ TEST(GameNetworkManagerTest, TlsListenRejectsWebSocket) {
     tls.keyPath = "/path/to/key.pem";
 
     auto result = mgr.listen(8443, Protocol::WebSocket, tls);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::TlsNotSupported);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::TlsNotSupported);
 }
 
 TEST(GameNetworkManagerTest, TlsListenRejectsInvalidConfig) {
     GameNetworkManager mgr;
-    TlsConfig tls; // Empty — invalid
+    TlsConfig tls;  // Empty — invalid
 
     auto result = mgr.listen(8443, Protocol::TCP, tls);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::TlsCertificateInvalid);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::TlsCertificateInvalid);
 }
 
 TEST(GameNetworkManagerTest, TlsListenRejectsMissingCert) {
     GameNetworkManager mgr;
     TlsConfig tls;
-    tls.keyPath = "/path/to/key.pem"; // certPath missing
+    tls.keyPath = "/path/to/key.pem";  // certPath missing
 
     auto result = mgr.listen(8443, Protocol::TCP, tls);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::TlsCertificateInvalid);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::TlsCertificateInvalid);
 }
 
 TEST(GameNetworkManagerTest, TlsListenRejectsMissingKey) {
     GameNetworkManager mgr;
     TlsConfig tls;
-    tls.certPath = "/path/to/cert.pem"; // keyPath missing
+    tls.certPath = "/path/to/cert.pem";  // keyPath missing
 
     auto result = mgr.listen(8443, Protocol::TCP, tls);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::TlsCertificateInvalid);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::TlsCertificateInvalid);
 }
 
 // ===========================================================================

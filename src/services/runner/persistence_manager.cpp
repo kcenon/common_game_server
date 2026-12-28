@@ -4,8 +4,8 @@
 #include "cgs/service/persistence_manager.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
 #include "cgs/foundation/game_metrics.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -15,8 +15,8 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
 // -- Impl -------------------------------------------------------------------
 
@@ -41,7 +41,7 @@ struct PersistenceManager::Impl {
     GameResult<void> recover(const StateRestorer& restorer, const WalApplier& applier) {
         // Try to load the latest snapshot.
         auto snapResult = snapshots.loadLatest();
-        if (snapResult.hasValue()) {
+        if (snapResult.is_ok()) {
             const auto& snap = snapResult.value();
             lastSnapshotSequence = snap.walSequence;
             restorer(snap);
@@ -50,13 +50,13 @@ struct PersistenceManager::Impl {
 
         // Replay WAL entries after the snapshot.
         auto replayResult = wal.replay(lastSnapshotSequence, applier);
-        if (replayResult.hasError()) {
+        if (replayResult.is_err()) {
             return GameResult<void>::err(
-                GameError(ErrorCode::RecoveryFailed,
-                          "WAL replay failed: " + std::string(replayResult.error().message())));
+                makeError(ErrorCode::RecoveryFailed,
+                          "WAL replay failed: " + std::string(replayResult.error().message)));
         }
 
-        return GameResult<void>::ok();
+        return GameResult<void>::ok(std::monostate{});
     }
 
     /// Take a snapshot using the current state collector.
@@ -65,7 +65,7 @@ struct PersistenceManager::Impl {
 
         if (!collector) {
             return GameResult<void>::err(
-                GameError(ErrorCode::PersistenceError, "no state collector registered"));
+                makeError(ErrorCode::PersistenceError, "no state collector registered"));
         }
 
         auto players = collector();
@@ -80,13 +80,13 @@ struct PersistenceManager::Impl {
         snap.players = std::move(players);
 
         auto saveResult = snapshots.save(snap);
-        if (saveResult.hasError()) {
+        if (saveResult.is_err()) {
             return saveResult;
         }
 
         // Truncate WAL entries that are now covered by this snapshot.
         auto truncResult = wal.truncateBefore(snap.walSequence);
-        if (truncResult.hasError()) {
+        if (truncResult.is_err()) {
             // Non-fatal: snapshot succeeded, WAL just has extra entries.
             // They will be truncated on the next snapshot.
         }
@@ -98,7 +98,7 @@ struct PersistenceManager::Impl {
         m.setGauge("cgs_last_snapshot_timestamp", static_cast<double>(snap.timestampUs) / 1e6);
         m.setGauge("cgs_wal_pending_entries", static_cast<double>(wal.entryCount()));
 
-        return GameResult<void>::ok();
+        return GameResult<void>::ok(std::monostate{});
     }
 
     /// Background timer loop for periodic snapshots.
@@ -136,18 +136,18 @@ GameResult<void> PersistenceManager::start(StateCollector collector,
                                            StateRestorer restorer,
                                            WalApplier applier) {
     if (impl_->running.load(std::memory_order_relaxed)) {
-        return GameResult<void>::err(GameError(ErrorCode::PersistenceAlreadyStarted,
+        return GameResult<void>::err(makeError(ErrorCode::PersistenceAlreadyStarted,
                                                "persistence manager is already running"));
     }
 
     // Open WAL and snapshot stores.
     auto walResult = impl_->wal.open();
-    if (walResult.hasError()) {
+    if (walResult.is_err()) {
         return walResult;
     }
 
     auto snapResult = impl_->snapshots.open();
-    if (snapResult.hasError()) {
+    if (snapResult.is_err()) {
         impl_->wal.close();
         return snapResult;
     }
@@ -157,7 +157,7 @@ GameResult<void> PersistenceManager::start(StateCollector collector,
 
     // Perform recovery.
     auto recoverResult = impl_->recover(restorer, applier);
-    if (recoverResult.hasError()) {
+    if (recoverResult.is_err()) {
         impl_->wal.close();
         impl_->snapshots.close();
         return GameResult<void>::err(recoverResult.error());
@@ -167,7 +167,7 @@ GameResult<void> PersistenceManager::start(StateCollector collector,
     impl_->running.store(true, std::memory_order_relaxed);
     impl_->timerThread = std::thread([this]() { impl_->timerLoop(); });
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void PersistenceManager::stop() {
@@ -195,7 +195,7 @@ void PersistenceManager::stop() {
 
 GameResult<uint64_t> PersistenceManager::recordChange(WalEntry entry) {
     auto result = impl_->wal.append(std::move(entry));
-    if (result.hasValue()) {
+    if (result.is_ok()) {
         cgs::foundation::GameMetrics::instance().setGauge(
             "cgs_wal_pending_entries", static_cast<double>(impl_->wal.entryCount()));
     }
@@ -205,7 +205,7 @@ GameResult<uint64_t> PersistenceManager::recordChange(WalEntry entry) {
 GameResult<void> PersistenceManager::takeSnapshot() {
     if (!impl_->running.load(std::memory_order_relaxed)) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PersistenceNotStarted, "persistence manager is not running"));
+            makeError(ErrorCode::PersistenceNotStarted, "persistence manager is not running"));
     }
 
     return impl_->doSnapshot();

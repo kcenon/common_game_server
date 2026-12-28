@@ -1,169 +1,110 @@
 /// @file reliability_test.cpp
-/// @brief Unit tests for ServiceCircuitBreaker and HealthServer.
+/// @brief Unit tests for kcenon::common::resilience::circuit_breaker and HealthServer.
+
+#include "cgs/foundation/game_metrics.hpp"
+#include "cgs/service/health_server.hpp"
+
+#include <chrono>
+#include <kcenon/common/resilience/circuit_breaker.h>
+#include <netinet/in.h>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
 
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <string>
-#include <thread>
-#include <vector>
-
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#include "cgs/service/circuit_breaker.hpp"
-#include "cgs/service/health_server.hpp"
-#include "cgs/foundation/game_metrics.hpp"
-
 using namespace cgs::service;
 using namespace cgs::foundation;
+using kcenon::common::resilience::circuit_breaker;
+using kcenon::common::resilience::circuit_breaker_config;
+using kcenon::common::resilience::circuit_state;
 
 // ===========================================================================
-// Circuit Breaker: State transitions
+// Circuit Breaker (kcenon::common::resilience::circuit_breaker)
 // ===========================================================================
 
 class CircuitBreakerTest : public ::testing::Test {
 protected:
-    CircuitBreakerConfig config_{
-        .failureThreshold = 3,
-        .recoveryTimeout = std::chrono::seconds(1),
-        .successThreshold = 2,
-        .name = "test-service"
+    circuit_breaker_config config_{
+        .failure_threshold = 3,
+        .success_threshold = 2,
+        .failure_window = std::chrono::seconds(60),
+        .timeout = std::chrono::milliseconds(150),
+        .half_open_max_requests = 3,
     };
-    ServiceCircuitBreaker cb_{config_};
+    circuit_breaker cb_{config_};
 };
 
 TEST_F(CircuitBreakerTest, InitialStateClosed) {
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Closed);
-    EXPECT_EQ(cb_.failureCount(), 0u);
-    EXPECT_EQ(cb_.rejectedCount(), 0u);
-}
-
-TEST_F(CircuitBreakerTest, AllowsRequestsWhenClosed) {
-    EXPECT_TRUE(cb_.allowRequest());
-}
-
-TEST_F(CircuitBreakerTest, SuccessResetsFailureCount) {
-    cb_.recordFailure();
-    cb_.recordFailure();
-    EXPECT_EQ(cb_.failureCount(), 2u);
-
-    cb_.recordSuccess();
-    EXPECT_EQ(cb_.failureCount(), 0u);
+    EXPECT_EQ(cb_.get_state(), circuit_state::CLOSED);
+    EXPECT_TRUE(cb_.allow_request());
 }
 
 TEST_F(CircuitBreakerTest, OpensAfterThresholdFailures) {
-    for (uint32_t i = 0; i < config_.failureThreshold; ++i) {
-        (void)cb_.allowRequest();
-        cb_.recordFailure();
+    for (std::size_t i = 0; i < config_.failure_threshold; ++i) {
+        EXPECT_TRUE(cb_.allow_request());
+        cb_.record_failure();
     }
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Open);
+    EXPECT_EQ(cb_.get_state(), circuit_state::OPEN);
+    EXPECT_FALSE(cb_.allow_request());
 }
 
-TEST_F(CircuitBreakerTest, RejectsRequestsWhenOpen) {
-    // Force open
-    cb_.forceState(ServiceCircuitBreaker::State::Open);
-    EXPECT_FALSE(cb_.allowRequest());
-    EXPECT_EQ(cb_.rejectedCount(), 1u);
-
-    EXPECT_FALSE(cb_.allowRequest());
-    EXPECT_EQ(cb_.rejectedCount(), 2u);
-}
-
-TEST_F(CircuitBreakerTest, TransitionsToHalfOpenAfterTimeout) {
-    // Trigger open
-    for (uint32_t i = 0; i < config_.failureThreshold; ++i) {
-        (void)cb_.allowRequest();
-        cb_.recordFailure();
+TEST_F(CircuitBreakerTest, TransitionsToHalfOpenAndClosesOnSuccesses) {
+    for (std::size_t i = 0; i < config_.failure_threshold; ++i) {
+        (void)cb_.allow_request();
+        cb_.record_failure();
     }
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Open);
+    EXPECT_EQ(cb_.get_state(), circuit_state::OPEN);
 
-    // Wait for recovery timeout
-    std::this_thread::sleep_for(config_.recoveryTimeout +
-                                 std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(config_.timeout + std::chrono::milliseconds(50));
 
-    // Next allowRequest should transition to half-open
-    EXPECT_TRUE(cb_.allowRequest());
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::HalfOpen);
-}
+    EXPECT_TRUE(cb_.allow_request());
+    EXPECT_EQ(cb_.get_state(), circuit_state::HALF_OPEN);
 
-TEST_F(CircuitBreakerTest, HalfOpenClosesAfterSuccesses) {
-    cb_.forceState(ServiceCircuitBreaker::State::HalfOpen);
-
-    for (uint32_t i = 0; i < config_.successThreshold; ++i) {
-        EXPECT_TRUE(cb_.allowRequest());
-        cb_.recordSuccess();
-    }
-
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Closed);
+    cb_.record_success();
+    EXPECT_TRUE(cb_.allow_request());
+    cb_.record_success();
+    EXPECT_EQ(cb_.get_state(), circuit_state::CLOSED);
 }
 
 TEST_F(CircuitBreakerTest, HalfOpenReopensOnFailure) {
-    cb_.forceState(ServiceCircuitBreaker::State::HalfOpen);
-
-    (void)cb_.allowRequest();
-    cb_.recordFailure();
-
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Open);
-}
-
-TEST_F(CircuitBreakerTest, ResetRestoresInitialState) {
-    cb_.recordFailure();
-    cb_.recordFailure();
-    cb_.recordFailure();
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Open);
-    EXPECT_FALSE(cb_.allowRequest());
-
-    cb_.reset();
-
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Closed);
-    EXPECT_EQ(cb_.failureCount(), 0u);
-    EXPECT_EQ(cb_.rejectedCount(), 0u);
-    EXPECT_TRUE(cb_.allowRequest());
-}
-
-TEST_F(CircuitBreakerTest, NameAccessor) {
-    EXPECT_EQ(cb_.name(), "test-service");
-}
-
-TEST_F(CircuitBreakerTest, ToStringConversion) {
-    EXPECT_EQ(toString(ServiceCircuitBreaker::State::Closed), "closed");
-    EXPECT_EQ(toString(ServiceCircuitBreaker::State::Open), "open");
-    EXPECT_EQ(toString(ServiceCircuitBreaker::State::HalfOpen), "half_open");
-}
-
-TEST_F(CircuitBreakerTest, FullCycleClosedOpenHalfOpenClosed) {
-    // Closed -> failures -> Open
-    for (uint32_t i = 0; i < config_.failureThreshold; ++i) {
-        (void)cb_.allowRequest();
-        cb_.recordFailure();
+    for (std::size_t i = 0; i < config_.failure_threshold; ++i) {
+        (void)cb_.allow_request();
+        cb_.record_failure();
     }
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Open);
 
-    // Open -> wait -> HalfOpen
-    std::this_thread::sleep_for(config_.recoveryTimeout +
-                                 std::chrono::milliseconds(100));
-    EXPECT_TRUE(cb_.allowRequest());
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::HalfOpen);
+    std::this_thread::sleep_for(config_.timeout + std::chrono::milliseconds(50));
+    EXPECT_TRUE(cb_.allow_request());
+    EXPECT_EQ(cb_.get_state(), circuit_state::HALF_OPEN);
 
-    // HalfOpen -> successes -> Closed
-    for (uint32_t i = 0; i < config_.successThreshold; ++i) {
-        cb_.recordSuccess();
-    }
-    EXPECT_EQ(cb_.state(), ServiceCircuitBreaker::State::Closed);
+    cb_.record_failure();
+    EXPECT_EQ(cb_.get_state(), circuit_state::OPEN);
 }
 
-// ===========================================================================
-// Circuit Breaker: Thread safety
-// ===========================================================================
+TEST_F(CircuitBreakerTest, GuardRecordsFailureUnlessCommitted) {
+    {
+        auto guard = cb_.make_guard();
+        // Destroyed without record_success() -> records failure.
+    }
+    {
+        auto guard = cb_.make_guard();
+        guard.record_success();
+    }
+    auto stats = cb_.get_stats();
+    EXPECT_EQ(cb_.name(), "circuit_breaker");
+    EXPECT_FALSE(cb_.to_json().empty());
+    EXPECT_NE(stats.find("failure_count"), stats.end());
+}
 
 TEST(CircuitBreakerThreadSafetyTest, ConcurrentAccessDoesNotCrash) {
-    ServiceCircuitBreaker cb(CircuitBreakerConfig{
-        .failureThreshold = 100,
-        .recoveryTimeout = std::chrono::seconds(1),
-        .successThreshold = 5,
-        .name = "concurrent"
+    circuit_breaker cb(circuit_breaker_config{
+        .failure_threshold = 100,
+        .success_threshold = 5,
+        .failure_window = std::chrono::seconds(60),
+        .timeout = std::chrono::milliseconds(200),
+        .half_open_max_requests = 10,
     });
 
     constexpr int kThreads = 4;
@@ -175,22 +116,22 @@ TEST(CircuitBreakerThreadSafetyTest, ConcurrentAccessDoesNotCrash) {
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&cb, t]() {
             for (int i = 0; i < kIterations; ++i) {
-                if (cb.allowRequest()) {
+                if (cb.allow_request()) {
                     if ((t + i) % 3 == 0) {
-                        cb.recordFailure();
+                        cb.record_failure();
                     } else {
-                        cb.recordSuccess();
+                        cb.record_success();
                     }
                 }
-                (void)cb.state();
-                (void)cb.failureCount();
+                (void)cb.get_state();
             }
         });
     }
 
-    for (auto& t : threads) { t.join(); }
+    for (auto& t : threads) {
+        t.join();
+    }
 
-    // No specific assertions; test verifies no data races or crashes.
     SUCCEED();
 }
 
@@ -200,27 +141,22 @@ TEST(CircuitBreakerThreadSafetyTest, ConcurrentAccessDoesNotCrash) {
 
 class HealthServerTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        metrics_.reset();
-    }
+    void SetUp() override { metrics_.reset(); }
 
     GameMetrics metrics_;
 };
 
 TEST_F(HealthServerTest, StartAndStop) {
     HealthServer server({.port = 0, .serviceName = "test"}, metrics_);
-    // Port 0 will fail to be useful but we test the lifecycle pattern.
-    // Real tests would use a random available port.
     EXPECT_FALSE(server.isRunning());
 }
 
 TEST_F(HealthServerTest, StartOnAvailablePort) {
-    // Use a high port that is likely available.
     HealthServerConfig config{.port = 19876, .serviceName = "test"};
     HealthServer server(config, metrics_);
 
     auto result = server.start();
-    if (result.hasValue()) {
+    if (result.is_ok()) {
         EXPECT_TRUE(server.isRunning());
         EXPECT_EQ(server.port(), 19876);
 
@@ -228,7 +164,6 @@ TEST_F(HealthServerTest, StartOnAvailablePort) {
         server.stop();
         EXPECT_FALSE(server.isRunning());
     }
-    // If port is in use, skip gracefully.
 }
 
 TEST_F(HealthServerTest, DoubleStartIsIdempotent) {
@@ -236,9 +171,9 @@ TEST_F(HealthServerTest, DoubleStartIsIdempotent) {
     HealthServer server(config, metrics_);
 
     auto r1 = server.start();
-    if (r1.hasValue()) {
+    if (r1.is_ok()) {
         auto r2 = server.start();
-        EXPECT_TRUE(r2.hasValue());
+        EXPECT_TRUE(r2.is_ok());
         server.stop();
     }
 }
@@ -248,9 +183,9 @@ TEST_F(HealthServerTest, DoubleStopIsIdempotent) {
     HealthServer server(config, metrics_);
 
     auto result = server.start();
-    if (result.hasValue()) {
+    if (result.is_ok()) {
         server.stop();
-        server.stop();  // Should not crash
+        server.stop();
     }
 }
 
@@ -260,18 +195,18 @@ TEST_F(HealthServerTest, DoubleStopIsIdempotent) {
 
 namespace {
 
-/// Helper: connect to localhost:port, send request, return response body.
 std::string httpGet(uint16_t port, const std::string& path) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { return ""; }
+    if (fd < 0) {
+        return "";
+    }
 
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
 
-    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr),
-                sizeof(addr)) < 0) {
+    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
         close(fd);
         return "";
     }
@@ -280,7 +215,6 @@ std::string httpGet(uint16_t port, const std::string& path) {
     auto written = write(fd, request.data(), request.size());
     (void)written;
 
-    // Read response
     std::string response;
     char buf[4096];
     ssize_t n = 0;
@@ -291,16 +225,17 @@ std::string httpGet(uint16_t port, const std::string& path) {
     return response;
 }
 
-} // anonymous namespace
+}  // anonymous namespace
 
 TEST_F(HealthServerTest, HealthzEndpoint) {
     constexpr uint16_t kPort = 19879;
     HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
 
     auto result = server.start();
-    if (!result.hasValue()) { GTEST_SKIP() << "Port unavailable"; }
+    if (!result.is_ok()) {
+        GTEST_SKIP() << "Port unavailable";
+    }
 
-    // Allow server thread to start accepting.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     auto response = httpGet(kPort, "/healthz");
@@ -317,11 +252,12 @@ TEST_F(HealthServerTest, ReadyzEndpointNotReady) {
     HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
 
     auto result = server.start();
-    if (!result.hasValue()) { GTEST_SKIP() << "Port unavailable"; }
+    if (!result.is_ok()) {
+        GTEST_SKIP() << "Port unavailable";
+    }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    // Not ready by default
     auto response = httpGet(kPort, "/readyz");
     EXPECT_TRUE(response.find("503") != std::string::npos);
     EXPECT_TRUE(response.find("not_ready") != std::string::npos);
@@ -334,7 +270,9 @@ TEST_F(HealthServerTest, ReadyzEndpointReady) {
     HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
 
     auto result = server.start();
-    if (!result.hasValue()) { GTEST_SKIP() << "Port unavailable"; }
+    if (!result.is_ok()) {
+        GTEST_SKIP() << "Port unavailable";
+    }
 
     server.setReady(true);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -350,12 +288,13 @@ TEST_F(HealthServerTest, MetricsEndpoint) {
     constexpr uint16_t kPort = 19882;
     HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
 
-    // Add some metrics
     metrics_.incrementCounter("test_requests_total", 42);
     metrics_.setGauge("test_ccu", 100.0);
 
     auto result = server.start();
-    if (!result.hasValue()) { GTEST_SKIP() << "Port unavailable"; }
+    if (!result.is_ok()) {
+        GTEST_SKIP() << "Port unavailable";
+    }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
@@ -373,7 +312,9 @@ TEST_F(HealthServerTest, UnknownPathReturns404) {
     HealthServer server({.port = kPort, .serviceName = "test-svc"}, metrics_);
 
     auto result = server.start();
-    if (!result.hasValue()) { GTEST_SKIP() << "Port unavailable"; }
+    if (!result.is_ok()) {
+        GTEST_SKIP() << "Port unavailable";
+    }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
@@ -391,7 +332,9 @@ TEST_F(HealthServerTest, HealthzShowsDegradedComponents) {
     metrics_.setComponentHealth("cache", HealthStatus::Degraded);
 
     auto result = server.start();
-    if (!result.hasValue()) { GTEST_SKIP() << "Port unavailable"; }
+    if (!result.is_ok()) {
+        GTEST_SKIP() << "Port unavailable";
+    }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 

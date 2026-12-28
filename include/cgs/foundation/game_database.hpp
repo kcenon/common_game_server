@@ -61,7 +61,7 @@ struct DatabaseConfig {
 /// Example:
 /// @code
 ///   auto stmt = db.prepare("SELECT * FROM players WHERE level > $min_level");
-///   if (stmt.hasValue()) {
+///   if (stmt.is_ok()) {
 ///       stmt.value().bindInt("min_level", 10);
 ///       auto result = db.execute(stmt.value());
 ///   }
@@ -110,7 +110,7 @@ private:
 /// Example:
 /// @code
 ///   auto txn = db.beginTransaction();
-///   if (txn.hasValue()) {
+///   if (txn.is_ok()) {
 ///       txn.value().execute("INSERT INTO items VALUES (...)");
 ///       txn.value().execute("UPDATE players SET ...");
 ///       txn.value().commit();
@@ -165,7 +165,7 @@ private:
 ///   config.maxConnections = 8;
 ///
 ///   auto result = db.connect(config);
-///   if (result.hasValue()) {
+///   if (result.is_ok()) {
 ///       auto rows = db.query("SELECT * FROM players LIMIT 10");
 ///   }
 /// @endcode

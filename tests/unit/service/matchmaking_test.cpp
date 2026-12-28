@@ -1,16 +1,16 @@
 /// @file matchmaking_test.cpp
 /// @brief Unit tests for EloCalculator and MatchmakingQueue.
 
-#include <gtest/gtest.h>
+#include "cgs/service/elo_calculator.hpp"
+#include "cgs/service/lobby_types.hpp"
+#include "cgs/service/matchmaking_queue.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <thread>
 #include <vector>
 
-#include "cgs/service/elo_calculator.hpp"
-#include "cgs/service/lobby_types.hpp"
-#include "cgs/service/matchmaking_queue.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using namespace std::chrono_literals;
@@ -183,7 +183,8 @@ protected:
         queue_ = std::make_unique<MatchmakingQueue>(config_);
     }
 
-    MatchmakingTicket makeTicket(uint64_t playerId, int32_t mmr,
+    MatchmakingTicket makeTicket(uint64_t playerId,
+                                 int32_t mmr,
                                  GameMode mode = GameMode::Duel,
                                  Region region = Region::Any) {
         MatchmakingTicket ticket;
@@ -202,7 +203,7 @@ TEST_F(MatchmakingQueueTest, InitialQueueIsEmpty) {
 
 TEST_F(MatchmakingQueueTest, EnqueuePlayer) {
     auto result = queue_->enqueue(makeTicket(1, 1500));
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_EQ(queue_->queueSize(), 1u);
 }
 
@@ -216,7 +217,7 @@ TEST_F(MatchmakingQueueTest, EnqueueMultiplePlayers) {
 TEST_F(MatchmakingQueueTest, EnqueueDuplicatePlayerFails) {
     (void)queue_->enqueue(makeTicket(1, 1500));
     auto result = queue_->enqueue(makeTicket(1, 1600));
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
     EXPECT_EQ(queue_->queueSize(), 1u);
 }
 
@@ -228,7 +229,7 @@ TEST_F(MatchmakingQueueTest, EnqueueFullQueueFails) {
     (void)smallQueue.enqueue(makeTicket(1, 1500));
     (void)smallQueue.enqueue(makeTicket(2, 1500));
     auto result = smallQueue.enqueue(makeTicket(3, 1500));
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST_F(MatchmakingQueueTest, DequeuePlayer) {
@@ -297,7 +298,7 @@ TEST_F(MatchmakingQueueTest, MatchRemovesPlayersFromQueue) {
 
 TEST_F(MatchmakingQueueTest, TryMatchRatingsTooFarApart) {
     (void)queue_->enqueue(makeTicket(1, 1500));
-    (void)queue_->enqueue(makeTicket(2, 1700)); // 200 apart > 100 tolerance.
+    (void)queue_->enqueue(makeTicket(2, 1700));  // 200 apart > 100 tolerance.
 
     auto match = queue_->tryMatch();
     EXPECT_FALSE(match.has_value());
@@ -421,8 +422,10 @@ TEST_F(MatchmakingQueueTest, MatchSelectsBestQualityGroup) {
     // Check that matched players are 1500 and 1510.
     bool has1 = false, has2 = false;
     for (const auto& p : match->players) {
-        if (p.playerId == 1) has1 = true;
-        if (p.playerId == 2) has2 = true;
+        if (p.playerId == 1)
+            has1 = true;
+        if (p.playerId == 2)
+            has2 = true;
     }
     EXPECT_TRUE(has1);
     EXPECT_TRUE(has2);

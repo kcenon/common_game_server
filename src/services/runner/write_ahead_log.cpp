@@ -4,7 +4,7 @@
 #include "cgs/service/write_ahead_log.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -15,8 +15,8 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
 // -- CRC32 (ISO 3309 polynomial) --------------------------------------------
 
@@ -141,23 +141,23 @@ struct WriteAheadLog::Impl {
         std::error_code ec;
         std::filesystem::create_directories(config.directory, ec);
         if (ec) {
-            return GameResult<void>::err(GameError(
+            return GameResult<void>::err(makeError(
                 ErrorCode::PersistenceError, "failed to create WAL directory: " + ec.message()));
         }
-        return GameResult<void>::ok();
+        return GameResult<void>::ok(std::monostate{});
     }
 
     /// Re-read existing WAL file to rebuild in-memory index.
     GameResult<void> rebuildIndex() {
         auto path = walFilePath();
         if (!std::filesystem::exists(path)) {
-            return GameResult<void>::ok();
+            return GameResult<void>::ok(std::monostate{});
         }
 
         std::ifstream reader(path, std::ios::binary);
         if (!reader) {
             return GameResult<void>::err(
-                GameError(ErrorCode::WalReadFailed, "cannot open WAL file for reading"));
+                makeError(ErrorCode::WalReadFailed, "cannot open WAL file for reading"));
         }
 
         entries.clear();
@@ -208,7 +208,7 @@ struct WriteAheadLog::Impl {
         nextSequence = maxSeq + 1;
         currentFileSize = static_cast<std::size_t>(std::filesystem::file_size(path));
 
-        return GameResult<void>::ok();
+        return GameResult<void>::ok(std::monostate{});
     }
 };
 
@@ -228,17 +228,17 @@ GameResult<void> WriteAheadLog::open() {
     std::lock_guard lock(impl_->mutex);
 
     if (impl_->open) {
-        return GameResult<void>::ok();
+        return GameResult<void>::ok(std::monostate{});
     }
 
     auto dirResult = impl_->ensureDirectory();
-    if (dirResult.hasError()) {
+    if (dirResult.is_err()) {
         return dirResult;
     }
 
     // Rebuild index from existing WAL file.
     auto indexResult = impl_->rebuildIndex();
-    if (indexResult.hasError()) {
+    if (indexResult.is_err()) {
         return indexResult;
     }
 
@@ -246,11 +246,11 @@ GameResult<void> WriteAheadLog::open() {
     impl_->writer.open(impl_->walFilePath(), std::ios::binary | std::ios::app);
     if (!impl_->writer) {
         return GameResult<void>::err(
-            GameError(ErrorCode::WalWriteFailed, "cannot open WAL file for writing"));
+            makeError(ErrorCode::WalWriteFailed, "cannot open WAL file for writing"));
     }
 
     impl_->open = true;
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void WriteAheadLog::close() {
@@ -275,7 +275,7 @@ GameResult<uint64_t> WriteAheadLog::append(WalEntry entry) {
 
     if (!impl_->open) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::PersistenceNotStarted, "WAL is not open"));
+            makeError(ErrorCode::PersistenceNotStarted, "WAL is not open"));
     }
 
     // Assign sequence and timestamp.
@@ -298,7 +298,7 @@ GameResult<uint64_t> WriteAheadLog::append(WalEntry entry) {
 
     if (!impl_->writer) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::WalWriteFailed, "failed to write WAL entry"));
+            makeError(ErrorCode::WalWriteFailed, "failed to write WAL entry"));
     }
 
     if (impl_->config.syncOnWrite) {
@@ -337,7 +337,7 @@ GameResult<void> WriteAheadLog::truncateBefore(uint64_t beforeSequence) {
 
     if (!impl_->open) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PersistenceNotStarted, "WAL is not open"));
+            makeError(ErrorCode::PersistenceNotStarted, "WAL is not open"));
     }
 
     // Remove entries from in-memory index.
@@ -358,7 +358,7 @@ GameResult<void> WriteAheadLog::truncateBefore(uint64_t beforeSequence) {
         // Re-open in append mode even on failure.
         impl_->writer.open(path, std::ios::binary | std::ios::app);
         return GameResult<void>::err(
-            GameError(ErrorCode::WalTruncateFailed, "failed to rewrite WAL after truncation"));
+            makeError(ErrorCode::WalTruncateFailed, "failed to rewrite WAL after truncation"));
     }
 
     std::size_t newFileSize = 0;
@@ -383,10 +383,10 @@ GameResult<void> WriteAheadLog::truncateBefore(uint64_t beforeSequence) {
     impl_->writer.open(path, std::ios::binary | std::ios::app);
     if (!impl_->writer) {
         return GameResult<void>::err(
-            GameError(ErrorCode::WalWriteFailed, "failed to re-open WAL after truncation"));
+            makeError(ErrorCode::WalWriteFailed, "failed to re-open WAL after truncation"));
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<void> WriteAheadLog::flush() {
@@ -394,15 +394,15 @@ GameResult<void> WriteAheadLog::flush() {
 
     if (!impl_->open) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PersistenceNotStarted, "WAL is not open"));
+            makeError(ErrorCode::PersistenceNotStarted, "WAL is not open"));
     }
 
     impl_->writer.flush();
     if (!impl_->writer) {
-        return GameResult<void>::err(GameError(ErrorCode::WalWriteFailed, "WAL flush failed"));
+        return GameResult<void>::err(makeError(ErrorCode::WalWriteFailed, "WAL flush failed"));
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Queries -----------------------------------------------------------------

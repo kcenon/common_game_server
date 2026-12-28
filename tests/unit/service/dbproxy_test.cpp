@@ -1,19 +1,19 @@
 /// @file dbproxy_test.cpp
 /// @brief Unit tests for QueryCache, ConnectionPoolManager, and DBProxyServer.
 
-#include <gtest/gtest.h>
-
-#include <chrono>
-#include <string>
-#include <thread>
-#include <vector>
-
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/game_database.hpp"
 #include "cgs/service/connection_pool_manager.hpp"
 #include "cgs/service/dbproxy_server.hpp"
 #include "cgs/service/dbproxy_types.hpp"
 #include "cgs/service/query_cache.hpp"
+
+#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using namespace cgs::foundation;
@@ -134,7 +134,7 @@ TEST_F(QueryCacheTest, LruEviction) {
     smallCache.put("q4", makeResult(1));
     EXPECT_EQ(smallCache.size(), 3u);
 
-    EXPECT_FALSE(smallCache.get("q1").has_value()); // Evicted.
+    EXPECT_FALSE(smallCache.get("q1").has_value());  // Evicted.
     EXPECT_TRUE(smallCache.get("q2").has_value());
     EXPECT_TRUE(smallCache.get("q3").has_value());
     EXPECT_TRUE(smallCache.get("q4").has_value());
@@ -157,8 +157,8 @@ TEST_F(QueryCacheTest, LruPromotionOnGet) {
     smallCache.put("q4", makeResult(1));
     EXPECT_EQ(smallCache.size(), 3u);
 
-    EXPECT_TRUE(smallCache.get("q1").has_value());  // Promoted.
-    EXPECT_FALSE(smallCache.get("q2").has_value()); // Evicted.
+    EXPECT_TRUE(smallCache.get("q1").has_value());   // Promoted.
+    EXPECT_FALSE(smallCache.get("q2").has_value());  // Evicted.
     EXPECT_TRUE(smallCache.get("q3").has_value());
     EXPECT_TRUE(smallCache.get("q4").has_value());
 }
@@ -166,7 +166,7 @@ TEST_F(QueryCacheTest, LruPromotionOnGet) {
 TEST_F(QueryCacheTest, TtlExpiration) {
     CacheConfig shortTtl;
     shortTtl.maxEntries = 100;
-    shortTtl.defaultTtl = 0s; // Immediate expiration.
+    shortTtl.defaultTtl = 0s;  // Immediate expiration.
     QueryCache shortCache(shortTtl);
 
     shortCache.put("SELECT 1", makeResult(1));
@@ -236,9 +236,9 @@ TEST_F(QueryCacheTest, Clear) {
 TEST_F(QueryCacheTest, HitAndMissCounters) {
     cache_->put("SELECT 1", makeResult(1));
 
-    (void)cache_->get("SELECT 1"); // Hit.
-    (void)cache_->get("SELECT 1"); // Hit.
-    (void)cache_->get("SELECT 2"); // Miss.
+    (void)cache_->get("SELECT 1");  // Hit.
+    (void)cache_->get("SELECT 1");  // Hit.
+    (void)cache_->get("SELECT 2");  // Miss.
 
     EXPECT_EQ(cache_->hitCount(), 2u);
     EXPECT_EQ(cache_->missCount(), 1u);
@@ -364,8 +364,7 @@ TEST(SqlInjectionTest, SingleQuoteEscaped) {
     auto resolved = stmt.resolve();
 
     // The injected quotes should be escaped to double single-quotes.
-    EXPECT_EQ(resolved,
-              "SELECT * FROM users WHERE name = ''' OR ''1''=''1'");
+    EXPECT_EQ(resolved, "SELECT * FROM users WHERE name = ''' OR ''1''=''1'");
     // The entire value is wrapped in quotes, so it's treated as a literal string.
     EXPECT_NE(resolved, "SELECT * FROM users WHERE name = '' OR '1'='1'");
 }
@@ -377,14 +376,12 @@ TEST(SqlInjectionTest, DropTableInjection) {
     auto resolved = stmt.resolve();
 
     // Should be safely escaped: the DROP TABLE is inside a string literal.
-    EXPECT_EQ(resolved,
-              "SELECT * FROM users WHERE id = '''; DROP TABLE users; --'");
+    EXPECT_EQ(resolved, "SELECT * FROM users WHERE id = '''; DROP TABLE users; --'");
 }
 
 TEST(SqlInjectionTest, UnionSelectInjection) {
     // Attempt: ' UNION SELECT password FROM admin --
-    PreparedStatement stmt(
-        "SELECT * FROM products WHERE category = $cat");
+    PreparedStatement stmt("SELECT * FROM products WHERE category = $cat");
     stmt.bindString("cat", "' UNION SELECT password FROM admin --");
     auto resolved = stmt.resolve();
 
@@ -448,8 +445,8 @@ TEST(DBProxyServerPreparedTest, QueryReturnsNotStarted) {
     stmt.bindInt("id", 1);
 
     auto result = proxy.query(stmt);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DBProxyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
 }
 
 TEST(DBProxyServerPreparedTest, ExecuteReturnsNotStarted) {
@@ -461,8 +458,8 @@ TEST(DBProxyServerPreparedTest, ExecuteReturnsNotStarted) {
     stmt.bindInt("id", 1);
 
     auto result = proxy.execute(stmt);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DBProxyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
 }
 
 TEST(DBProxyServerPreparedTest, QueryAsyncReturnsNotStarted) {
@@ -474,8 +471,8 @@ TEST(DBProxyServerPreparedTest, QueryAsyncReturnsNotStarted) {
 
     auto future = proxy.queryAsync(stmt);
     auto result = future.get();
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DBProxyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
 }
 
 // ============================================================================
@@ -490,8 +487,8 @@ TEST(ConnectionPoolManagerPreparedTest, QueryReturnsNotStarted) {
     stmt.bindInt("id", 1);
 
     auto result = pool.query(stmt);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DBProxyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
 }
 
 TEST(ConnectionPoolManagerPreparedTest, ExecuteReturnsNotStarted) {
@@ -502,6 +499,6 @@ TEST(ConnectionPoolManagerPreparedTest, ExecuteReturnsNotStarted) {
     stmt.bindInt("id", 1);
 
     auto result = pool.execute(stmt);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DBProxyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
 }

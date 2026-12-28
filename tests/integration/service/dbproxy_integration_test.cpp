@@ -10,16 +10,16 @@
 /// Set the environment variable to run full integration tests:
 ///   export CGS_TEST_DB_CONN="host=localhost dbname=cgs_test user=test password=test"
 
-#include <gtest/gtest.h>
+#include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_database.hpp"
+#include "cgs/service/dbproxy_server.hpp"
+#include "cgs/service/dbproxy_types.hpp"
 
 #include <chrono>
 #include <cstdlib>
 #include <string>
 
-#include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_database.hpp"
-#include "cgs/service/dbproxy_server.hpp"
-#include "cgs/service/dbproxy_types.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using namespace cgs::foundation;
@@ -34,7 +34,7 @@ std::string getTestDbConnection() {
     return env ? std::string(env) : std::string();
 }
 
-} // anonymous namespace
+}  // anonymous namespace
 
 // ===========================================================================
 // Integration Test Fixture
@@ -42,9 +42,7 @@ std::string getTestDbConnection() {
 
 class DBProxyIntegrationTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        connStr_ = getTestDbConnection();
-    }
+    void SetUp() override { connStr_ = getTestDbConnection(); }
 
     bool hasDatabase() const { return !connStr_.empty(); }
 
@@ -69,8 +67,9 @@ protected:
 
 TEST_F(DBProxyIntegrationTest, StartWithInvalidConnectionString) {
     DBProxyConfig config;
-    config.primary.connectionString = "host=invalid_host_that_does_not_exist "
-                                       "dbname=nonexistent";
+    config.primary.connectionString =
+        "host=invalid_host_that_does_not_exist "
+        "dbname=nonexistent";
     config.primary.minConnections = 1;
 
     DBProxyServer proxy(config);
@@ -79,7 +78,7 @@ TEST_F(DBProxyIntegrationTest, StartWithInvalidConnectionString) {
     // Behavior depends on whether the database backend is compiled:
     // - With PostgreSQL support: start() fails (connection error).
     // - Without PostgreSQL support (stub): start() succeeds but queries fail.
-    if (result.hasError()) {
+    if (result.is_err()) {
         EXPECT_FALSE(proxy.isRunning());
     } else {
         // Stub mode: start() succeeded but the proxy has no real connection.
@@ -95,8 +94,8 @@ TEST_F(DBProxyIntegrationTest, QueryBeforeStartFails) {
     DBProxyServer proxy(config);
 
     auto result = proxy.query("SELECT 1");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DBProxyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
 }
 
 TEST_F(DBProxyIntegrationTest, ExecuteBeforeStartFails) {
@@ -106,8 +105,8 @@ TEST_F(DBProxyIntegrationTest, ExecuteBeforeStartFails) {
     DBProxyServer proxy(config);
 
     auto result = proxy.execute("INSERT INTO test VALUES (1)");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::DBProxyNotStarted);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::DBProxyNotStarted);
 }
 
 TEST_F(DBProxyIntegrationTest, DoubleStartFails) {
@@ -119,11 +118,11 @@ TEST_F(DBProxyIntegrationTest, DoubleStartFails) {
     DBProxyServer proxy(config);
 
     auto r1 = proxy.start();
-    ASSERT_TRUE(r1.hasValue());
+    ASSERT_TRUE(r1.is_ok());
 
     auto r2 = proxy.start();
-    EXPECT_TRUE(r2.hasError());
-    EXPECT_EQ(r2.error().code(), ErrorCode::AlreadyExists);
+    EXPECT_TRUE(r2.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(r2.error()), ErrorCode::AlreadyExists);
 
     proxy.stop();
 }
@@ -141,9 +140,8 @@ TEST_F(DBProxyIntegrationTest, FullRoundTrip) {
     DBProxyServer proxy(config);
 
     auto startResult = proxy.start();
-    ASSERT_TRUE(startResult.hasValue())
-        << "Failed to start DBProxy: "
-        << std::string(startResult.error().message());
+    ASSERT_TRUE(startResult.is_ok())
+        << "Failed to start DBProxy: " << std::string(startResult.error().message);
 
     EXPECT_TRUE(proxy.isRunning());
 
@@ -154,26 +152,23 @@ TEST_F(DBProxyIntegrationTest, FullRoundTrip) {
         "  name VARCHAR(100) NOT NULL,"
         "  value INTEGER NOT NULL"
         ")");
-    ASSERT_TRUE(createResult.hasValue())
-        << "CREATE TABLE failed: "
-        << std::string(createResult.error().message());
+    ASSERT_TRUE(createResult.is_ok())
+        << "CREATE TABLE failed: " << std::string(createResult.error().message);
 
     // Insert test data.
     auto insertResult = proxy.execute(
         "INSERT INTO cgs_dbproxy_test (name, value) "
         "VALUES ('item_a', 100)");
-    ASSERT_TRUE(insertResult.hasValue());
+    ASSERT_TRUE(insertResult.is_ok());
 
     // Query (should hit DB, then cache).
-    auto q1 = proxy.query(
-        "SELECT name, value FROM cgs_dbproxy_test WHERE name = 'item_a'");
-    ASSERT_TRUE(q1.hasValue());
+    auto q1 = proxy.query("SELECT name, value FROM cgs_dbproxy_test WHERE name = 'item_a'");
+    ASSERT_TRUE(q1.is_ok());
     ASSERT_GE(q1.value().size(), 1u);
 
     // Second query should hit cache.
-    auto q2 = proxy.query(
-        "SELECT name, value FROM cgs_dbproxy_test WHERE name = 'item_a'");
-    ASSERT_TRUE(q2.hasValue());
+    auto q2 = proxy.query("SELECT name, value FROM cgs_dbproxy_test WHERE name = 'item_a'");
+    ASSERT_TRUE(q2.is_ok());
     EXPECT_EQ(q2.value().size(), q1.value().size());
 
     // Verify cache was used.
@@ -181,15 +176,14 @@ TEST_F(DBProxyIntegrationTest, FullRoundTrip) {
     EXPECT_GE(proxy.cacheSize(), 1u);
 
     // Execute a write → cache should be invalidated.
-    auto updateResult = proxy.execute(
-        "UPDATE cgs_dbproxy_test SET value = 200 WHERE name = 'item_a'");
-    ASSERT_TRUE(updateResult.hasValue());
+    auto updateResult =
+        proxy.execute("UPDATE cgs_dbproxy_test SET value = 200 WHERE name = 'item_a'");
+    ASSERT_TRUE(updateResult.is_ok());
 
     // The cache entry for cgs_dbproxy_test should have been invalidated.
     // Next query should go to DB again.
-    auto q3 = proxy.query(
-        "SELECT name, value FROM cgs_dbproxy_test WHERE name = 'item_a'");
-    ASSERT_TRUE(q3.hasValue());
+    auto q3 = proxy.query("SELECT name, value FROM cgs_dbproxy_test WHERE name = 'item_a'");
+    ASSERT_TRUE(q3.is_ok());
     ASSERT_GE(q3.value().size(), 1u);
 
     // Pool stats should show activity.
@@ -213,11 +207,11 @@ TEST_F(DBProxyIntegrationTest, QueryAsync) {
     DBProxyServer proxy(config);
 
     auto startResult = proxy.start();
-    ASSERT_TRUE(startResult.hasValue());
+    ASSERT_TRUE(startResult.is_ok());
 
     auto future = proxy.queryAsync("SELECT 1 AS one");
     auto result = future.get();
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_GE(result.value().size(), 1u);
 
     proxy.stop();
@@ -230,7 +224,7 @@ TEST_F(DBProxyIntegrationTest, CacheInvalidationOnWrite) {
 
     auto config = makeConfig();
     DBProxyServer proxy(config);
-    ASSERT_TRUE(proxy.start().hasValue());
+    ASSERT_TRUE(proxy.start().is_ok());
 
     // Setup.
     (void)proxy.execute(

@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include "cgs/service/auth_types.hpp"
 #include "cgs/service/password_hasher.hpp"
 #include "cgs/service/token_blacklist.hpp"
@@ -7,14 +5,15 @@
 
 #include <chrono>
 #include <future>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include <openssl/bio.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 
@@ -151,7 +150,7 @@ AuthConfig makeHs256Config() {
     config.jwtAlgorithm = JwtAlgorithm::HS256;
     return config;
 }
-} // namespace
+}  // namespace
 
 class TokenProviderTest : public ::testing::Test {
 protected:
@@ -175,7 +174,9 @@ TEST_F(TokenProviderTest, GenerateAccessToken) {
     // JWT has 3 parts separated by dots.
     int dotCount = 0;
     for (char c : token) {
-        if (c == '.') { ++dotCount; }
+        if (c == '.') {
+            ++dotCount;
+        }
     }
     EXPECT_EQ(dotCount, 2);
 }
@@ -185,7 +186,7 @@ TEST_F(TokenProviderTest, ValidateAccessToken) {
     auto token = provider.generateAccessToken(claims, std::chrono::seconds{900});
 
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto& decoded = result.value();
     EXPECT_EQ(decoded.subject, "user-123");
@@ -200,7 +201,7 @@ TEST_F(TokenProviderTest, GeneratedTokenContainsJti) {
     auto token = provider.generateAccessToken(claims, std::chrono::seconds{900});
 
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_FALSE(result.value().jti.empty());
     // jti is 16 random bytes = 32 hex chars.
     EXPECT_EQ(result.value().jti.size(), 32u);
@@ -210,10 +211,9 @@ TEST_F(TokenProviderTest, JtiIsUniquePerToken) {
     auto claims = makeTestClaims();
     std::set<std::string> jtis;
     for (int i = 0; i < 50; ++i) {
-        auto token =
-            provider.generateAccessToken(claims, std::chrono::seconds{900});
+        auto token = provider.generateAccessToken(claims, std::chrono::seconds{900});
         auto result = provider.validateAccessToken(token);
-        ASSERT_TRUE(result.hasValue());
+        ASSERT_TRUE(result.is_ok());
         jtis.insert(result.value().jti);
     }
     EXPECT_EQ(jtis.size(), 50u);
@@ -228,9 +228,8 @@ TEST_F(TokenProviderTest, ValidateExpiredToken) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::TokenExpired);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::TokenExpired);
 }
 
 TEST_F(TokenProviderTest, ValidateTamperedToken) {
@@ -242,25 +241,23 @@ TEST_F(TokenProviderTest, ValidateTamperedToken) {
     auto firstDot = tampered.find('.');
     auto secondDot = tampered.find('.', firstDot + 1);
     if (secondDot > firstDot + 2) {
-        tampered[firstDot + 1] =
-            (tampered[firstDot + 1] == 'A') ? 'B' : 'A';
+        tampered[firstDot + 1] = (tampered[firstDot + 1] == 'A') ? 'B' : 'A';
     }
 
     auto result = provider.validateAccessToken(tampered);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::InvalidToken);
 }
 
 TEST_F(TokenProviderTest, ValidateMalformedToken) {
     auto result = provider.validateAccessToken("not.a.valid.jwt.token");
-    ASSERT_TRUE(result.hasError());
+    ASSERT_TRUE(result.is_err());
 
     auto result2 = provider.validateAccessToken("no-dots-at-all");
-    ASSERT_TRUE(result2.hasError());
+    ASSERT_TRUE(result2.is_err());
 
     auto result3 = provider.validateAccessToken("only.one");
-    ASSERT_TRUE(result3.hasError());
+    ASSERT_TRUE(result3.is_err());
 }
 
 TEST_F(TokenProviderTest, ValidateWrongSigningKey) {
@@ -272,9 +269,8 @@ TEST_F(TokenProviderTest, ValidateWrongSigningKey) {
     otherConfig.signingKey = "different-signing-key-also-32-bytes!!";
     TokenProvider otherProvider(otherConfig);
     auto result = otherProvider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::InvalidToken);
 }
 
 TEST_F(TokenProviderTest, GenerateRefreshTokenIsRandom) {
@@ -298,21 +294,19 @@ TEST_F(TokenProviderTest, TokenClaimsTimestamps) {
     auto afterGen = std::chrono::system_clock::now();
 
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto& decoded = result.value();
 
     // iat should be approximately now.
-    auto iatDiff = std::chrono::duration_cast<std::chrono::seconds>(
-                       decoded.issuedAt - beforeGen)
-                       .count();
+    auto iatDiff =
+        std::chrono::duration_cast<std::chrono::seconds>(decoded.issuedAt - beforeGen).count();
     EXPECT_GE(iatDiff, -1);
     EXPECT_LE(iatDiff, 2);
 
     // exp should be approximately now + 300s.
-    auto expDiff = std::chrono::duration_cast<std::chrono::seconds>(
-                       decoded.expiresAt - afterGen)
-                       .count();
+    auto expDiff =
+        std::chrono::duration_cast<std::chrono::seconds>(decoded.expiresAt - afterGen).count();
     EXPECT_GE(expDiff, 298);
     EXPECT_LE(expDiff, 302);
 }
@@ -324,7 +318,7 @@ TEST_F(TokenProviderTest, EmptyRoles) {
 
     auto token = provider.generateAccessToken(claims, std::chrono::seconds{60});
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_TRUE(result.value().roles.empty());
 }
 
@@ -336,16 +330,15 @@ TEST_F(TokenProviderTest, SpecialCharactersInClaims) {
 
     auto token = provider.generateAccessToken(claims, std::chrono::seconds{60});
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().subject, "user with spaces");
     EXPECT_EQ(result.value().username, "user@domain.com");
 }
 
 TEST_F(TokenProviderTest, EmptyTokenString) {
     auto result = provider.validateAccessToken("");
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::InvalidToken);
 }
 
 // =============================================================================
@@ -358,8 +351,7 @@ namespace {
 std::string evpPkeyToPem(EVP_PKEY* pkey, bool isPrivate) {
     BIO* bio = BIO_new(BIO_s_mem());
     if (isPrivate) {
-        PEM_write_bio_PrivateKey(bio, pkey, nullptr, nullptr, 0, nullptr,
-                                 nullptr);
+        PEM_write_bio_PrivateKey(bio, pkey, nullptr, nullptr, 0, nullptr, nullptr);
     } else {
         PEM_write_bio_PUBKEY(bio, pkey);
     }
@@ -395,7 +387,7 @@ AuthConfig makeRs256Config() {
     return config;
 }
 
-} // namespace
+}  // namespace
 
 class Rs256TokenProviderTest : public ::testing::Test {
 protected:
@@ -418,7 +410,7 @@ TEST_F(Rs256TokenProviderTest, RS256SignAndVerify) {
     EXPECT_FALSE(token.empty());
 
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().subject, "user-rs256");
     EXPECT_EQ(result.value().username, "rsauser");
     ASSERT_EQ(result.value().roles.size(), 1u);
@@ -435,14 +427,12 @@ TEST_F(Rs256TokenProviderTest, RS256RejectsTamperedToken) {
     auto firstDot = tampered.find('.');
     auto secondDot = tampered.find('.', firstDot + 1);
     if (secondDot > firstDot + 2) {
-        tampered[firstDot + 1] =
-            (tampered[firstDot + 1] == 'A') ? 'B' : 'A';
+        tampered[firstDot + 1] = (tampered[firstDot + 1] == 'A') ? 'B' : 'A';
     }
 
     auto result = provider.validateAccessToken(tampered);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::InvalidToken);
 }
 
 TEST_F(Rs256TokenProviderTest, RS256RejectsHS256Token) {
@@ -451,8 +441,7 @@ TEST_F(Rs256TokenProviderTest, RS256RejectsHS256Token) {
     TokenProvider hs256Provider(hs256Config);
 
     auto claims = makeTestClaims();
-    auto hs256Token =
-        hs256Provider.generateAccessToken(claims, std::chrono::seconds{900});
+    auto hs256Token = hs256Provider.generateAccessToken(claims, std::chrono::seconds{900});
 
     // Create RS256-only verifier (no signing key set).
     auto& [priv, pub] = testRsaKeypair();
@@ -466,9 +455,8 @@ TEST_F(Rs256TokenProviderTest, RS256RejectsHS256Token) {
     // The HS256 token should fail RS256 verification because the header says
     // "HS256" and HMAC with empty key won't match.
     auto result = rs256Verifier.validateAccessToken(hs256Token);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::InvalidToken);
 }
 
 TEST_F(Rs256TokenProviderTest, RS256ExpiredToken) {
@@ -478,9 +466,8 @@ TEST_F(Rs256TokenProviderTest, RS256ExpiredToken) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::TokenExpired);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::TokenExpired);
 }
 
 // =============================================================================
@@ -515,13 +502,11 @@ TEST_F(TokenBlacklistTest, MultipleRevocations) {
 
 TEST_F(TokenBlacklistTest, AutoCleanup) {
     // Revoke a token that's already expired.
-    auto alreadyExpired =
-        std::chrono::system_clock::now() - std::chrono::seconds{1};
+    auto alreadyExpired = std::chrono::system_clock::now() - std::chrono::seconds{1};
     blacklist.revoke("expired-jti", alreadyExpired);
 
     // Revoke a token that's still valid.
-    auto futureExpiry =
-        std::chrono::system_clock::now() + std::chrono::seconds{300};
+    auto futureExpiry = std::chrono::system_clock::now() + std::chrono::seconds{300};
     blacklist.revoke("valid-jti", futureExpiry);
 
     EXPECT_EQ(blacklist.size(), 2u);
@@ -567,8 +552,7 @@ TEST_F(TokenBlacklistTest, ThreadSafety) {
         f.get();
     }
 
-    EXPECT_EQ(blacklist.size(),
-              static_cast<std::size_t>(kWriterCount * kOpsPerWriter));
+    EXPECT_EQ(blacklist.size(), static_cast<std::size_t>(kWriterCount * kOpsPerWriter));
 }
 
 // =============================================================================
@@ -590,7 +574,7 @@ TEST(TokenProviderBlacklistTest, BlacklistedTokenIsRejected) {
 
     // Decode to get jti.
     auto decoded = provider.validateAccessToken(token);
-    ASSERT_TRUE(decoded.hasValue());
+    ASSERT_TRUE(decoded.is_ok());
     auto jti = decoded.value().jti;
     EXPECT_FALSE(jti.empty());
 
@@ -599,9 +583,8 @@ TEST(TokenProviderBlacklistTest, BlacklistedTokenIsRejected) {
 
     // Validation should now fail.
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(),
-              cgs::foundation::ErrorCode::TokenRevoked);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), cgs::foundation::ErrorCode::TokenRevoked);
 }
 
 TEST(TokenProviderBlacklistTest, NonBlacklistedTokenPasses) {
@@ -618,7 +601,7 @@ TEST(TokenProviderBlacklistTest, NonBlacklistedTokenPasses) {
 
     // Don't revoke — should pass.
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().subject, "user-ok");
 }
 
@@ -635,7 +618,7 @@ TEST(TokenProviderBlacklistTest, BackwardCompatibleHS256) {
 
     auto token = provider.generateAccessToken(claims, std::chrono::seconds{60});
     auto result = provider.validateAccessToken(token);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().subject, "user-compat");
     EXPECT_EQ(result.value().username, "compatuser");
     EXPECT_FALSE(result.value().jti.empty());

@@ -65,7 +65,7 @@ using PlayerStateCollector = std::function<std::vector<PlayerSnapshot>()>;
 ///
 ///   // On recovery, load the latest
 ///   auto latest = snapshots.loadLatest();
-///   if (latest.hasValue()) {
+///   if (latest.is_ok()) {
 ///       restoreWorld(latest.value());
 ///   }
 /// @endcode

@@ -1,11 +1,12 @@
-#include <gtest/gtest.h>
+#include "cgs/foundation/container_adapter.hpp"
+
+#include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <cstdint>
 #include <string>
 
-#include "cgs/foundation/container_adapter.hpp"
-#include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::foundation;
 
@@ -17,13 +18,12 @@ struct PlayerV1 {
     int32_t level = 1;
 };
 
-CGS_SERIALIZABLE(PlayerV1, 1,
-    field("id", &PlayerV1::id),
-    field("name", &PlayerV1::name),
-    field("level", &PlayerV1::level)
-);
+CGS_SERIALIZABLE(PlayerV1,
+                 1,
+                 field("id", &PlayerV1::id),
+                 field("name", &PlayerV1::name),
+                 field("level", &PlayerV1::level));
 
-// Extended version with new fields for schema evolution tests.
 struct PlayerV2 {
     int32_t id = 0;
     std::string name;
@@ -32,15 +32,14 @@ struct PlayerV2 {
     bool active = true;
 };
 
-CGS_SERIALIZABLE(PlayerV2, 2,
-    field("id", &PlayerV2::id),
-    field("name", &PlayerV2::name),
-    field("level", &PlayerV2::level),
-    field("rating", &PlayerV2::rating),
-    field("active", &PlayerV2::active)
-);
+CGS_SERIALIZABLE(PlayerV2,
+                 2,
+                 field("id", &PlayerV2::id),
+                 field("name", &PlayerV2::name),
+                 field("level", &PlayerV2::level),
+                 field("rating", &PlayerV2::rating),
+                 field("active", &PlayerV2::active));
 
-// Struct exercising all supported primitive types.
 struct AllTypes {
     bool boolVal = false;
     int32_t int32Val = 0;
@@ -52,18 +51,17 @@ struct AllTypes {
     std::string stringVal;
 };
 
-CGS_SERIALIZABLE(AllTypes, 1,
-    field("boolVal", &AllTypes::boolVal),
-    field("int32Val", &AllTypes::int32Val),
-    field("int64Val", &AllTypes::int64Val),
-    field("uint32Val", &AllTypes::uint32Val),
-    field("uint64Val", &AllTypes::uint64Val),
-    field("floatVal", &AllTypes::floatVal),
-    field("doubleVal", &AllTypes::doubleVal),
-    field("stringVal", &AllTypes::stringVal)
-);
+CGS_SERIALIZABLE(AllTypes,
+                 1,
+                 field("boolVal", &AllTypes::boolVal),
+                 field("int32Val", &AllTypes::int32Val),
+                 field("int64Val", &AllTypes::int64Val),
+                 field("uint32Val", &AllTypes::uint32Val),
+                 field("uint64Val", &AllTypes::uint64Val),
+                 field("floatVal", &AllTypes::floatVal),
+                 field("doubleVal", &AllTypes::doubleVal),
+                 field("stringVal", &AllTypes::stringVal));
 
-// Empty struct (edge case).
 struct Empty {};
 CGS_SERIALIZABLE(Empty, 1);
 
@@ -77,14 +75,39 @@ TEST(SerializationErrorCodeTest, SubsystemLookup) {
     EXPECT_EQ(errorSubsystem(ErrorCode::InvalidJsonData), "Serialization");
 }
 
-TEST(SerializationErrorCodeTest, GameErrorSubsystem) {
-    GameError err(ErrorCode::InvalidBinaryData, "bad data");
-    EXPECT_EQ(err.subsystem(), "Serialization");
-    EXPECT_EQ(err.message(), "bad data");
+TEST(SerializationErrorCodeTest, ErrorInfoSubsystem) {
+    auto err = makeError(ErrorCode::InvalidBinaryData, "bad data");
+    EXPECT_EQ(err.module, "Serialization");
+    EXPECT_EQ(err.message, "bad data");
 }
 
 // ===========================================================================
-// Binary: roundtrip
+// Direct kcenon::container::value_container & container_schema integration
+// ===========================================================================
+
+TEST(ContainerIntegrationTest, ToContainerAndSchemaValidation) {
+    GameSerializer s;
+    PlayerV1 src{42, "Alice", 10};
+
+    auto vc = s.toContainer(src);
+    EXPECT_TRUE(vc.contains("__v"));
+    EXPECT_TRUE(vc.contains("id"));
+    EXPECT_TRUE(vc.contains("name"));
+    EXPECT_TRUE(vc.contains("level"));
+
+    auto schema = s.buildSchema<PlayerV1>();
+    auto validation = schema.validate_result(vc);
+    EXPECT_TRUE(validation.is_ok());
+
+    auto restored = s.fromContainer<PlayerV1>(vc);
+    ASSERT_TRUE(restored.is_ok());
+    EXPECT_EQ(restored.value().id, 42);
+    EXPECT_EQ(restored.value().name, "Alice");
+    EXPECT_EQ(restored.value().level, 10);
+}
+
+// ===========================================================================
+// Binary (MessagePack): roundtrip
 // ===========================================================================
 
 TEST(BinarySerializationTest, SimpleRoundtrip) {
@@ -94,7 +117,7 @@ TEST(BinarySerializationTest, SimpleRoundtrip) {
     EXPECT_FALSE(bin.empty());
 
     auto result = s.deserializeBinary<PlayerV1>(bin);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().id, 42);
     EXPECT_EQ(result.value().name, "Alice");
     EXPECT_EQ(result.value().level, 10);
@@ -114,7 +137,7 @@ TEST(BinarySerializationTest, AllTypesRoundtrip) {
 
     auto bin = s.serializeBinary(src);
     auto result = s.deserializeBinary<AllTypes>(bin);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     const auto& v = result.value();
     EXPECT_EQ(v.boolVal, true);
@@ -132,7 +155,7 @@ TEST(BinarySerializationTest, EmptyStruct) {
     Empty src;
     auto bin = s.serializeBinary(src);
     auto result = s.deserializeBinary<Empty>(bin);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 }
 
 TEST(BinarySerializationTest, EmptyString) {
@@ -140,19 +163,16 @@ TEST(BinarySerializationTest, EmptyString) {
     PlayerV1 src{1, "", 5};
     auto bin = s.serializeBinary(src);
     auto result = s.deserializeBinary<PlayerV1>(bin);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_TRUE(result.value().name.empty());
 }
 
-TEST(BinarySerializationTest, MagicBytesPresent) {
+TEST(BinarySerializationTest, UsesContainerMsgPackFormat) {
     GameSerializer s;
     PlayerV1 src{1, "x", 1};
     auto bin = s.serializeBinary(src);
-    ASSERT_GE(bin.size(), 4u);
-    EXPECT_EQ(bin[0], 'C');
-    EXPECT_EQ(bin[1], 'G');
-    EXPECT_EQ(bin[2], 'S');
-    EXPECT_EQ(bin[3], 'B');
+    EXPECT_EQ(kcenon::container::value_container::detect_format(bin),
+              kcenon::container::value_container::serialization_format::msgpack);
 }
 
 // ===========================================================================
@@ -160,30 +180,26 @@ TEST(BinarySerializationTest, MagicBytesPresent) {
 // ===========================================================================
 
 TEST(BinarySchemaTest, OlderDataNewerSchema) {
-    // Serialize as V1 (3 fields), deserialize as V2 (5 fields).
-    // New fields (rating, active) should keep their defaults.
     GameSerializer s;
     PlayerV1 v1{99, "Bob", 20};
     auto bin = s.serializeBinary(v1);
 
     auto result = s.deserializeBinary<PlayerV2>(bin);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().id, 99);
     EXPECT_EQ(result.value().name, "Bob");
     EXPECT_EQ(result.value().level, 20);
-    EXPECT_DOUBLE_EQ(result.value().rating, 0.0);  // default
-    EXPECT_TRUE(result.value().active);             // default
+    EXPECT_DOUBLE_EQ(result.value().rating, 0.0);
+    EXPECT_TRUE(result.value().active);
 }
 
 TEST(BinarySchemaTest, NewerDataOlderSchema) {
-    // Serialize as V2 (5 fields), deserialize as V1 (3 fields).
-    // Extra fields in the binary are simply not read.
     GameSerializer s;
     PlayerV2 v2{7, "Eve", 30, 4.5, false};
     auto bin = s.serializeBinary(v2);
 
     auto result = s.deserializeBinary<PlayerV1>(bin);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().id, 7);
     EXPECT_EQ(result.value().name, "Eve");
     EXPECT_EQ(result.value().level, 30);
@@ -197,27 +213,26 @@ TEST(BinaryErrorTest, EmptyData) {
     GameSerializer s;
     std::vector<uint8_t> empty;
     auto result = s.deserializeBinary<PlayerV1>(empty);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidBinaryData);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidBinaryData);
 }
 
-TEST(BinaryErrorTest, InvalidMagic) {
+TEST(BinaryErrorTest, InvalidPayload) {
     GameSerializer s;
-    std::vector<uint8_t> bad = {0xFF, 0xFF, 0xFF, 0xFF,
-                                 0x01, 0x00, 0x00, 0x00,
-                                 0x01, 0x00, 0x00, 0x00};
+    std::vector<uint8_t> bad = {0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00};
     auto result = s.deserializeBinary<PlayerV1>(bad);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidBinaryData);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidBinaryData);
 }
 
-TEST(BinaryErrorTest, TruncatedHeader) {
+TEST(BinaryErrorTest, TruncatedPayload) {
     GameSerializer s;
-    // Only magic, no version or field count.
-    std::vector<uint8_t> truncated = {'C', 'G', 'S', 'B'};
-    auto result = s.deserializeBinary<PlayerV1>(truncated);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidBinaryData);
+    PlayerV1 src{42, "Alice", 10};
+    auto bin = s.serializeBinary(src);
+    bin.resize(4);
+    auto result = s.deserializeBinary<PlayerV1>(bin);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidBinaryData);
 }
 
 // ===========================================================================
@@ -230,7 +245,7 @@ TEST(JsonSerializationTest, SimpleRoundtrip) {
     auto json = s.serializeJson(src);
 
     auto result = s.deserializeJson<PlayerV1>(json);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().id, 42);
     EXPECT_EQ(result.value().name, "Alice");
     EXPECT_EQ(result.value().level, 10);
@@ -250,7 +265,7 @@ TEST(JsonSerializationTest, AllTypesRoundtrip) {
 
     auto json = s.serializeJson(src);
     auto result = s.deserializeJson<AllTypes>(json);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     const auto& v = result.value();
     EXPECT_EQ(v.boolVal, true);
@@ -267,24 +282,24 @@ TEST(JsonSerializationTest, EmptyStruct) {
     GameSerializer s;
     Empty src;
     auto json = s.serializeJson(src);
-    EXPECT_TRUE(json.find("__v") != std::string::npos);
+    EXPECT_NE(json.find("\"__v\":1"), std::string::npos);
 
     auto result = s.deserializeJson<Empty>(json);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 }
 
 TEST(JsonSerializationTest, ContainsVersionField) {
     GameSerializer s;
     PlayerV1 src{1, "x", 1};
     auto json = s.serializeJson(src);
-    EXPECT_TRUE(json.find("\"__v\":1") != std::string::npos);
+    EXPECT_NE(json.find("\"__v\":1"), std::string::npos);
 }
 
 TEST(JsonSerializationTest, ContainsVersionFieldV2) {
     GameSerializer s;
     PlayerV2 src{};
     auto json = s.serializeJson(src);
-    EXPECT_TRUE(json.find("\"__v\":2") != std::string::npos);
+    EXPECT_NE(json.find("\"__v\":2"), std::string::npos);
 }
 
 // ===========================================================================
@@ -297,7 +312,7 @@ TEST(JsonEscapingTest, EscapedCharacters) {
     auto json = s.serializeJson(src);
 
     auto result = s.deserializeJson<PlayerV1>(json);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().name, "line1\nline2\ttab \"quoted\" \\back");
 }
 
@@ -306,7 +321,7 @@ TEST(JsonEscapingTest, EmptyString) {
     PlayerV1 src{1, "", 5};
     auto json = s.serializeJson(src);
     auto result = s.deserializeJson<PlayerV1>(json);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_TRUE(result.value().name.empty());
 }
 
@@ -315,26 +330,23 @@ TEST(JsonEscapingTest, EmptyString) {
 // ===========================================================================
 
 TEST(JsonSchemaTest, UnknownKeysSkipped) {
-    // JSON with extra keys not in the schema
     GameSerializer s;
-    std::string_view json =
-        R"({"__v":3,"id":1,"name":"x","level":5,"unknown_key":"val"})";
+    std::string_view json = R"({"__v":3,"id":1,"name":"x","level":5,"unknown_key":"val"})";
     auto result = s.deserializeJson<PlayerV1>(json);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().id, 1);
     EXPECT_EQ(result.value().name, "x");
     EXPECT_EQ(result.value().level, 5);
 }
 
 TEST(JsonSchemaTest, MissingKeysKeepDefaults) {
-    // JSON with only some fields
     GameSerializer s;
     std::string_view json = R"({"__v":1,"id":42})";
     auto result = s.deserializeJson<PlayerV1>(json);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().id, 42);
-    EXPECT_TRUE(result.value().name.empty());  // default
-    EXPECT_EQ(result.value().level, 1);        // default
+    EXPECT_TRUE(result.value().name.empty());
+    EXPECT_EQ(result.value().level, 1);
 }
 
 // ===========================================================================
@@ -344,29 +356,29 @@ TEST(JsonSchemaTest, MissingKeysKeepDefaults) {
 TEST(JsonErrorTest, EmptyString) {
     GameSerializer s;
     auto result = s.deserializeJson<PlayerV1>("");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidJsonData);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidJsonData);
 }
 
 TEST(JsonErrorTest, NotAnObject) {
     GameSerializer s;
     auto result = s.deserializeJson<PlayerV1>("[]");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidJsonData);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidJsonData);
 }
 
 TEST(JsonErrorTest, MalformedJsonMissingColon) {
     GameSerializer s;
     auto result = s.deserializeJson<PlayerV1>("{\"id\" 42}");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidJsonData);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidJsonData);
 }
 
 TEST(JsonErrorTest, PlainTextNotJson) {
     GameSerializer s;
     auto result = s.deserializeJson<PlayerV1>("not json at all");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidJsonData);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(errorCode(result.error()), ErrorCode::InvalidJsonData);
 }
 
 // ===========================================================================
@@ -402,19 +414,11 @@ TEST(GameSerializerConstructionTest, NonCopyable) {
     static_assert(!std::is_copy_assignable_v<GameSerializer>);
 }
 
-// ===========================================================================
-// Singleton
-// ===========================================================================
-
 TEST(GameSerializerSingletonTest, InstanceReturnsSameObject) {
     auto& a = GameSerializer::instance();
     auto& b = GameSerializer::instance();
     EXPECT_EQ(&a, &b);
 }
-
-// ===========================================================================
-// Aggregate header
-// ===========================================================================
 
 TEST(ContainerAdapterTest, AggregateHeaderIncludesAll) {
     GameSerializer s;

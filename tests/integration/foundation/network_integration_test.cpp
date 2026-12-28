@@ -4,23 +4,22 @@
 /// Validates the full pipeline: listen -> client connect -> framed message
 /// send/receive -> disconnect, for TCP, UDP, and WebSocket protocols.
 
-#include <gtest/gtest.h>
-
 #include "cgs/foundation/game_network_manager.hpp"
 #include "cgs/foundation/network_adapter.hpp"
 
-// kcenon client facades (used only in tests to simulate real clients)
-#include <kcenon/network/facade/tcp_facade.h>
-#include <kcenon/network/facade/udp_facade.h>
-#include <kcenon/network/facade/websocket_facade.h>
-#include <kcenon/network/interfaces/connection_observer.h>
-#include <kcenon/network/interfaces/i_protocol_client.h>
+#include <gtest/gtest.h>
 
+// kcenon client facades (used only in tests to simulate real clients)
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <kcenon/network/facade/tcp_facade.h>
+#include <kcenon/network/facade/udp_facade.h>
+#include <kcenon/network/facade/websocket_facade.h>
+#include <kcenon/network/interfaces/connection_observer.h>
+#include <kcenon/network/interfaces/i_protocol_client.h>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -59,9 +58,7 @@ constexpr auto kStartupDelay = std::chrono::milliseconds(200);
 // ---------------------------------------------------------------------------
 class TestClient {
 public:
-    TestClient()
-        : connected_(false)
-        , disconnected_(false) {}
+    TestClient() : connected_(false), disconnected_(false) {}
 
     ~TestClient() {
         if (client_) {
@@ -132,7 +129,8 @@ public:
 
     /// Send a NetworkMessage (serialized to wire format).
     bool sendMessage(const NetworkMessage& msg) {
-        if (!client_) return false;
+        if (!client_)
+            return false;
         auto data = msg.serialize();
         auto result = client_->send(std::move(data));
         return result.is_ok();
@@ -169,30 +167,30 @@ private:
     /// Attach the callback_adapter observer to the client.
     void attachObserver() {
         auto adapter = std::make_shared<interfaces::callback_adapter>();
-        adapter->on_connected([this]() {
-            connected_.store(true);
-            std::call_once(connectedOnce_, [this] {
-                connectedPromise_.set_value();
-            });
-        }).on_receive([this](std::span<const uint8_t> data) {
-            std::lock_guard<std::mutex> lock(recvMutex_);
-            receivedMessages_.emplace_back(data.begin(), data.end());
-            recvCV_.notify_one();
-        }).on_disconnected([this](std::optional<std::string_view> /*reason*/) {
-            disconnected_.store(true);
-            connected_.store(false);
-            std::call_once(disconnectedOnce_, [this] {
-                disconnectedPromise_.set_value();
-            });
-        }).on_error([](std::error_code /*ec*/) {
-        });
+        adapter
+            ->on_connected([this]() {
+                connected_.store(true);
+                std::call_once(connectedOnce_, [this] { connectedPromise_.set_value(); });
+            })
+            .on_receive([this](std::span<const uint8_t> data) {
+                std::lock_guard<std::mutex> lock(recvMutex_);
+                receivedMessages_.emplace_back(data.begin(), data.end());
+                recvCV_.notify_one();
+            })
+            .on_disconnected([this](std::optional<std::string_view> /*reason*/) {
+                disconnected_.store(true);
+                connected_.store(false);
+                std::call_once(disconnectedOnce_, [this] { disconnectedPromise_.set_value(); });
+            })
+            .on_error([](std::error_code /*ec*/) {});
 
         client_->set_observer(adapter);
     }
 
     /// Wait for the connected state via callback or is_connected() poll.
     bool awaitConnection(std::chrono::milliseconds timeout) {
-        if (!client_) return false;
+        if (!client_)
+            return false;
 
         // If the connection completed before the observer was attached,
         // the callback was missed. Fall back to is_connected().
@@ -231,7 +229,7 @@ NetworkMessage makeMessage(uint16_t opcode, const std::string& text) {
     return msg;
 }
 
-} // anonymous namespace
+}  // anonymous namespace
 
 // ===========================================================================
 // Test Fixture
@@ -239,9 +237,7 @@ NetworkMessage makeMessage(uint16_t opcode, const std::string& text) {
 
 class NetworkIntegrationTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        mgr_ = std::make_unique<GameNetworkManager>();
-    }
+    void SetUp() override { mgr_ = std::make_unique<GameNetworkManager>(); }
 
     void TearDown() override {
         if (mgr_) {
@@ -259,7 +255,8 @@ protected:
     /// Register a handler that converts ping to pong.
     void registerPingPongHandler() {
         mgr_->registerHandler(kPingOpcode, [this](SessionId sid, const NetworkMessage& msg) {
-            auto reply = makeMessage(kPongOpcode, std::string(msg.payload.begin(), msg.payload.end()));
+            auto reply =
+                makeMessage(kPongOpcode, std::string(msg.payload.begin(), msg.payload.end()));
             (void)mgr_->send(sid, reply);
         });
     }
@@ -275,8 +272,7 @@ TEST_F(NetworkIntegrationTest, TCPLoopback) {
     registerEchoHandler(kEchoOpcode);
 
     auto listenResult = mgr_->listen(kTCPPort, Protocol::TCP);
-    ASSERT_TRUE(listenResult.hasValue())
-        << "Failed to listen on TCP port " << kTCPPort;
+    ASSERT_TRUE(listenResult.is_ok()) << "Failed to listen on TCP port " << kTCPPort;
 
     std::this_thread::sleep_for(kStartupDelay);
 
@@ -300,8 +296,7 @@ TEST_F(NetworkIntegrationTest, UDPLoopback) {
     registerEchoHandler(kEchoOpcode);
 
     auto listenResult = mgr_->listen(kUDPPort, Protocol::UDP);
-    ASSERT_TRUE(listenResult.hasValue())
-        << "Failed to listen on UDP port " << kUDPPort;
+    ASSERT_TRUE(listenResult.is_ok()) << "Failed to listen on UDP port " << kUDPPort;
 
     std::this_thread::sleep_for(kStartupDelay);
 
@@ -325,8 +320,7 @@ TEST_F(NetworkIntegrationTest, WebSocketLoopback) {
     registerEchoHandler(kEchoOpcode);
 
     auto listenResult = mgr_->listen(kWSPort, Protocol::WebSocket);
-    ASSERT_TRUE(listenResult.hasValue())
-        << "Failed to listen on WebSocket port " << kWSPort;
+    ASSERT_TRUE(listenResult.is_ok()) << "Failed to listen on WebSocket port " << kWSPort;
 
     std::this_thread::sleep_for(kStartupDelay);
 
@@ -366,8 +360,7 @@ TEST_F(NetworkIntegrationTest, UDPSessionTracking) {
     registerEchoHandler(kEchoOpcode);
 
     auto listenResult = mgr_->listen(kUDPTrackPort, Protocol::UDP);
-    ASSERT_TRUE(listenResult.hasValue())
-        << "Failed to listen on UDP port " << kUDPTrackPort;
+    ASSERT_TRUE(listenResult.is_ok()) << "Failed to listen on UDP port " << kUDPTrackPort;
 
     std::this_thread::sleep_for(kStartupDelay);
 
@@ -382,9 +375,9 @@ TEST_F(NetworkIntegrationTest, UDPSessionTracking) {
     // Wait for server-side onConnected (fired on first datagram)
     {
         std::unique_lock lock(connMutex);
-        ASSERT_TRUE(connCV.wait_for(lock, kConnectTimeout,
-            [&] { return connectCount.load() >= 1; }))
-            << "UDP onConnected signal not received";
+        ASSERT_TRUE(connCV.wait_for(lock, kConnectTimeout, [&] {
+            return connectCount.load() >= 1;
+        })) << "UDP onConnected signal not received";
     }
     EXPECT_EQ(connectCount.load(), 1);
     EXPECT_EQ(mgr_->sessionCount(), 1u);
@@ -437,7 +430,7 @@ TEST_F(NetworkIntegrationTest, TCPMultiSession) {
     });
 
     auto listenResult = mgr_->listen(kBroadcastPort, Protocol::TCP);
-    ASSERT_TRUE(listenResult.hasValue());
+    ASSERT_TRUE(listenResult.is_ok());
 
     std::this_thread::sleep_for(kStartupDelay);
 
@@ -445,16 +438,15 @@ TEST_F(NetworkIntegrationTest, TCPMultiSession) {
     std::vector<std::unique_ptr<TestClient>> clients;
     for (int i = 0; i < kClientCount; ++i) {
         auto c = std::make_unique<TestClient>();
-        ASSERT_TRUE(c->connectTCP(kBroadcastPort))
-            << "Client " << i << " failed to connect";
+        ASSERT_TRUE(c->connectTCP(kBroadcastPort)) << "Client " << i << " failed to connect";
         clients.push_back(std::move(c));
     }
 
     // Wait for all connections
     {
         std::unique_lock lock(connMutex);
-        ASSERT_TRUE(connCV.wait_for(lock, kConnectTimeout,
-            [&] { return connectedCount.load() >= kClientCount; }))
+        ASSERT_TRUE(connCV.wait_for(
+            lock, kConnectTimeout, [&] { return connectedCount.load() >= kClientCount; }))
             << "Not all clients connected. Got " << connectedCount.load();
     }
 
@@ -466,8 +458,7 @@ TEST_F(NetworkIntegrationTest, TCPMultiSession) {
 
     for (std::size_t i = 0; i < static_cast<std::size_t>(kClientCount); ++i) {
         auto received = clients[i]->waitForMessage();
-        EXPECT_TRUE(received.has_value())
-            << "Client " << i << " did not receive broadcast";
+        EXPECT_TRUE(received.has_value()) << "Client " << i << " did not receive broadcast";
         if (received) {
             EXPECT_EQ(received->opcode, kEchoOpcode);
             EXPECT_EQ(received->payload, sent.payload);
@@ -507,7 +498,7 @@ TEST_F(NetworkIntegrationTest, TCPSessionLifecycle) {
     });
 
     auto listenResult = mgr_->listen(kLifecyclePort, Protocol::TCP);
-    ASSERT_TRUE(listenResult.hasValue());
+    ASSERT_TRUE(listenResult.is_ok());
 
     std::this_thread::sleep_for(kStartupDelay);
 
@@ -522,8 +513,8 @@ TEST_F(NetworkIntegrationTest, TCPSessionLifecycle) {
     // Verify: onConnected fired for all 3 sessions
     {
         std::unique_lock lock(connMutex);
-        ASSERT_TRUE(connCV.wait_for(lock, kConnectTimeout,
-            [&] { return connectCount.load() >= kClientCount; }))
+        ASSERT_TRUE(connCV.wait_for(
+            lock, kConnectTimeout, [&] { return connectCount.load() >= kClientCount; }))
             << "Not all connections detected. Got " << connectCount.load();
     }
     EXPECT_EQ(connectCount.load(), kClientCount);
@@ -542,9 +533,9 @@ TEST_F(NetworkIntegrationTest, TCPSessionLifecycle) {
 
     {
         std::unique_lock lock(dcMutex);
-        ASSERT_TRUE(dcCV.wait_for(lock, kConnectTimeout,
-            [&] { return disconnectCount.load() >= 1; }))
-            << "Disconnect signal not received";
+        ASSERT_TRUE(dcCV.wait_for(lock, kConnectTimeout, [&] {
+            return disconnectCount.load() >= 1;
+        })) << "Disconnect signal not received";
     }
 
     EXPECT_EQ(disconnectCount.load(), 1);
@@ -569,8 +560,8 @@ TEST_F(NetworkIntegrationTest, TCPSendToInvalidSession) {
     auto msg = makeMessage(kEchoOpcode, "should fail");
 
     auto result = mgr_->send(invalidSid, msg);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::SessionNotFound);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::SessionNotFound);
 }
 
 // ===========================================================================
@@ -595,7 +586,7 @@ TEST_F(NetworkIntegrationTest, TCPOpcodeDispatch) {
     });
 
     auto listenResult = mgr_->listen(kDispatchPort, Protocol::TCP);
-    ASSERT_TRUE(listenResult.hasValue());
+    ASSERT_TRUE(listenResult.is_ok());
 
     std::this_thread::sleep_for(kStartupDelay);
 
@@ -625,7 +616,7 @@ TEST_F(NetworkIntegrationTest, TCPPingPong) {
     registerPingPongHandler();
 
     auto listenResult = mgr_->listen(kPingPongPort, Protocol::TCP);
-    ASSERT_TRUE(listenResult.hasValue());
+    ASSERT_TRUE(listenResult.is_ok());
 
     std::this_thread::sleep_for(kStartupDelay);
 

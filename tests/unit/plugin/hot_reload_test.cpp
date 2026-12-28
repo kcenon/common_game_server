@@ -1,7 +1,11 @@
 /// @file hot_reload_test.cpp
 /// @brief Unit tests for FileWatcher, HotReloadManager, and IHotReloadable.
 
-#include <gtest/gtest.h>
+#include "cgs/plugin/file_watcher.hpp"
+#include "cgs/plugin/hot_reload_manager.hpp"
+#include "cgs/plugin/hot_reloadable.hpp"
+#include "cgs/plugin/iplugin.hpp"
+#include "cgs/plugin/plugin_manager.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -11,11 +15,7 @@
 #include <thread>
 #include <vector>
 
-#include "cgs/plugin/file_watcher.hpp"
-#include "cgs/plugin/hot_reload_manager.hpp"
-#include "cgs/plugin/hot_reloadable.hpp"
-#include "cgs/plugin/iplugin.hpp"
-#include "cgs/plugin/plugin_manager.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::plugin;
 namespace fs = std::filesystem;
@@ -56,7 +56,7 @@ private:
     fs::path path_;
 };
 
-} // anonymous namespace
+}  // anonymous namespace
 
 // ============================================================================
 // FileWatcher Tests
@@ -116,7 +116,7 @@ TEST_F(FileWatcherTest, PollWithNoChangesNoCallback) {
 
 TEST_F(FileWatcherTest, PollDetectsFileModification) {
     TempFile tmp("detect_change.txt");
-    watcher_.SetDebounceMs(0); // Disable debounce for test.
+    watcher_.SetDebounceMs(0);  // Disable debounce for test.
 
     fs::path changedPath;
     watcher_.SetCallback([&](const fs::path& p) { changedPath = p; });
@@ -177,9 +177,7 @@ TEST_F(FileWatcherTest, WatchMultipleFiles) {
     watcher_.SetDebounceMs(0);
 
     std::vector<std::string> changed;
-    watcher_.SetCallback([&](const fs::path& p) {
-        changed.push_back(p.filename().string());
-    });
+    watcher_.SetCallback([&](const fs::path& p) { changed.push_back(p.filename().string()); });
     watcher_.Watch(tmp1.Path());
     watcher_.Watch(tmp2.Path());
 
@@ -201,8 +199,7 @@ namespace {
 class ReloadablePlugin : public IPlugin, public IHotReloadable {
 public:
     explicit ReloadablePlugin(std::string name = "ReloadablePlugin")
-        : info_{std::move(name), "Test reloadable plugin",
-                {1, 0, 0}, {}, kPluginApiVersion} {}
+        : info_{std::move(name), "Test reloadable plugin", {1, 0, 0}, {}, kPluginApiVersion} {}
 
     const PluginInfo& GetInfo() const override { return info_; }
     bool OnLoad(PluginContext&) override { return true; }
@@ -212,24 +209,20 @@ public:
     void OnUnload() override {}
 
     // IHotReloadable
-    cgs::foundation::GameResult<std::vector<uint8_t>>
-    SerializeState() override {
+    cgs::foundation::GameResult<std::vector<uint8_t>> SerializeState() override {
         std::vector<uint8_t> data(sizeof(counter_));
         std::memcpy(data.data(), &counter_, sizeof(counter_));
-        return cgs::foundation::GameResult<std::vector<uint8_t>>::ok(
-            std::move(data));
+        return cgs::foundation::GameResult<std::vector<uint8_t>>::ok(std::move(data));
     }
 
-    cgs::foundation::GameResult<void>
-    DeserializeState(const uint8_t* data, std::size_t size) override {
+    cgs::foundation::GameResult<void> DeserializeState(const uint8_t* data,
+                                                       std::size_t size) override {
         if (size != sizeof(counter_)) {
-            return cgs::foundation::GameResult<void>::err(
-                cgs::foundation::GameError(
-                    cgs::foundation::ErrorCode::StateDeserializationFailed,
-                    "Invalid state size"));
+            return cgs::foundation::GameResult<void>::err(cgs::foundation::makeError(
+                cgs::foundation::ErrorCode::StateDeserializationFailed, "Invalid state size"));
         }
         std::memcpy(&counter_, data, sizeof(counter_));
-        return cgs::foundation::GameResult<void>::ok();
+        return cgs::foundation::GameResult<void>::ok(std::monostate{});
     }
 
     uint32_t GetStateVersion() const override { return stateVersion_; }
@@ -252,18 +245,18 @@ public:
     void OnUnload() override {}
 
 private:
-    PluginInfo info_{"NonReloadable", "Non-reloadable test plugin",
-                     {1, 0, 0}, {}, kPluginApiVersion};
+    PluginInfo info_{
+        "NonReloadable", "Non-reloadable test plugin", {1, 0, 0}, {}, kPluginApiVersion};
 };
 
-} // anonymous namespace
+}  // anonymous namespace
 
 TEST(HotReloadableTest, SerializeAndDeserializeRoundTrip) {
     ReloadablePlugin plugin;
     plugin.counter_ = 42;
 
     auto serResult = plugin.SerializeState();
-    ASSERT_TRUE(serResult.hasValue());
+    ASSERT_TRUE(serResult.is_ok());
     auto data = std::move(serResult).value();
     EXPECT_EQ(data.size(), sizeof(int));
 
@@ -271,7 +264,7 @@ TEST(HotReloadableTest, SerializeAndDeserializeRoundTrip) {
     EXPECT_EQ(plugin2.counter_, 0);
 
     auto desResult = plugin2.DeserializeState(data.data(), data.size());
-    ASSERT_TRUE(desResult.hasValue());
+    ASSERT_TRUE(desResult.is_ok());
     EXPECT_EQ(plugin2.counter_, 42);
 }
 
@@ -280,7 +273,7 @@ TEST(HotReloadableTest, DeserializeInvalidSizeFails) {
     std::vector<uint8_t> badData = {0x01};
 
     auto result = plugin.DeserializeState(badData.data(), badData.size());
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST(HotReloadableTest, DynamicCastDetectsReloadable) {
@@ -324,19 +317,18 @@ TEST_F(HotReloadManagerTest, WatchPluginBehavior) {
     auto result = hotReloadManager_.WatchPlugin("TestPlugin", tmp.Path());
 
 #ifdef CGS_HOT_RELOAD
-    ASSERT_TRUE(result.hasValue()) << result.error().message();
+    ASSERT_TRUE(result.is_ok()) << result.error().message;
     EXPECT_EQ(hotReloadManager_.WatchedPluginCount(), 1u);
 #else
     // When hot reload is disabled, WatchPlugin returns an error.
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
     EXPECT_EQ(hotReloadManager_.WatchedPluginCount(), 0u);
 #endif
 }
 
 TEST_F(HotReloadManagerTest, WatchPluginNonExistentFileFails) {
-    auto result = hotReloadManager_.WatchPlugin(
-        "TestPlugin", "/nonexistent/plugin.so");
-    EXPECT_TRUE(result.hasError());
+    auto result = hotReloadManager_.WatchPlugin("TestPlugin", "/nonexistent/plugin.so");
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST_F(HotReloadManagerTest, UnwatchPluginRemovesWatch) {
@@ -355,7 +347,7 @@ TEST_F(HotReloadManagerTest, PollWithNoChangesIsNoOp) {
 
 TEST_F(HotReloadManagerTest, ReloadPluginNotWatchedFails) {
     auto result = hotReloadManager_.ReloadPlugin("NonExistent");
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 }
 
 TEST_F(HotReloadManagerTest, SetDebounceMsDoesNotCrash) {

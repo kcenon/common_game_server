@@ -1,11 +1,12 @@
 /// @file party_manager_test.cpp
 /// @brief Unit tests for PartyManager (party lifecycle, member management).
 
-#include <gtest/gtest.h>
+#include "cgs/service/party_manager.hpp"
 
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/service/lobby_types.hpp"
-#include "cgs/service/party_manager.hpp"
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::ErrorCode;
@@ -29,7 +30,7 @@ protected:
 
 TEST_F(PartyManagerTest, CreatePartySucceeds) {
     auto result = pm_.createParty(1, "Alice", makeRating(1500));
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_GT(result.value(), 0u);
     EXPECT_EQ(pm_.partyCount(), 1u);
 }
@@ -37,13 +38,13 @@ TEST_F(PartyManagerTest, CreatePartySucceeds) {
 TEST_F(PartyManagerTest, CreatePartyPlayerAlreadyInParty) {
     (void)pm_.createParty(1, "Alice", makeRating(1500));
     auto result = pm_.createParty(1, "Alice", makeRating(1500));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PlayerAlreadyInParty);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PlayerAlreadyInParty);
 }
 
 TEST_F(PartyManagerTest, CreatePartyLeaderIsMember) {
     auto partyId = pm_.createParty(1, "Alice", makeRating(1500));
-    ASSERT_TRUE(partyId.hasValue());
+    ASSERT_TRUE(partyId.is_ok());
 
     auto party = pm_.getParty(partyId.value());
     ASSERT_TRUE(party.has_value());
@@ -56,7 +57,7 @@ TEST_F(PartyManagerTest, CreatePartyLeaderIsMember) {
 TEST_F(PartyManagerTest, DisbandPartySucceeds) {
     auto partyId = pm_.createParty(1, "Alice", makeRating(1500));
     auto result = pm_.disbandParty(partyId.value(), 1);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_EQ(pm_.partyCount(), 0u);
     EXPECT_FALSE(pm_.isInParty(1));
 }
@@ -66,14 +67,14 @@ TEST_F(PartyManagerTest, DisbandPartyNotLeaderFails) {
     (void)pm_.addMember(partyId.value(), 2, "Bob", makeRating(1500));
 
     auto result = pm_.disbandParty(partyId.value(), 2);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::NotPartyLeader);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::NotPartyLeader);
 }
 
 TEST_F(PartyManagerTest, DisbandPartyNotFoundFails) {
     auto result = pm_.disbandParty(999, 1);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyNotFound);
 }
 
 TEST_F(PartyManagerTest, DisbandClearsAllMemberMappings) {
@@ -94,7 +95,7 @@ TEST_F(PartyManagerTest, AddMemberSucceeds) {
     auto partyId = pm_.createParty(1, "Alice", makeRating(1500));
     auto result = pm_.addMember(partyId.value(), 2, "Bob", makeRating(1600));
 
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
 
     auto party = pm_.getParty(partyId.value());
     ASSERT_TRUE(party.has_value());
@@ -103,15 +104,15 @@ TEST_F(PartyManagerTest, AddMemberSucceeds) {
 
 TEST_F(PartyManagerTest, AddMemberPartyNotFound) {
     auto result = pm_.addMember(999, 2, "Bob", makeRating(1500));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyNotFound);
 }
 
 TEST_F(PartyManagerTest, AddMemberAlreadyInParty) {
     auto partyId = pm_.createParty(1, "Alice", makeRating(1500));
     auto result = pm_.addMember(partyId.value(), 1, "Alice", makeRating(1500));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PlayerAlreadyInParty);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PlayerAlreadyInParty);
 }
 
 TEST_F(PartyManagerTest, AddMemberAlreadyInDifferentParty) {
@@ -119,8 +120,8 @@ TEST_F(PartyManagerTest, AddMemberAlreadyInDifferentParty) {
     (void)pm_.createParty(2, "Bob", makeRating(1500));
 
     auto result = pm_.addMember(p1.value(), 2, "Bob", makeRating(1500));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PlayerAlreadyInParty);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PlayerAlreadyInParty);
 }
 
 TEST_F(PartyManagerTest, AddMemberPartyFull) {
@@ -129,8 +130,8 @@ TEST_F(PartyManagerTest, AddMemberPartyFull) {
     (void)pm.addMember(partyId.value(), 2, "Bob", makeRating(1500));
 
     auto result = pm.addMember(partyId.value(), 3, "Charlie", makeRating(1500));
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyFull);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyFull);
 }
 
 TEST_F(PartyManagerTest, RemoveMemberNonLeader) {
@@ -138,7 +139,7 @@ TEST_F(PartyManagerTest, RemoveMemberNonLeader) {
     (void)pm_.addMember(partyId.value(), 2, "Bob", makeRating(1500));
 
     auto result = pm_.removeMember(partyId.value(), 2);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
 
     auto party = pm_.getParty(partyId.value());
     ASSERT_TRUE(party.has_value());
@@ -151,7 +152,7 @@ TEST_F(PartyManagerTest, RemoveLeaderDisbandsParty) {
     (void)pm_.addMember(partyId.value(), 2, "Bob", makeRating(1500));
 
     auto result = pm_.removeMember(partyId.value(), 1);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
     EXPECT_EQ(pm_.partyCount(), 0u);
     EXPECT_FALSE(pm_.isInParty(1));
     EXPECT_FALSE(pm_.isInParty(2));
@@ -160,14 +161,14 @@ TEST_F(PartyManagerTest, RemoveLeaderDisbandsParty) {
 TEST_F(PartyManagerTest, RemoveMemberNotInParty) {
     auto partyId = pm_.createParty(1, "Alice", makeRating(1500));
     auto result = pm_.removeMember(partyId.value(), 99);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PlayerNotInParty);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PlayerNotInParty);
 }
 
 TEST_F(PartyManagerTest, RemoveMemberPartyNotFound) {
     auto result = pm_.removeMember(999, 1);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyNotFound);
 }
 
 // -- Promote leader -----------------------------------------------------------
@@ -177,7 +178,7 @@ TEST_F(PartyManagerTest, PromoteLeaderSucceeds) {
     (void)pm_.addMember(partyId.value(), 2, "Bob", makeRating(1500));
 
     auto result = pm_.promoteLeader(partyId.value(), 1, 2);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
 
     auto party = pm_.getParty(partyId.value());
     ASSERT_TRUE(party.has_value());
@@ -189,21 +190,21 @@ TEST_F(PartyManagerTest, PromoteLeaderNotCurrentLeader) {
     (void)pm_.addMember(partyId.value(), 2, "Bob", makeRating(1500));
 
     auto result = pm_.promoteLeader(partyId.value(), 2, 1);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::NotPartyLeader);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::NotPartyLeader);
 }
 
 TEST_F(PartyManagerTest, PromoteLeaderTargetNotInParty) {
     auto partyId = pm_.createParty(1, "Alice", makeRating(1500));
     auto result = pm_.promoteLeader(partyId.value(), 1, 99);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PlayerNotInParty);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PlayerNotInParty);
 }
 
 TEST_F(PartyManagerTest, PromoteLeaderPartyNotFound) {
     auto result = pm_.promoteLeader(999, 1, 2);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyNotFound);
 }
 
 // -- Queue integration --------------------------------------------------------
@@ -211,7 +212,7 @@ TEST_F(PartyManagerTest, PromoteLeaderPartyNotFound) {
 TEST_F(PartyManagerTest, SetInQueueSucceeds) {
     auto partyId = pm_.createParty(1, "Alice", makeRating(1500));
     auto result = pm_.setInQueue(partyId.value(), true);
-    EXPECT_TRUE(result.hasValue());
+    EXPECT_TRUE(result.is_ok());
 
     auto party = pm_.getParty(partyId.value());
     ASSERT_TRUE(party.has_value());
@@ -220,8 +221,8 @@ TEST_F(PartyManagerTest, SetInQueueSucceeds) {
 
 TEST_F(PartyManagerTest, SetInQueuePartyNotFound) {
     auto result = pm_.setInQueue(999, true);
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::PartyNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::PartyNotFound);
 }
 
 // -- Queries ------------------------------------------------------------------
@@ -259,7 +260,7 @@ TEST_F(PartyManagerTest, AveragePartyRating) {
 
     auto avg = pm_.averagePartyRating(partyId.value());
     ASSERT_TRUE(avg.has_value());
-    EXPECT_EQ(*avg, 1600); // (1500 + 1600 + 1700) / 3
+    EXPECT_EQ(*avg, 1600);  // (1500 + 1600 + 1700) / 3
 }
 
 TEST_F(PartyManagerTest, AveragePartyRatingSingleMember) {
@@ -279,8 +280,8 @@ TEST_F(PartyManagerTest, UniquePartyIds) {
     (void)pm_.disbandParty(p1.value(), 1);
     auto p2 = pm_.createParty(1, "Alice", makeRating(1500));
 
-    ASSERT_TRUE(p1.hasValue());
-    ASSERT_TRUE(p2.hasValue());
+    ASSERT_TRUE(p1.is_ok());
+    ASSERT_TRUE(p2.is_ok());
     EXPECT_NE(p1.value(), p2.value());
 }
 
@@ -303,12 +304,12 @@ TEST_F(PartyManagerTest, FillPartyToMaxSize) {
     auto partyId = pm.createParty(1, "P1", makeRating(1500));
 
     auto r2 = pm.addMember(partyId.value(), 2, "P2", makeRating(1500));
-    EXPECT_TRUE(r2.hasValue());
+    EXPECT_TRUE(r2.is_ok());
 
     auto r3 = pm.addMember(partyId.value(), 3, "P3", makeRating(1500));
-    EXPECT_TRUE(r3.hasValue());
+    EXPECT_TRUE(r3.is_ok());
 
     auto r4 = pm.addMember(partyId.value(), 4, "P4", makeRating(1500));
-    EXPECT_TRUE(r4.hasError());
-    EXPECT_EQ(r4.error().code(), ErrorCode::PartyFull);
+    EXPECT_TRUE(r4.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(r4.error()), ErrorCode::PartyFull);
 }

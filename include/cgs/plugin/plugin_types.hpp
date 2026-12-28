@@ -6,9 +6,8 @@
 /// @see SDS-MOD-020 (Plugin Interface Design)
 /// @see SDS-MOD-021 (Plugin Manager Design)
 
-#include "cgs/foundation/service_locator.hpp"
-
 #include <cstdint>
+#include <kcenon/common/di/service_container.h>
 #include <string>
 #include <vector>
 
@@ -48,21 +47,14 @@ struct PluginInfo {
 /// Runtime context passed to plugins during their Load phase.
 ///
 /// Provides access to foundation services (logger, config, etc.)
-/// via the ServiceLocator, and to the shared EventBus for
+/// via kcenon::common::di::IServiceContainer, and to the shared EventBus for
 /// inter-plugin communication.
 struct PluginContext {
-    cgs::foundation::ServiceLocator* services = nullptr;
+    kcenon::common::di::IServiceContainer* services = nullptr;
     EventBus* eventBus = nullptr;
 };
 
 /// Plugin lifecycle states.
-///
-/// State machine:
-///   Unloaded ──LoadPlugin()──→ Loaded ──InitializeAll()──→ Initialized ──→ Active
-///       ↑                                                                     │
-///       └────────────────── UnloadPlugin() / ShutdownAll() ───────────────────┘
-///                                          ↓ (on error)
-///                                        Error
 enum class PluginState : uint8_t {
     Unloaded,      ///< Not loaded; initial state.
     Loaded,        ///< Shared library opened, IPlugin created, OnLoad() succeeded.

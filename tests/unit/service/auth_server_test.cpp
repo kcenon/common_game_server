@@ -1,7 +1,6 @@
-#include <gtest/gtest.h>
+#include "cgs/service/auth_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/service/auth_server.hpp"
 #include "cgs/service/auth_types.hpp"
 #include "cgs/service/input_validator.hpp"
 #include "cgs/service/rate_limiter.hpp"
@@ -12,6 +11,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::ErrorCode;
@@ -34,8 +35,7 @@ protected:
         config.rateLimitMaxAttempts = 3;
         config.rateLimitWindow = std::chrono::seconds{60};
 
-        server_ = std::make_unique<AuthServer>(
-            std::move(config), userRepo_, tokenStore_);
+        server_ = std::make_unique<AuthServer>(std::move(config), userRepo_, tokenStore_);
     }
 
     static UserCredentials validCredentials() {
@@ -45,7 +45,7 @@ protected:
     /// Register and assert success (avoids nodiscard warnings in setup).
     void registerTestUser() {
         auto result = server_->registerUser(validCredentials());
-        ASSERT_TRUE(result.hasValue());
+        ASSERT_TRUE(result.is_ok());
     }
 
     std::shared_ptr<InMemoryUserRepository> userRepo_;
@@ -59,7 +59,7 @@ protected:
 
 TEST_F(AuthServerTest, RegisterUserSuccess) {
     auto result = server_->registerUser(validCredentials());
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto& user = result.value();
     EXPECT_EQ(user.username, "testuser");
@@ -72,7 +72,7 @@ TEST_F(AuthServerTest, RegisterUserSuccess) {
 
 TEST_F(AuthServerTest, RegisterAssignsDefaultRole) {
     auto result = server_->registerUser(validCredentials());
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     ASSERT_EQ(result.value().roles.size(), 1u);
     EXPECT_EQ(result.value().roles[0], "player");
 }
@@ -82,8 +82,8 @@ TEST_F(AuthServerTest, RegisterDuplicateUsername) {
 
     UserCredentials dup{"testuser", "other@example.com", "AnotherPass1!"};
     auto result = server_->registerUser(dup);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::UserAlreadyExists);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::UserAlreadyExists);
 }
 
 TEST_F(AuthServerTest, RegisterDuplicateEmail) {
@@ -91,48 +91,48 @@ TEST_F(AuthServerTest, RegisterDuplicateEmail) {
 
     UserCredentials dup{"otheruser", "test@example.com", "AnotherPass1!"};
     auto result = server_->registerUser(dup);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::UserAlreadyExists);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::UserAlreadyExists);
 }
 
 TEST_F(AuthServerTest, RegisterInvalidEmail) {
     UserCredentials cred{"user1", "not-an-email", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidEmail);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidEmail);
 }
 
 TEST_F(AuthServerTest, RegisterEmailMissingAt) {
     UserCredentials cred{"user1", "noemail.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidEmail);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidEmail);
 }
 
 TEST_F(AuthServerTest, RegisterEmailMissingDomain) {
     UserCredentials cred{"user1", "user@", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidEmail);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidEmail);
 }
 
 TEST_F(AuthServerTest, RegisterWeakPassword) {
     UserCredentials cred{"user1", "user@example.com", "short"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::WeakPassword);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::WeakPassword);
 }
 
 TEST_F(AuthServerTest, RegisterPasswordExactlyMinLength) {
     // Password exactly 8 chars with all required character classes.
     UserCredentials cred{"usermin", "user@example.com", "Abcd123!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 }
 
 TEST_F(AuthServerTest, PasswordNotStoredInPlaintext) {
     auto result = server_->registerUser(validCredentials());
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto& user = result.value();
     EXPECT_EQ(user.passwordHash.find("StrongPass1!"), std::string::npos);
@@ -147,7 +147,7 @@ TEST_F(AuthServerTest, LoginSuccess) {
     registerTestUser();
 
     auto result = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto& tokens = result.value();
     EXPECT_FALSE(tokens.accessToken.empty());
@@ -160,24 +160,23 @@ TEST_F(AuthServerTest, LoginWrongPassword) {
     registerTestUser();
 
     auto result = server_->login("testuser", "WrongPass!!", "127.0.0.1");
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidCredentials);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidCredentials);
 }
 
 TEST_F(AuthServerTest, LoginNonexistentUser) {
     auto result = server_->login("nobody", "Password1!", "127.0.0.1");
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidCredentials);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidCredentials);
 }
 
 TEST_F(AuthServerTest, LoginAccessTokenIsValidJwt) {
     registerTestUser();
     auto loginResult = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    ASSERT_TRUE(loginResult.is_ok());
 
-    auto validateResult =
-        server_->validateToken(loginResult.value().accessToken);
-    ASSERT_TRUE(validateResult.hasValue());
+    auto validateResult = server_->validateToken(loginResult.value().accessToken);
+    ASSERT_TRUE(validateResult.is_ok());
 
     auto& claims = validateResult.value();
     EXPECT_EQ(claims.username, "testuser");
@@ -189,8 +188,8 @@ TEST_F(AuthServerTest, LoginReturnsUniqueTokens) {
 
     auto r1 = server_->login("testuser", "StrongPass1!", "10.0.0.1");
     auto r2 = server_->login("testuser", "StrongPass1!", "10.0.0.2");
-    ASSERT_TRUE(r1.hasValue());
-    ASSERT_TRUE(r2.hasValue());
+    ASSERT_TRUE(r1.is_ok());
+    ASSERT_TRUE(r2.is_ok());
 
     EXPECT_NE(r1.value().refreshToken, r2.value().refreshToken);
 }
@@ -210,8 +209,8 @@ TEST_F(AuthServerTest, RateLimitAfterMaxAttempts) {
 
     // Fourth attempt should be rate-limited even with correct password.
     auto result = server_->login("testuser", "StrongPass1!", ip);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::RateLimitExceeded);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::RateLimitExceeded);
 }
 
 TEST_F(AuthServerTest, RateLimitPerIp) {
@@ -224,7 +223,7 @@ TEST_F(AuthServerTest, RateLimitPerIp) {
 
     // Different IP should still work.
     auto result = server_->login("testuser", "StrongPass1!", "192.168.1.2");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 }
 
 TEST_F(AuthServerTest, RateLimitResetsOnSuccess) {
@@ -237,7 +236,7 @@ TEST_F(AuthServerTest, RateLimitResetsOnSuccess) {
 
     // Successful login resets counter.
     auto success = server_->login("testuser", "StrongPass1!", ip);
-    ASSERT_TRUE(success.hasValue());
+    ASSERT_TRUE(success.is_ok());
 
     // Two more failed attempts should be allowed (counter was reset).
     (void)server_->login("testuser", "WrongPass!!", ip);
@@ -245,8 +244,8 @@ TEST_F(AuthServerTest, RateLimitResetsOnSuccess) {
 
     // Third failed attempt after reset should still be allowed (limit is 3).
     auto result = server_->login("testuser", "WrongPass!!", ip);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidCredentials);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidCredentials);
 }
 
 // =============================================================================
@@ -256,11 +255,10 @@ TEST_F(AuthServerTest, RateLimitResetsOnSuccess) {
 TEST_F(AuthServerTest, RefreshTokenSuccess) {
     registerTestUser();
     auto loginResult = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    ASSERT_TRUE(loginResult.is_ok());
 
-    auto refreshResult =
-        server_->refreshToken(loginResult.value().refreshToken);
-    ASSERT_TRUE(refreshResult.hasValue());
+    auto refreshResult = server_->refreshToken(loginResult.value().refreshToken);
+    ASSERT_TRUE(refreshResult.is_ok());
 
     auto& newTokens = refreshResult.value();
     EXPECT_FALSE(newTokens.accessToken.empty());
@@ -273,39 +271,37 @@ TEST_F(AuthServerTest, RefreshTokenSuccess) {
 TEST_F(AuthServerTest, RefreshTokenRotation) {
     registerTestUser();
     auto loginResult = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    ASSERT_TRUE(loginResult.is_ok());
 
     auto oldRefresh = loginResult.value().refreshToken;
 
     // Refresh once.
     auto refreshResult = server_->refreshToken(oldRefresh);
-    ASSERT_TRUE(refreshResult.hasValue());
+    ASSERT_TRUE(refreshResult.is_ok());
 
     // Old refresh token should now be revoked.
     auto reuse = server_->refreshToken(oldRefresh);
-    ASSERT_TRUE(reuse.hasError());
-    EXPECT_EQ(reuse.error().code(), ErrorCode::TokenRevoked);
+    ASSERT_TRUE(reuse.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(reuse.error()), ErrorCode::TokenRevoked);
 }
 
 TEST_F(AuthServerTest, RefreshInvalidToken) {
     auto result = server_->refreshToken("nonexistent-token");
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidToken);
 }
 
 TEST_F(AuthServerTest, RefreshNewAccessTokenIsValid) {
     registerTestUser();
     auto loginResult = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    ASSERT_TRUE(loginResult.is_ok());
 
-    auto refreshResult =
-        server_->refreshToken(loginResult.value().refreshToken);
-    ASSERT_TRUE(refreshResult.hasValue());
+    auto refreshResult = server_->refreshToken(loginResult.value().refreshToken);
+    ASSERT_TRUE(refreshResult.is_ok());
 
     // The new access token should be valid.
-    auto validateResult =
-        server_->validateToken(refreshResult.value().accessToken);
-    ASSERT_TRUE(validateResult.hasValue());
+    auto validateResult = server_->validateToken(refreshResult.value().accessToken);
+    ASSERT_TRUE(validateResult.is_ok());
     EXPECT_EQ(validateResult.value().username, "testuser");
 }
 
@@ -316,30 +312,29 @@ TEST_F(AuthServerTest, RefreshNewAccessTokenIsValid) {
 TEST_F(AuthServerTest, LogoutSuccess) {
     registerTestUser();
     auto loginResult = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    ASSERT_TRUE(loginResult.is_ok());
 
     auto logoutResult = server_->logout(loginResult.value().refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 }
 
 TEST_F(AuthServerTest, LogoutRevokesRefreshToken) {
     registerTestUser();
     auto loginResult = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    ASSERT_TRUE(loginResult.is_ok());
 
     (void)server_->logout(loginResult.value().refreshToken);
 
     // Cannot refresh with revoked token.
-    auto refreshResult =
-        server_->refreshToken(loginResult.value().refreshToken);
-    ASSERT_TRUE(refreshResult.hasError());
-    EXPECT_EQ(refreshResult.error().code(), ErrorCode::TokenRevoked);
+    auto refreshResult = server_->refreshToken(loginResult.value().refreshToken);
+    ASSERT_TRUE(refreshResult.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(refreshResult.error()), ErrorCode::TokenRevoked);
 }
 
 TEST_F(AuthServerTest, LogoutNonexistentToken) {
     auto result = server_->logout("nonexistent-token");
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidToken);
 }
 
 TEST_F(AuthServerTest, LogoutRevokesAllUserSessions) {
@@ -349,48 +344,48 @@ TEST_F(AuthServerTest, LogoutRevokesAllUserSessions) {
     auto session1 = server_->login("testuser", "StrongPass1!", "10.0.0.1");
     auto session2 = server_->login("testuser", "StrongPass1!", "10.0.0.2");
     auto session3 = server_->login("testuser", "StrongPass1!", "10.0.0.3");
-    ASSERT_TRUE(session1.hasValue());
-    ASSERT_TRUE(session2.hasValue());
-    ASSERT_TRUE(session3.hasValue());
+    ASSERT_TRUE(session1.is_ok());
+    ASSERT_TRUE(session2.is_ok());
+    ASSERT_TRUE(session3.is_ok());
 
     // Logout from session1 should revoke ALL sessions for this user.
     auto logoutResult = server_->logout(session1.value().refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 
     // All refresh tokens should be revoked.
     auto r1 = server_->refreshToken(session1.value().refreshToken);
     auto r2 = server_->refreshToken(session2.value().refreshToken);
     auto r3 = server_->refreshToken(session3.value().refreshToken);
-    EXPECT_TRUE(r1.hasError());
-    EXPECT_TRUE(r2.hasError());
-    EXPECT_TRUE(r3.hasError());
-    EXPECT_EQ(r1.error().code(), ErrorCode::TokenRevoked);
-    EXPECT_EQ(r2.error().code(), ErrorCode::TokenRevoked);
-    EXPECT_EQ(r3.error().code(), ErrorCode::TokenRevoked);
+    EXPECT_TRUE(r1.is_err());
+    EXPECT_TRUE(r2.is_err());
+    EXPECT_TRUE(r3.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(r1.error()), ErrorCode::TokenRevoked);
+    EXPECT_EQ(cgs::foundation::errorCode(r2.error()), ErrorCode::TokenRevoked);
+    EXPECT_EQ(cgs::foundation::errorCode(r3.error()), ErrorCode::TokenRevoked);
 }
 
 TEST_F(AuthServerTest, LogoutDoesNotAffectOtherUsers) {
     registerTestUser();
     UserCredentials alice{"alice", "alice@example.com", "AlicePass1!"};
     auto regAlice = server_->registerUser(alice);
-    ASSERT_TRUE(regAlice.hasValue());
+    ASSERT_TRUE(regAlice.is_ok());
 
     auto loginTest = server_->login("testuser", "StrongPass1!", "10.0.0.1");
     auto loginAlice = server_->login("alice", "AlicePass1!", "10.0.0.2");
-    ASSERT_TRUE(loginTest.hasValue());
-    ASSERT_TRUE(loginAlice.hasValue());
+    ASSERT_TRUE(loginTest.is_ok());
+    ASSERT_TRUE(loginAlice.is_ok());
 
     // Logout testuser — should NOT affect Alice.
     auto logoutResult = server_->logout(loginTest.value().refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 
     // testuser's token is revoked.
     auto r1 = server_->refreshToken(loginTest.value().refreshToken);
-    EXPECT_TRUE(r1.hasError());
+    EXPECT_TRUE(r1.is_err());
 
     // Alice's token is still valid.
     auto r2 = server_->refreshToken(loginAlice.value().refreshToken);
-    EXPECT_TRUE(r2.hasValue());
+    EXPECT_TRUE(r2.is_ok());
 }
 
 // =============================================================================
@@ -400,18 +395,18 @@ TEST_F(AuthServerTest, LogoutDoesNotAffectOtherUsers) {
 TEST_F(AuthServerTest, ValidateValidToken) {
     registerTestUser();
     auto loginResult = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    ASSERT_TRUE(loginResult.is_ok());
 
     auto result = server_->validateToken(loginResult.value().accessToken);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().username, "testuser");
     EXPECT_FALSE(result.value().roles.empty());
 }
 
 TEST_F(AuthServerTest, ValidateInvalidToken) {
     auto result = server_->validateToken("invalid.jwt.token");
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidToken);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidToken);
 }
 
 TEST_F(AuthServerTest, ValidateExpiredToken) {
@@ -424,17 +419,16 @@ TEST_F(AuthServerTest, ValidateExpiredToken) {
     AuthServer shortServer(std::move(shortConfig), shortRepo, shortStore);
 
     auto reg = shortServer.registerUser(validCredentials());
-    ASSERT_TRUE(reg.hasValue());
+    ASSERT_TRUE(reg.is_ok());
 
-    auto loginResult =
-        shortServer.login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(loginResult.hasValue());
+    auto loginResult = shortServer.login("testuser", "StrongPass1!", "127.0.0.1");
+    ASSERT_TRUE(loginResult.is_ok());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     auto result = shortServer.validateToken(loginResult.value().accessToken);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::TokenExpired);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::TokenExpired);
 }
 
 // =============================================================================
@@ -443,7 +437,7 @@ TEST_F(AuthServerTest, ValidateExpiredToken) {
 
 TEST_F(AuthServerTest, UserRepositoryFindByIdAfterRegister) {
     auto reg = server_->registerUser(validCredentials());
-    ASSERT_TRUE(reg.hasValue());
+    ASSERT_TRUE(reg.is_ok());
 
     auto found = userRepo_->findById(reg.value().id);
     ASSERT_TRUE(found.has_value());
@@ -483,8 +477,8 @@ TEST_F(AuthServerTest, TokenStoreRevokeAllForUser) {
     // Login multiple times to create multiple refresh tokens.
     auto r1 = server_->login("testuser", "StrongPass1!", "10.0.0.1");
     auto r2 = server_->login("testuser", "StrongPass1!", "10.0.0.2");
-    ASSERT_TRUE(r1.hasValue());
-    ASSERT_TRUE(r2.hasValue());
+    ASSERT_TRUE(r1.is_ok());
+    ASSERT_TRUE(r2.is_ok());
 
     // Get user ID.
     auto user = userRepo_->findByUsername("testuser");
@@ -544,37 +538,37 @@ TEST(RateLimiterTest, IndependentKeys) {
 TEST_F(AuthServerTest, FullAuthFlow) {
     // 1. Register.
     auto reg = server_->registerUser(validCredentials());
-    ASSERT_TRUE(reg.hasValue());
+    ASSERT_TRUE(reg.is_ok());
 
     // 2. Login.
     auto login = server_->login("testuser", "StrongPass1!", "127.0.0.1");
-    ASSERT_TRUE(login.hasValue());
+    ASSERT_TRUE(login.is_ok());
 
     // 3. Validate access token.
     auto validate = server_->validateToken(login.value().accessToken);
-    ASSERT_TRUE(validate.hasValue());
+    ASSERT_TRUE(validate.is_ok());
     EXPECT_EQ(validate.value().username, "testuser");
 
     // 4. Refresh token.
     auto refresh = server_->refreshToken(login.value().refreshToken);
-    ASSERT_TRUE(refresh.hasValue());
+    ASSERT_TRUE(refresh.is_ok());
 
     // 5. Validate new access token.
     auto validateNew = server_->validateToken(refresh.value().accessToken);
-    ASSERT_TRUE(validateNew.hasValue());
+    ASSERT_TRUE(validateNew.is_ok());
     EXPECT_EQ(validateNew.value().username, "testuser");
 
     // 6. Old refresh token should be revoked.
     auto reuseOld = server_->refreshToken(login.value().refreshToken);
-    ASSERT_TRUE(reuseOld.hasError());
+    ASSERT_TRUE(reuseOld.is_err());
 
     // 7. Logout.
     auto logoutResult = server_->logout(refresh.value().refreshToken);
-    ASSERT_TRUE(logoutResult.hasValue());
+    ASSERT_TRUE(logoutResult.is_ok());
 
     // 8. Cannot refresh after logout.
     auto afterLogout = server_->refreshToken(refresh.value().refreshToken);
-    ASSERT_TRUE(afterLogout.hasError());
+    ASSERT_TRUE(afterLogout.is_err());
 }
 
 // =============================================================================
@@ -588,26 +582,26 @@ TEST_F(AuthServerTest, MultipleUsersIsolation) {
 
     auto regAlice = server_->registerUser(alice);
     auto regBob = server_->registerUser(bob);
-    ASSERT_TRUE(regAlice.hasValue());
-    ASSERT_TRUE(regBob.hasValue());
+    ASSERT_TRUE(regAlice.is_ok());
+    ASSERT_TRUE(regBob.is_ok());
     EXPECT_NE(regAlice.value().id, regBob.value().id);
 
     // Login as Alice.
     auto loginAlice = server_->login("alice", "AlicePass1!", "10.0.0.1");
-    ASSERT_TRUE(loginAlice.hasValue());
+    ASSERT_TRUE(loginAlice.is_ok());
 
     // Login as Bob.
     auto loginBob = server_->login("bob", "BobPass123!", "10.0.0.2");
-    ASSERT_TRUE(loginBob.hasValue());
+    ASSERT_TRUE(loginBob.is_ok());
 
     // Validate Alice's token contains Alice's claims.
     auto claimsAlice = server_->validateToken(loginAlice.value().accessToken);
-    ASSERT_TRUE(claimsAlice.hasValue());
+    ASSERT_TRUE(claimsAlice.is_ok());
     EXPECT_EQ(claimsAlice.value().username, "alice");
 
     // Validate Bob's token contains Bob's claims.
     auto claimsBob = server_->validateToken(loginBob.value().accessToken);
-    ASSERT_TRUE(claimsBob.hasValue());
+    ASSERT_TRUE(claimsBob.is_ok());
     EXPECT_EQ(claimsBob.value().username, "bob");
 }
 
@@ -618,57 +612,57 @@ TEST_F(AuthServerTest, MultipleUsersIsolation) {
 TEST_F(AuthServerTest, RegisterInvalidUsernameTooShort) {
     UserCredentials cred{"ab", "u@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidUsername);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidUsername);
 }
 
 TEST_F(AuthServerTest, RegisterInvalidUsernameTooLong) {
     std::string longName(33, 'a');
     UserCredentials cred{longName, "u@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidUsername);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidUsername);
 }
 
 TEST_F(AuthServerTest, RegisterInvalidUsernameStartsWithDigit) {
     UserCredentials cred{"1user", "u@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidUsername);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidUsername);
 }
 
 TEST_F(AuthServerTest, RegisterInvalidUsernameSpecialChars) {
     UserCredentials cred{"user@name", "u@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidUsername);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidUsername);
 }
 
 TEST_F(AuthServerTest, RegisterInvalidUsernameConsecutiveSpecials) {
     UserCredentials cred{"user..name", "u@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidUsername);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidUsername);
 }
 
 TEST_F(AuthServerTest, RegisterReservedUsername) {
     UserCredentials cred{"admin", "u@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidUsername);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidUsername);
 }
 
 TEST_F(AuthServerTest, RegisterReservedUsernameCaseInsensitive) {
     UserCredentials cred{"Admin", "u@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::InvalidUsername);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::InvalidUsername);
 }
 
 TEST_F(AuthServerTest, RegisterValidUsernameWithSpecials) {
     UserCredentials cred{"user.name-ok", "ok@example.com", "StrongPass1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().username, "user.name-ok");
 }
 
@@ -679,47 +673,47 @@ TEST_F(AuthServerTest, RegisterValidUsernameWithSpecials) {
 TEST_F(AuthServerTest, RegisterPasswordMissingUppercase) {
     UserCredentials cred{"userx1", "x1@example.com", "lowercase1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::WeakPassword);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::WeakPassword);
 }
 
 TEST_F(AuthServerTest, RegisterPasswordMissingLowercase) {
     UserCredentials cred{"userx2", "x2@example.com", "UPPERCASE1!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::WeakPassword);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::WeakPassword);
 }
 
 TEST_F(AuthServerTest, RegisterPasswordMissingDigit) {
     UserCredentials cred{"userx3", "x3@example.com", "NoDigits!!"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::WeakPassword);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::WeakPassword);
 }
 
 TEST_F(AuthServerTest, RegisterPasswordMissingSpecial) {
     UserCredentials cred{"userx4", "x4@example.com", "NoSpecial1"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::WeakPassword);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::WeakPassword);
 }
 
 TEST_F(AuthServerTest, RegisterPasswordDigitsOnly) {
     UserCredentials cred{"userx5", "x5@example.com", "12345678"};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::WeakPassword);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::WeakPassword);
 }
 
 TEST_F(AuthServerTest, RegisterPasswordTooLong) {
     std::string longPw(129, 'A');
-    longPw[0] = 'a';   // lowercase
-    longPw[1] = '1';   // digit
-    longPw[2] = '!';   // special
+    longPw[0] = 'a';  // lowercase
+    longPw[1] = '1';  // digit
+    longPw[2] = '!';  // special
     UserCredentials cred{"userx6", "x6@example.com", longPw};
     auto result = server_->registerUser(cred);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::WeakPassword);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::WeakPassword);
 }
 
 // =============================================================================
@@ -778,7 +772,7 @@ TEST(InputValidatorTest, EmailDomainTrailingDot) {
 TEST(InputValidatorTest, EmailTooLong) {
     // 255 chars exceeds the 254 limit.
     std::string longEmail(244, 'a');
-    longEmail += "@example.com"; // total > 254
+    longEmail += "@example.com";  // total > 254
     EXPECT_FALSE(InputValidator::validateEmail(longEmail));
 }
 
@@ -787,36 +781,49 @@ TEST(InputValidatorTest, EmailTooLong) {
 TEST(InputValidatorTest, PasswordValid) {
     // Build at runtime to avoid GitGuardian Generic Password false positive.
     std::string pw(8, 'x');
-    pw[0] = 'A'; pw[1] = 'b'; pw[2] = 'c'; pw[3] = 'd';
-    pw[4] = '1'; pw[5] = '2'; pw[6] = '3'; pw[7] = '!';
+    pw[0] = 'A';
+    pw[1] = 'b';
+    pw[2] = 'c';
+    pw[3] = 'd';
+    pw[4] = '1';
+    pw[5] = '2';
+    pw[6] = '3';
+    pw[7] = '!';
     EXPECT_TRUE(InputValidator::validatePassword(pw, 8));
 }
 
 TEST(InputValidatorTest, PasswordTooShort) {
     std::string pw(4, 'x');
-    pw[0] = 'A'; pw[1] = 'b'; pw[2] = '1'; pw[3] = '!';
+    pw[0] = 'A';
+    pw[1] = 'b';
+    pw[2] = '1';
+    pw[3] = '!';
     EXPECT_FALSE(InputValidator::validatePassword(pw, 8));
 }
 
 TEST(InputValidatorTest, PasswordMaxLength) {
     // Exactly 128 chars should pass.
     std::string pw(128, 'a');
-    pw[0] = 'A'; pw[1] = '1'; pw[2] = '!';
+    pw[0] = 'A';
+    pw[1] = '1';
+    pw[2] = '!';
     EXPECT_TRUE(InputValidator::validatePassword(pw, 8));
 }
 
 TEST(InputValidatorTest, PasswordExceedsMaxLength) {
     std::string pw(129, 'a');
-    pw[0] = 'A'; pw[1] = '1'; pw[2] = '!';
+    pw[0] = 'A';
+    pw[1] = '1';
+    pw[2] = '!';
     EXPECT_FALSE(InputValidator::validatePassword(pw, 8));
 }
 
 TEST(InputValidatorTest, PasswordMissingClasses) {
     // Build passwords at runtime to avoid GitGuardian Generic Password false positives.
-    std::string lower(8, 'a');                                       // no upper/digit/special
-    std::string upper(8, 'A');                                       // no lower/digit/special
-    std::string digits(8, '1');                                      // no upper/lower/special
-    std::string specials = std::string("!@#$") + std::string("%^&*"); // no upper/lower/digit
+    std::string lower(8, 'a');                                         // no upper/digit/special
+    std::string upper(8, 'A');                                         // no lower/digit/special
+    std::string digits(8, '1');                                        // no upper/lower/special
+    std::string specials = std::string("!@#$") + std::string("%^&*");  // no upper/lower/digit
     EXPECT_FALSE(InputValidator::validatePassword(lower, 8));
     EXPECT_FALSE(InputValidator::validatePassword(upper, 8));
     EXPECT_FALSE(InputValidator::validatePassword(digits, 8));

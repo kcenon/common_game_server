@@ -5,7 +5,7 @@
 #include "cgs/service/lobby_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/service/elo_calculator.hpp"
 #include "cgs/service/matchmaking_queue.hpp"
 #include "cgs/service/party_manager.hpp"
@@ -15,8 +15,8 @@
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
 // -- Impl ---------------------------------------------------------------------
 
@@ -53,11 +53,11 @@ LobbyServer& LobbyServer::operator=(LobbyServer&&) noexcept = default;
 GameResult<void> LobbyServer::start() {
     if (impl_->running.load()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::LobbyAlreadyStarted, "lobby server is already running"));
+            makeError(ErrorCode::LobbyAlreadyStarted, "lobby server is already running"));
     }
 
     impl_->running.store(true);
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void LobbyServer::stop() {
@@ -76,7 +76,7 @@ GameResult<void> LobbyServer::enqueuePlayer(uint64_t playerId,
                                             Region region) {
     if (!impl_->running.load()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::LobbyNotStarted, "lobby server is not running"));
+            makeError(ErrorCode::LobbyNotStarted, "lobby server is not running"));
     }
 
     MatchmakingTicket ticket;
@@ -104,12 +104,12 @@ GameResult<PartyId> LobbyServer::createParty(uint64_t leaderId,
                                              PlayerRating leaderRating) {
     if (!impl_->running.load()) {
         return GameResult<PartyId>::err(
-            GameError(ErrorCode::LobbyNotStarted, "lobby server is not running"));
+            makeError(ErrorCode::LobbyNotStarted, "lobby server is not running"));
     }
 
     auto result = impl_->parties.createParty(leaderId, leaderName, leaderRating);
 
-    if (result.hasValue()) {
+    if (result.is_ok()) {
         impl_->partiesCreated.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -119,7 +119,7 @@ GameResult<PartyId> LobbyServer::createParty(uint64_t leaderId,
 GameResult<void> LobbyServer::disbandParty(PartyId partyId, uint64_t requesterId) {
     auto result = impl_->parties.disbandParty(partyId, requesterId);
 
-    if (result.hasValue()) {
+    if (result.is_ok()) {
         impl_->partiesDisbanded.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -156,18 +156,18 @@ std::optional<PartyId> LobbyServer::getPlayerParty(uint64_t playerId) const {
 GameResult<void> LobbyServer::enqueueParty(PartyId partyId) {
     if (!impl_->running.load()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::LobbyNotStarted, "lobby server is not running"));
+            makeError(ErrorCode::LobbyNotStarted, "lobby server is not running"));
     }
 
     auto party = impl_->parties.getParty(partyId);
     if (!party.has_value()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party not found"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party not found"));
     }
 
     // Calculate average rating for the party.
     auto avgRating = impl_->parties.averagePartyRating(partyId);
     if (!avgRating.has_value()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party has no members"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party has no members"));
     }
 
     // Enqueue each member with the party's average rating.
@@ -183,7 +183,7 @@ GameResult<void> LobbyServer::enqueueParty(PartyId partyId) {
         ticket.enqueuedAt = std::chrono::steady_clock::now();
 
         auto enqueueResult = impl_->queue.enqueue(std::move(ticket));
-        if (enqueueResult.hasError()) {
+        if (enqueueResult.is_err()) {
             // Rollback: remove already-enqueued members.
             for (const auto& m : party->members) {
                 if (m.playerId == member.playerId) {
@@ -198,13 +198,13 @@ GameResult<void> LobbyServer::enqueueParty(PartyId partyId) {
     // Mark party as in-queue.
     (void)impl_->parties.setInQueue(partyId, true);
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<void> LobbyServer::dequeueParty(PartyId partyId) {
     auto party = impl_->parties.getParty(partyId);
     if (!party.has_value()) {
-        return GameResult<void>::err(GameError(ErrorCode::PartyNotFound, "party not found"));
+        return GameResult<void>::err(makeError(ErrorCode::PartyNotFound, "party not found"));
     }
 
     for (const auto& member : party->members) {
@@ -213,7 +213,7 @@ GameResult<void> LobbyServer::dequeueParty(PartyId partyId) {
 
     (void)impl_->parties.setInQueue(partyId, false);
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // -- Match processing ---------------------------------------------------------

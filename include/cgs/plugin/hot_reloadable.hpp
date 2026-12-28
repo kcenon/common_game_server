@@ -46,7 +46,7 @@ struct PluginStateSnapshot {
 ///       GameResult<void> DeserializeState(
 ///           const uint8_t* data, std::size_t size) override {
 ///           // Restore state from bytes.
-///           return GameResult<void>::ok();
+///           return GameResult<void>::ok(std::monostate{});
 ///       }
 ///
 ///       uint32_t GetStateVersion() const override { return 1; }

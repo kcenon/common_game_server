@@ -25,8 +25,8 @@
 #endif
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
 namespace cgs::plugin {
 
@@ -79,7 +79,7 @@ PluginContext& PluginManager::GetContext() noexcept {
 GameResult<void> PluginManager::LoadPlugin(const std::filesystem::path& path) {
     if (!std::filesystem::exists(path)) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginLoadFailed, "Plugin file not found: " + path.string()));
+            makeError(ErrorCode::PluginLoadFailed, "Plugin file not found: " + path.string()));
     }
 
     // Open the shared library.
@@ -95,7 +95,7 @@ GameResult<void> PluginManager::LoadPlugin(const std::filesystem::path& path) {
 #else
         auto errorMsg = std::string(dlerror());
 #endif
-        return GameResult<void>::err(GameError(ErrorCode::PluginLoadFailed, std::move(errorMsg)));
+        return GameResult<void>::err(makeError(ErrorCode::PluginLoadFailed, std::move(errorMsg)));
     }
 
     // Look up the factory function.
@@ -110,7 +110,7 @@ GameResult<void> PluginManager::LoadPlugin(const std::filesystem::path& path) {
     if (createFn == nullptr) {
         closeLibrary(handle);
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginLoadFailed,
+            makeError(ErrorCode::PluginLoadFailed,
                       "Symbol 'CgsCreatePlugin' not found in: " + path.string()));
     }
 
@@ -118,7 +118,7 @@ GameResult<void> PluginManager::LoadPlugin(const std::filesystem::path& path) {
     std::unique_ptr<IPlugin> plugin(createFn());
     if (!plugin) {
         closeLibrary(handle);
-        return GameResult<void>::err(GameError(
+        return GameResult<void>::err(makeError(
             ErrorCode::PluginLoadFailed, "CgsCreatePlugin returned null for: " + path.string()));
     }
 
@@ -131,15 +131,15 @@ GameResult<void> PluginManager::RegisterStaticPlugins() {
     for (const auto& entry : StaticPluginRegistry()) {
         auto plugin = entry.factory();
         if (!plugin) {
-            return GameResult<void>::err(GameError(
+            return GameResult<void>::err(makeError(
                 ErrorCode::PluginLoadFailed, "Static plugin factory returned null: " + entry.name));
         }
         auto result = loadPluginInstance(std::move(plugin), nullptr);
-        if (result.hasError()) {
+        if (result.is_err()) {
             return result;
         }
     }
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ── Lifecycle: Init ─────────────────────────────────────────────────────
@@ -148,13 +148,13 @@ GameResult<void> PluginManager::InitPlugin(std::string_view name) {
     auto it = plugins_.find(std::string(name));
     if (it == plugins_.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
+            makeError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
     }
 
     auto& entry = it->second;
     if (entry.state != PluginState::Loaded) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginInvalidState,
+            makeError(ErrorCode::PluginInvalidState,
                       "Plugin '" + std::string(name) + "' is not in Loaded state (current: " +
                           std::to_string(static_cast<int>(entry.state)) + ")"));
     }
@@ -162,18 +162,18 @@ GameResult<void> PluginManager::InitPlugin(std::string_view name) {
     if (!entry.plugin->OnInit()) {
         entry.state = PluginState::Error;
         eventBus_.Publish(PluginErrorEvent{std::string(name), "OnInit() failed"});
-        return GameResult<void>::err(GameError(ErrorCode::PluginInitFailed,
+        return GameResult<void>::err(makeError(ErrorCode::PluginInitFailed,
                                                "OnInit() failed for plugin: " + std::string(name)));
     }
 
     entry.state = PluginState::Initialized;
     eventBus_.Publish(PluginInitializedEvent{std::string(name)});
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<void> PluginManager::InitializeAll() {
     auto orderResult = resolveDependencies();
-    if (orderResult.hasError()) {
+    if (orderResult.is_err()) {
         return GameResult<void>::err(orderResult.error());
     }
 
@@ -185,12 +185,12 @@ GameResult<void> PluginManager::InitializeAll() {
             continue;
         }
         auto result = InitPlugin(name);
-        if (result.hasError()) {
+        if (result.is_err()) {
             return result;
         }
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ── Lifecycle: Activate ─────────────────────────────────────────────────
@@ -199,19 +199,19 @@ GameResult<void> PluginManager::ActivatePlugin(std::string_view name) {
     auto it = plugins_.find(std::string(name));
     if (it == plugins_.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
+            makeError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
     }
 
     auto& entry = it->second;
     if (entry.state != PluginState::Initialized) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginInvalidState,
+            makeError(ErrorCode::PluginInvalidState,
                       "Plugin '" + std::string(name) + "' is not in Initialized state"));
     }
 
     entry.state = PluginState::Active;
     eventBus_.Publish(PluginActivatedEvent{std::string(name)});
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<void> PluginManager::ActivateAll() {
@@ -223,11 +223,11 @@ GameResult<void> PluginManager::ActivateAll() {
             continue;
         }
         auto result = ActivatePlugin(name);
-        if (result.hasError()) {
+        if (result.is_err()) {
             return result;
         }
     }
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ── Lifecycle: Update ───────────────────────────────────────────────────
@@ -249,13 +249,13 @@ GameResult<void> PluginManager::ShutdownPlugin(std::string_view name) {
     auto it = plugins_.find(std::string(name));
     if (it == plugins_.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
+            makeError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
     }
 
     auto& entry = it->second;
     if (entry.state != PluginState::Active && entry.state != PluginState::Initialized) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginInvalidState,
+            makeError(ErrorCode::PluginInvalidState,
                       "Plugin '" + std::string(name) + "' is not in Active or Initialized state"));
     }
 
@@ -263,7 +263,7 @@ GameResult<void> PluginManager::ShutdownPlugin(std::string_view name) {
     entry.state = PluginState::ShuttingDown;
     entry.plugin->OnShutdown();
     entry.state = PluginState::Loaded;
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void PluginManager::ShutdownAll() {
@@ -289,14 +289,14 @@ GameResult<void> PluginManager::UnloadPlugin(std::string_view name) {
     auto it = plugins_.find(std::string(name));
     if (it == plugins_.end()) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
+            makeError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
     }
 
     auto& entry = it->second;
     if (entry.state != PluginState::Loaded && entry.state != PluginState::Unloaded &&
         entry.state != PluginState::Error) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginInvalidState,
+            makeError(ErrorCode::PluginInvalidState,
                       "Plugin '" + std::string(name) + "' must be shut down before unloading"));
     }
 
@@ -316,7 +316,7 @@ GameResult<void> PluginManager::UnloadPlugin(std::string_view name) {
         loadOrder_.erase(orderIt);
     }
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void PluginManager::UnloadAll() {
@@ -353,7 +353,7 @@ GameResult<PluginState> PluginManager::GetPluginState(std::string_view name) con
     auto it = plugins_.find(std::string(name));
     if (it == plugins_.end()) {
         return GameResult<PluginState>::err(
-            GameError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
+            makeError(ErrorCode::PluginNotFound, "Plugin not found: " + std::string(name)));
     }
     return GameResult<PluginState>::ok(it->second.state);
 }
@@ -387,7 +387,7 @@ GameResult<void> PluginManager::loadPluginInstance(std::unique_ptr<IPlugin> plug
             closeLibrary(libraryHandle);
         }
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginAlreadyLoaded, "Plugin already loaded: " + info.name));
+            makeError(ErrorCode::PluginAlreadyLoaded, "Plugin already loaded: " + info.name));
     }
 
     // Verify API version compatibility (major must match).
@@ -395,7 +395,7 @@ GameResult<void> PluginManager::loadPluginInstance(std::unique_ptr<IPlugin> plug
         if (libraryHandle != nullptr) {
             closeLibrary(libraryHandle);
         }
-        return GameResult<void>::err(GameError(
+        return GameResult<void>::err(makeError(
             ErrorCode::PluginVersionMismatch,
             "API version mismatch for '" + info.name + "': expected " +
                 std::to_string(kPluginApiVersion) + ", got " + std::to_string(info.apiVersion)));
@@ -407,7 +407,7 @@ GameResult<void> PluginManager::loadPluginInstance(std::unique_ptr<IPlugin> plug
             closeLibrary(libraryHandle);
         }
         return GameResult<void>::err(
-            GameError(ErrorCode::PluginLoadFailed, "OnLoad() failed for plugin: " + info.name));
+            makeError(ErrorCode::PluginLoadFailed, "OnLoad() failed for plugin: " + info.name));
     }
 
     PluginEntry entry;
@@ -422,7 +422,7 @@ GameResult<void> PluginManager::loadPluginInstance(std::unique_ptr<IPlugin> plug
 
     eventBus_.Publish(PluginLoadedEvent{pluginName, pluginVersion});
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<std::vector<std::string>> PluginManager::resolveDependencies() const {
@@ -447,7 +447,7 @@ GameResult<std::vector<std::string>> PluginManager::resolveDependencies() const 
             msg += "]";
         }
         return GameResult<std::vector<std::string>>::err(
-            GameError(ErrorCode::DependencyError, std::move(msg)));
+            makeError(ErrorCode::DependencyError, std::move(msg)));
     }
 
     return GameResult<std::vector<std::string>>::ok(std::move(report.loadOrder));
@@ -473,7 +473,7 @@ PluginManager::DependencyReport PluginManager::ValidateDependencies() const {
         for (const auto& dep : entry.plugin->GetInfo().dependencies) {
             auto specResult = DependencySpec::Parse(dep);
             std::string depName;
-            if (specResult.hasValue()) {
+            if (specResult.is_ok()) {
                 depName = specResult.value().name;
             } else {
                 auto opPos = dep.find_first_of("><=~");
@@ -549,7 +549,7 @@ void PluginManager::validateVersionConstraints(DependencyReport& report) const {
     for (const auto& [name, entry] : plugins_) {
         for (const auto& dep : entry.plugin->GetInfo().dependencies) {
             auto specResult = DependencySpec::Parse(dep);
-            if (specResult.hasError()) {
+            if (specResult.is_err()) {
                 // Fallback: extract plain name.
                 continue;
             }

@@ -5,7 +5,7 @@
 
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/game_database.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -16,8 +16,8 @@ namespace cgs::service {
 using cgs::foundation::DatabaseConfig;
 using cgs::foundation::ErrorCode;
 using cgs::foundation::GameDatabase;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 using cgs::foundation::PreparedStatement;
 using cgs::foundation::QueryResult;
 
@@ -97,16 +97,16 @@ GameResult<void> ConnectionPoolManager::start() {
 
     if (impl_->started) {
         return GameResult<void>::err(
-            GameError(ErrorCode::AlreadyExists, "pool manager already started"));
+            makeError(ErrorCode::AlreadyExists, "pool manager already started"));
     }
 
     // Connect primary.
     auto primaryCfg = toFoundationConfig(impl_->config.primary);
     auto primaryResult = impl_->primaryDb.connect(primaryCfg);
-    if (primaryResult.hasError()) {
-        return GameResult<void>::err(GameError(ErrorCode::PrimaryUnavailable,
+    if (primaryResult.is_err()) {
+        return GameResult<void>::err(makeError(ErrorCode::PrimaryUnavailable,
                                                std::string("failed to connect primary: ") +
-                                                   std::string(primaryResult.error().message())));
+                                                   std::string(primaryResult.error().message)));
     }
 
     // Connect replicas (failures are non-fatal).
@@ -119,7 +119,7 @@ GameResult<void> ConnectionPoolManager::start() {
     }
 
     impl_->started = true;
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 // ── stop() ──────────────────────────────────────────────────────────────────
@@ -146,14 +146,14 @@ bool ConnectionPoolManager::isConnected() const noexcept {
 GameResult<QueryResult> ConnectionPoolManager::query(std::string_view sql) {
     if (!impl_->started) {
         return GameResult<QueryResult>::err(
-            GameError(ErrorCode::DBProxyNotStarted, "connection pool manager not started"));
+            makeError(ErrorCode::DBProxyNotStarted, "connection pool manager not started"));
     }
 
     // Try a replica first.
     auto* replica = impl_->selectReplica();
     if (replica) {
         auto result = replica->query(sql);
-        if (result.hasValue()) {
+        if (result.is_ok()) {
             return result;
         }
         // Fall through to primary on replica failure.
@@ -168,7 +168,7 @@ GameResult<QueryResult> ConnectionPoolManager::query(std::string_view sql) {
 GameResult<uint64_t> ConnectionPoolManager::execute(std::string_view sql) {
     if (!impl_->started) {
         return GameResult<uint64_t>::err(
-            GameError(ErrorCode::DBProxyNotStarted, "connection pool manager not started"));
+            makeError(ErrorCode::DBProxyNotStarted, "connection pool manager not started"));
     }
 
     return impl_->primaryDb.execute(sql);

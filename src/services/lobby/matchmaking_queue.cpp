@@ -4,7 +4,7 @@
 #include "cgs/service/matchmaking_queue.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 #include "cgs/service/elo_calculator.hpp"
 
 #include <algorithm>
@@ -18,20 +18,20 @@ cgs::foundation::GameResult<void> MatchmakingQueue::enqueue(MatchmakingTicket ti
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (tickets_.size() >= static_cast<std::size_t>(config_.maxQueueSize)) {
-        return cgs::Result<void, cgs::foundation::GameError>::err(cgs::foundation::GameError(
+        return cgs::foundation::GameResult<void>::err(cgs::foundation::makeError(
             cgs::foundation::ErrorCode::QueueFull, "Matchmaking queue is full"));
     }
 
     if (playerIndex_.count(ticket.playerId) > 0) {
-        return cgs::Result<void, cgs::foundation::GameError>::err(
-            cgs::foundation::GameError(cgs::foundation::ErrorCode::AlreadyInQueue,
+        return cgs::foundation::GameResult<void>::err(
+            cgs::foundation::makeError(cgs::foundation::ErrorCode::AlreadyInQueue,
                                        "Player is already in the matchmaking queue"));
     }
 
     playerIndex_[ticket.playerId] = tickets_.size();
     tickets_.push_back(std::move(ticket));
 
-    return cgs::Result<void, cgs::foundation::GameError>::ok();
+    return cgs::foundation::GameResult<void>::ok(std::monostate{});
 }
 
 bool MatchmakingQueue::dequeue(uint64_t playerId) {

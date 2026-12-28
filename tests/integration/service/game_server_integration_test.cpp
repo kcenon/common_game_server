@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include "cgs/ecs/entity.hpp"
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/types.hpp"
@@ -8,6 +6,8 @@
 #include <chrono>
 #include <cstdint>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::ErrorCode;
@@ -44,15 +44,14 @@ TEST_F(GameServerIntegrationTest, MultiPlayerWorldSimulation) {
     // Create two map instances.
     auto inst1 = server_->createInstance(1, 50);
     auto inst2 = server_->createInstance(2, 50);
-    ASSERT_TRUE(inst1.hasValue());
-    ASSERT_TRUE(inst2.hasValue());
+    ASSERT_TRUE(inst1.is_ok());
+    ASSERT_TRUE(inst2.is_ok());
 
     // Add players split across two instances.
     for (int i = 1; i <= kPlayers; ++i) {
         uint32_t target = (i <= kPlayers / 2) ? inst1.value() : inst2.value();
         auto result = server_->addPlayer(pid(static_cast<uint64_t>(i)), target);
-        ASSERT_TRUE(result.hasValue())
-            << "Failed to add player " << i;
+        ASSERT_TRUE(result.is_ok()) << "Failed to add player " << i;
     }
 
     auto s1 = server_->stats();
@@ -62,23 +61,19 @@ TEST_F(GameServerIntegrationTest, MultiPlayerWorldSimulation) {
     // Run simulation ticks.
     for (int t = 0; t < kTicks; ++t) {
         auto result = server_->tick();
-        ASSERT_TRUE(result.hasValue())
-            << "Tick " << t << " failed";
+        ASSERT_TRUE(result.is_ok()) << "Tick " << t << " failed";
     }
 
     // All players should still exist.
     for (int i = 1; i <= kPlayers; ++i) {
-        auto session = server_->getPlayerSession(
-            pid(static_cast<uint64_t>(i)));
-        EXPECT_TRUE(session.has_value())
-            << "Player " << i << " missing after simulation";
+        auto session = server_->getPlayerSession(pid(static_cast<uint64_t>(i)));
+        EXPECT_TRUE(session.has_value()) << "Player " << i << " missing after simulation";
     }
 
     // Remove all players.
     for (int i = 1; i <= kPlayers; ++i) {
         auto result = server_->removePlayer(pid(static_cast<uint64_t>(i)));
-        EXPECT_TRUE(result.hasValue())
-            << "Failed to remove player " << i;
+        EXPECT_TRUE(result.is_ok()) << "Failed to remove player " << i;
     }
 
     auto s2 = server_->stats();
@@ -95,29 +90,29 @@ TEST_F(GameServerIntegrationTest, PlayerTransferChain) {
     auto inst1 = server_->createInstance(1);
     auto inst2 = server_->createInstance(2);
     auto inst3 = server_->createInstance(3);
-    ASSERT_TRUE(inst1.hasValue());
-    ASSERT_TRUE(inst2.hasValue());
-    ASSERT_TRUE(inst3.hasValue());
+    ASSERT_TRUE(inst1.is_ok());
+    ASSERT_TRUE(inst2.is_ok());
+    ASSERT_TRUE(inst3.is_ok());
 
-    ASSERT_TRUE(server_->addPlayer(pid(1), inst1.value()).hasValue());
+    ASSERT_TRUE(server_->addPlayer(pid(1), inst1.value()).is_ok());
 
     // Transfer 1 -> 2 -> 3 -> 1 (round trip).
-    ASSERT_TRUE(server_->transferPlayer(pid(1), inst2.value()).hasValue());
+    ASSERT_TRUE(server_->transferPlayer(pid(1), inst2.value()).is_ok());
     EXPECT_EQ(server_->getPlayerSession(pid(1))->instanceId, inst2.value());
 
     // Tick between transfers to ensure systems handle membership changes.
-    ASSERT_TRUE(server_->tick().hasValue());
+    ASSERT_TRUE(server_->tick().is_ok());
 
-    ASSERT_TRUE(server_->transferPlayer(pid(1), inst3.value()).hasValue());
+    ASSERT_TRUE(server_->transferPlayer(pid(1), inst3.value()).is_ok());
     EXPECT_EQ(server_->getPlayerSession(pid(1))->instanceId, inst3.value());
 
-    ASSERT_TRUE(server_->tick().hasValue());
+    ASSERT_TRUE(server_->tick().is_ok());
 
-    ASSERT_TRUE(server_->transferPlayer(pid(1), inst1.value()).hasValue());
+    ASSERT_TRUE(server_->transferPlayer(pid(1), inst1.value()).is_ok());
     EXPECT_EQ(server_->getPlayerSession(pid(1))->instanceId, inst1.value());
 
     // Entity should be consistent after round-trip transfers.
-    ASSERT_TRUE(server_->tick().hasValue());
+    ASSERT_TRUE(server_->tick().is_ok());
 }
 
 // =============================================================================
@@ -126,32 +121,30 @@ TEST_F(GameServerIntegrationTest, PlayerTransferChain) {
 
 TEST_F(GameServerIntegrationTest, InstanceLifecycle) {
     auto instId = server_->createInstance(1, 5);
-    ASSERT_TRUE(instId.hasValue());
+    ASSERT_TRUE(instId.is_ok());
 
     // Fill up the instance.
     for (int i = 1; i <= 5; ++i) {
-        ASSERT_TRUE(server_->addPlayer(
-            pid(static_cast<uint64_t>(i)), instId.value()).hasValue());
+        ASSERT_TRUE(server_->addPlayer(pid(static_cast<uint64_t>(i)), instId.value()).is_ok());
     }
 
     // Instance should be full.
     auto result = server_->addPlayer(pid(6), instId.value());
-    EXPECT_TRUE(result.hasError());
+    EXPECT_TRUE(result.is_err());
 
     // Run some ticks.
     for (int i = 0; i < 10; ++i) {
-        ASSERT_TRUE(server_->tick().hasValue());
+        ASSERT_TRUE(server_->tick().is_ok());
     }
 
     // Remove all players.
     for (int i = 1; i <= 5; ++i) {
-        ASSERT_TRUE(server_->removePlayer(
-            pid(static_cast<uint64_t>(i))).hasValue());
+        ASSERT_TRUE(server_->removePlayer(pid(static_cast<uint64_t>(i))).is_ok());
     }
 
     // Now we can destroy the empty instance.
     auto destroy = server_->destroyInstance(instId.value());
-    EXPECT_TRUE(destroy.hasValue());
+    EXPECT_TRUE(destroy.is_ok());
 
     EXPECT_EQ(server_->stats().activeInstances, 0u);
 }
@@ -165,18 +158,17 @@ TEST_F(GameServerIntegrationTest, TickThroughputBenchmark) {
     constexpr int kTicks = 200;
 
     auto instId = server_->createInstance(1, 100);
-    ASSERT_TRUE(instId.hasValue());
+    ASSERT_TRUE(instId.is_ok());
 
     for (int i = 1; i <= kPlayers; ++i) {
-        ASSERT_TRUE(server_->addPlayer(
-            pid(static_cast<uint64_t>(i)), instId.value()).hasValue());
+        ASSERT_TRUE(server_->addPlayer(pid(static_cast<uint64_t>(i)), instId.value()).is_ok());
     }
 
     auto start = std::chrono::steady_clock::now();
 
     for (int t = 0; t < kTicks; ++t) {
         auto result = server_->tick();
-        ASSERT_TRUE(result.hasValue());
+        ASSERT_TRUE(result.is_ok());
     }
 
     auto elapsed = std::chrono::steady_clock::now() - start;
@@ -188,9 +180,8 @@ TEST_F(GameServerIntegrationTest, TickThroughputBenchmark) {
     if (ms.count() > 0) {
         auto ticksPerSec = (kTicks * 1000) / ms.count();
         auto avgMs = static_cast<double>(ms.count()) / kTicks;
-        std::cout << "[BENCHMARK] " << kTicks << " ticks with "
-                  << kPlayers << " players in " << ms.count()
-                  << "ms (" << ticksPerSec << " ticks/sec, "
-                  << avgMs << " ms/tick avg)" << std::endl;
+        std::cout << "[BENCHMARK] " << kTicks << " ticks with " << kPlayers << " players in "
+                  << ms.count() << "ms (" << ticksPerSec << " ticks/sec, " << avgMs
+                  << " ms/tick avg)" << std::endl;
     }
 }

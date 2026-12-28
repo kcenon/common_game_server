@@ -1,14 +1,9 @@
 #pragma once
 
 /// @file game_metrics.hpp
-/// @brief GameMetrics for game-specific metric collection, distributed tracing,
-///        health checking, and Prometheus-compatible export.
-///
-/// Provides counters, gauges, histograms, trace spans, and component health
-/// status with thread-safe in-memory storage behind PIMPL. When the kcenon
-/// monitoring_system becomes available, only the implementation file and
-/// CMakeLists.txt need to change.
-/// Part of the Monitoring System Adapter (SDS-MOD-006).
+/// @brief GameMetrics backed by kcenon::monitoring 2.0.0: performance_monitor,
+///        Prometheus export, health_monitor, bounded label cardinality, and
+///        M10 W3C distributed tracing.
 
 #include <chrono>
 #include <cstdint>
@@ -22,13 +17,14 @@ namespace cgs::foundation {
 
 // ── Metric types ────────────────────────────────────────────────────────────
 
+/// Low-cardinality metric labels (high-cardinality IDs like player_id/session_id
+/// are automatically stripped to protect monitoring_system cardinality limits).
+using MetricTags = std::unordered_map<std::string, std::string>;
+
 /// Classification of a metric for Prometheus TYPE annotation.
 enum class MetricType : uint8_t { Counter, Gauge, Histogram };
 
 /// Bucket boundaries for histogram metrics.
-///
-/// Histograms partition observed values into buckets. Each boundary defines
-/// the upper bound of a bucket (le = "less than or equal").
 struct HistogramBuckets {
     /// Default latency buckets in milliseconds: {1,5,10,25,50,100,250,500,1000}.
     static HistogramBuckets defaultLatency();
@@ -39,17 +35,26 @@ struct HistogramBuckets {
     std::vector<double> boundaries;
 };
 
-// ── Tracing ─────────────────────────────────────────────────────────────────
+// ── Tracing (M10 Distributed Tracing) ───────────────────────────────────────
 
-/// A lightweight trace span for distributed tracing.
-///
-/// Call GameMetrics::startSpan() to begin a span and endSpan() to complete it.
-/// The span records wall-clock start time and a monotonic duration.
+/// Distributed trace span carrying W3C Trace Context identifiers backed by
+/// kcenon::monitoring::distributed_tracer.
 struct TraceSpan {
     uint64_t id{0};
+    std::string traceId;
+    std::string spanId;
+    std::string parentSpanId;
     std::string name;
     std::chrono::steady_clock::time_point startTime{};
     bool ended{false};
+
+    /// Format W3C traceparent header ("00-<32hex traceId>-<16hex spanId>-01").
+    [[nodiscard]] std::string traceparent() const {
+        if (traceId.size() != 32 || spanId.size() != 16) {
+            return {};
+        }
+        return "00-" + traceId + "-" + spanId + "-01";
+    }
 };
 
 // ── Health checking ─────────────────────────────────────────────────────────
@@ -67,24 +72,12 @@ struct HealthCheckResult {
 
 // ── GameMetrics ─────────────────────────────────────────────────────────────
 
-/// Central metrics facade providing counters, gauges, histograms, trace spans,
-/// health status, and Prometheus text-format export.
-///
-/// Thread-safe: counters and gauges use atomic operations; histograms and
-/// health maps are mutex-protected. The class is non-copyable but movable
-/// (PIMPL pattern).
-///
-/// Example:
-/// @code
-///   auto& metrics = GameMetrics::instance();
-///   metrics.incrementCounter("cgs_messages_total");
-///   metrics.setGauge("cgs_ccu", 1500.0);
-///   metrics.registerHistogram("cgs_tick_ms", HistogramBuckets::defaultLatency());
-///   metrics.recordHistogram("cgs_tick_ms", 12.5);
-///   std::string prom = metrics.scrape();  // Prometheus text format
-/// @endcode
+/// Central metrics and distributed tracing facade backed by kcenon::monitoring 2.0.0.
 class GameMetrics {
 public:
+    /// Hard upper bound on distinct metric series per metric store.
+    static constexpr std::size_t kMaxMetricSeries = 1024;
+
     GameMetrics();
     ~GameMetrics();
 
@@ -96,16 +89,21 @@ public:
     // ── Counters ────────────────────────────────────────────────────────
 
     /// Increment a counter by the given value (default 1).
-    /// Creates the counter on first use.
     void incrementCounter(std::string_view name, uint64_t value = 1);
+
+    /// Increment a tagged counter (high-cardinality tags are sanitized).
+    void incrementCounter(std::string_view name, uint64_t value, const MetricTags& tags);
 
     /// Read the current counter value. Returns 0 if the counter does not exist.
     [[nodiscard]] uint64_t counterValue(std::string_view name) const;
 
     // ── Gauges ──────────────────────────────────────────────────────────
 
-    /// Set a gauge to an absolute value. Creates the gauge on first use.
+    /// Set a gauge to an absolute value.
     void setGauge(std::string_view name, double value);
+
+    /// Set a tagged gauge (high-cardinality tags are sanitized).
+    void setGauge(std::string_view name, double value, const MetricTags& tags);
 
     /// Increment a gauge by delta (default 1.0).
     void incrementGauge(std::string_view name, double delta = 1.0);
@@ -119,28 +117,38 @@ public:
     // ── Histograms ──────────────────────────────────────────────────────
 
     /// Register a histogram with the given bucket boundaries.
-    /// Must be called before recordHistogram() for the same name.
     void registerHistogram(std::string_view name, HistogramBuckets buckets);
 
     /// Record an observation in a previously registered histogram.
-    /// No-op if the histogram has not been registered.
     void recordHistogram(std::string_view name, double value);
 
-    // ── Tracing ─────────────────────────────────────────────────────────
+    /// Record a tagged observation in a previously registered histogram.
+    void recordHistogram(std::string_view name, double value, const MetricTags& tags);
 
-    /// Begin a new trace span with a unique ID and the current timestamp.
+    // ── Tracing (M10) ───────────────────────────────────────────────────
+
+    /// Begin a new root trace span via kcenon::monitoring::distributed_tracer.
     [[nodiscard]] TraceSpan startSpan(std::string_view name);
 
-    /// End a span, recording its completion.
+    /// Begin a child trace span linked to @p parent.
+    [[nodiscard]] TraceSpan startChildSpan(const TraceSpan& parent, std::string_view name);
+
+    /// Begin a span extracted from an incoming W3C `traceparent` header.
+    [[nodiscard]] TraceSpan startSpanFromTraceparent(std::string_view traceparent,
+                                                     std::string_view name);
+
+    /// End a span and finish it in the underlying distributed_tracer.
     void endSpan(TraceSpan& span);
+
+    /// Configure an external trace exporter endpoint (Zipkin/Jaeger/OTLP HTTP) on the tracer.
+    void configureTraceExporter(std::string_view endpoint, std::string_view serviceName = "cgs");
 
     // ── Health ──────────────────────────────────────────────────────────
 
-    /// Set the health status of a named component.
+    /// Set the health status of a named component in kcenon::monitoring::health_monitor.
     void setComponentHealth(std::string_view component, HealthStatus status);
 
-    /// Aggregate component statuses into a HealthCheckResult.
-    /// Overall status is the worst status among all components.
+    /// Aggregate component statuses via kcenon::monitoring::health_monitor.
     [[nodiscard]] HealthCheckResult healthCheck() const;
 
     // ── Export ───────────────────────────────────────────────────────────
@@ -150,8 +158,11 @@ public:
 
     // ── Utility ─────────────────────────────────────────────────────────
 
-    /// Clear all metrics, histograms, and health state. Intended for tests.
+    /// Clear all metrics, histograms, spans, and health state.
     void reset();
+
+    /// Sanitize tags by stripping forbidden high-cardinality labels.
+    [[nodiscard]] static MetricTags sanitizeTags(const MetricTags& tags);
 
     // ── Singleton ───────────────────────────────────────────────────────
 

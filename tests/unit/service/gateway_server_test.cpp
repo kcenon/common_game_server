@@ -1,9 +1,8 @@
-#include <gtest/gtest.h>
+#include "cgs/service/gateway_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/types.hpp"
 #include "cgs/service/auth_server.hpp"
-#include "cgs/service/gateway_server.hpp"
 #include "cgs/service/gateway_types.hpp"
 #include "cgs/service/token_store.hpp"
 #include "cgs/service/user_repository.hpp"
@@ -13,6 +12,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::ErrorCode;
@@ -37,17 +38,14 @@ protected:
         authConfig.rateLimitMaxAttempts = 100;
         authConfig.rateLimitWindow = std::chrono::seconds{60};
 
-        authServer_ = std::make_shared<AuthServer>(
-            std::move(authConfig), userRepo, tokenStore);
+        authServer_ = std::make_shared<AuthServer>(std::move(authConfig), userRepo, tokenStore);
 
         // Register a test user and obtain access token.
-        auto regResult = authServer_->registerUser(
-            {"player1", "player1@test.com", "StrongPass1!"});
-        ASSERT_TRUE(regResult.hasValue());
+        auto regResult = authServer_->registerUser({"player1", "player1@test.com", "StrongPass1!"});
+        ASSERT_TRUE(regResult.is_ok());
 
-        auto loginResult = authServer_->login(
-            "player1", "StrongPass1!", "127.0.0.1");
-        ASSERT_TRUE(loginResult.hasValue());
+        auto loginResult = authServer_->login("player1", "StrongPass1!", "127.0.0.1");
+        ASSERT_TRUE(loginResult.is_ok());
         validToken_ = loginResult.value().accessToken;
 
         // Create the GatewayServer.
@@ -58,8 +56,7 @@ protected:
         gwConfig.authTimeout = std::chrono::seconds{2};
         gwConfig.idleTimeout = std::chrono::seconds{3};
 
-        gateway_ = std::make_unique<GatewayServer>(
-            std::move(gwConfig), authServer_);
+        gateway_ = std::make_unique<GatewayServer>(std::move(gwConfig), authServer_);
 
         // Configure routes.
         gateway_->addRoute(0x0100, 0x01FF, "game");
@@ -67,14 +64,12 @@ protected:
         gateway_->addRoute(0x0300, 0x03FF, "chat", false);
 
         auto startResult = gateway_->start();
-        ASSERT_TRUE(startResult.hasValue());
+        ASSERT_TRUE(startResult.is_ok());
     }
 
     static SessionId sid(uint64_t id) { return SessionId(id); }
 
-    std::vector<uint8_t> tokenPayload() const {
-        return {validToken_.begin(), validToken_.end()};
-    }
+    std::vector<uint8_t> tokenPayload() const { return {validToken_.begin(), validToken_.end()}; }
 
     std::shared_ptr<AuthServer> authServer_;
     std::unique_ptr<GatewayServer> gateway_;
@@ -93,20 +88,20 @@ TEST_F(GatewayServerTest, StartAndStop) {
 
 TEST_F(GatewayServerTest, DoubleStartFails) {
     auto result = gateway_->start();
-    ASSERT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::GatewayAlreadyStarted);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::GatewayAlreadyStarted);
 }
 
 TEST_F(GatewayServerTest, OperationsFailWhenStopped) {
     gateway_->stop();
 
     auto connectResult = gateway_->handleConnect(sid(1), "10.0.0.1");
-    EXPECT_TRUE(connectResult.hasError());
-    EXPECT_EQ(connectResult.error().code(), ErrorCode::GatewayNotStarted);
+    EXPECT_TRUE(connectResult.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(connectResult.error()), ErrorCode::GatewayNotStarted);
 
     auto msgResult = gateway_->handleMessage(sid(1), 0x0100, {});
-    EXPECT_TRUE(msgResult.hasError());
-    EXPECT_EQ(msgResult.error().code(), ErrorCode::GatewayNotStarted);
+    EXPECT_TRUE(msgResult.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(msgResult.error()), ErrorCode::GatewayNotStarted);
 }
 
 // =============================================================================
@@ -115,7 +110,7 @@ TEST_F(GatewayServerTest, OperationsFailWhenStopped) {
 
 TEST_F(GatewayServerTest, ConnectClient) {
     auto result = gateway_->handleConnect(sid(1), "10.0.0.1");
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto s = gateway_->stats();
     EXPECT_EQ(s.totalConnections, 1u);
@@ -123,15 +118,15 @@ TEST_F(GatewayServerTest, ConnectClient) {
 }
 
 TEST_F(GatewayServerTest, ConnectDuplicateSessionFails) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
     auto result = gateway_->handleConnect(sid(1), "10.0.0.2");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::ConnectionLimitReached);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::ConnectionLimitReached);
 }
 
 TEST_F(GatewayServerTest, DisconnectClient) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
     EXPECT_EQ(gateway_->stats().totalConnections, 1u);
 
     gateway_->handleDisconnect(sid(1));
@@ -148,17 +143,16 @@ TEST_F(GatewayServerTest, DisconnectNonexistentSession) {
 // =============================================================================
 
 TEST_F(GatewayServerTest, AuthenticateWithValidToken) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
-    auto result = gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload());
-    ASSERT_TRUE(result.hasValue());
+    auto result = gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload());
+    ASSERT_TRUE(result.is_ok());
 
     auto& action = result.value();
     EXPECT_EQ(action.type, GatewayActionType::Reply);
     EXPECT_EQ(action.replyOpcode, GatewayOpcode::AuthResult);
     ASSERT_FALSE(action.replyPayload.empty());
-    EXPECT_EQ(action.replyPayload[0], 0x00); // success
+    EXPECT_EQ(action.replyPayload[0], 0x00);  // success
 
     auto s = gateway_->stats();
     EXPECT_EQ(s.authenticatedConnections, 1u);
@@ -167,36 +161,33 @@ TEST_F(GatewayServerTest, AuthenticateWithValidToken) {
 }
 
 TEST_F(GatewayServerTest, AuthenticateWithInvalidToken) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
     std::string badToken = "this-is-not-a-valid-jwt";
     std::vector<uint8_t> payload(badToken.begin(), badToken.end());
-    auto result = gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, payload);
-    ASSERT_TRUE(result.hasValue());
+    auto result = gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, payload);
+    ASSERT_TRUE(result.is_ok());
 
     auto& action = result.value();
     EXPECT_EQ(action.type, GatewayActionType::Reply);
     EXPECT_EQ(action.replyOpcode, GatewayOpcode::AuthResult);
     ASSERT_FALSE(action.replyPayload.empty());
-    EXPECT_EQ(action.replyPayload[0], 0x01); // failure
+    EXPECT_EQ(action.replyPayload[0], 0x01);  // failure
 
     EXPECT_EQ(gateway_->stats().authFailureCount, 1u);
 }
 
 TEST_F(GatewayServerTest, AuthenticateAlreadyAuthenticatedDrops) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
     // First authentication succeeds.
-    auto r1 = gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload());
-    ASSERT_TRUE(r1.hasValue());
+    auto r1 = gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload());
+    ASSERT_TRUE(r1.is_ok());
     EXPECT_EQ(r1.value().replyPayload[0], 0x00);
 
     // Second authentication is dropped.
-    auto r2 = gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload());
-    ASSERT_TRUE(r2.hasValue());
+    auto r2 = gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload());
+    ASSERT_TRUE(r2.is_ok());
     EXPECT_EQ(r2.value().type, GatewayActionType::Drop);
 }
 
@@ -205,12 +196,12 @@ TEST_F(GatewayServerTest, AuthenticateAlreadyAuthenticatedDrops) {
 // =============================================================================
 
 TEST_F(GatewayServerTest, RouteMessageToGameService) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload()).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(
+        gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload()).is_ok());
 
     auto result = gateway_->handleMessage(sid(1), 0x0150, {0x01, 0x02});
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
 
     auto& action = result.value();
     EXPECT_EQ(action.type, GatewayActionType::Forward);
@@ -218,47 +209,47 @@ TEST_F(GatewayServerTest, RouteMessageToGameService) {
 }
 
 TEST_F(GatewayServerTest, RouteMessageToLobbyService) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload()).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(
+        gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload()).is_ok());
 
     auto result = gateway_->handleMessage(sid(1), 0x0250, {});
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().targetService, "lobby");
 }
 
 TEST_F(GatewayServerTest, RouteToNoAuthService) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
     // Chat route does not require auth.
     auto result = gateway_->handleMessage(sid(1), 0x0350, {});
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().type, GatewayActionType::Forward);
     EXPECT_EQ(result.value().targetService, "chat");
 }
 
 TEST_F(GatewayServerTest, RouteRequiresAuthWhenUnauthenticated) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
     auto result = gateway_->handleMessage(sid(1), 0x0150, {});
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::ClientNotAuthenticated);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::ClientNotAuthenticated);
 }
 
 TEST_F(GatewayServerTest, RouteUnknownOpcode) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload()).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(
+        gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload()).is_ok());
 
     auto result = gateway_->handleMessage(sid(1), 0x0500, {});
-    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().type, GatewayActionType::Drop);
 }
 
 TEST_F(GatewayServerTest, MessageToNonexistentSession) {
     auto result = gateway_->handleMessage(sid(999), 0x0100, {});
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::SessionNotFound);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::SessionNotFound);
 }
 
 // =============================================================================
@@ -266,20 +257,18 @@ TEST_F(GatewayServerTest, MessageToNonexistentSession) {
 // =============================================================================
 
 TEST_F(GatewayServerTest, ServerTransferLifecycle) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload()).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(
+        gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload()).is_ok());
 
     // Initiate server transfer.
-    auto transferResult = gateway_->initiateServerTransfer(
-        sid(1), "game-server-2");
-    ASSERT_TRUE(transferResult.hasValue());
+    auto transferResult = gateway_->initiateServerTransfer(sid(1), "game-server-2");
+    ASSERT_TRUE(transferResult.is_ok());
     EXPECT_EQ(gateway_->stats().migratingConnections, 1u);
 
     // Client acknowledges migration.
-    auto ackResult = gateway_->handleMessage(
-        sid(1), GatewayOpcode::MigrationAck, {});
-    ASSERT_TRUE(ackResult.hasValue());
+    auto ackResult = gateway_->handleMessage(sid(1), GatewayOpcode::MigrationAck, {});
+    ASSERT_TRUE(ackResult.is_ok());
 
     // Back to authenticated state.
     EXPECT_EQ(gateway_->stats().authenticatedConnections, 1u);
@@ -287,21 +276,20 @@ TEST_F(GatewayServerTest, ServerTransferLifecycle) {
 }
 
 TEST_F(GatewayServerTest, ServerTransferUnauthenticatedFails) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
     auto result = gateway_->initiateServerTransfer(sid(1), "game-server-2");
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::MigrationFailed);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::MigrationFailed);
 }
 
 TEST_F(GatewayServerTest, MigrationAckWithoutMigrationDrops) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload()).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(
+        gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload()).is_ok());
 
-    auto result = gateway_->handleMessage(
-        sid(1), GatewayOpcode::MigrationAck, {});
-    ASSERT_TRUE(result.hasValue());
+    auto result = gateway_->handleMessage(sid(1), GatewayOpcode::MigrationAck, {});
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().type, GatewayActionType::Drop);
 }
 
@@ -314,27 +302,26 @@ TEST_F(GatewayServerTest, RateLimitExceeded) {
     GatewayConfig limitedConfig;
     limitedConfig.maxConnections = 100;
     limitedConfig.rateLimitCapacity = 5;
-    limitedConfig.rateLimitRefillRate = 1; // 1 token/sec, negligible refill
+    limitedConfig.rateLimitRefillRate = 1;  // 1 token/sec, negligible refill
     limitedConfig.authTimeout = std::chrono::seconds{10};
     limitedConfig.idleTimeout = std::chrono::seconds{300};
 
-    auto limitedGw = std::make_unique<GatewayServer>(
-        std::move(limitedConfig), authServer_);
+    auto limitedGw = std::make_unique<GatewayServer>(std::move(limitedConfig), authServer_);
     limitedGw->addRoute(0x0300, 0x03FF, "chat", false);
-    ASSERT_TRUE(limitedGw->start().hasValue());
+    ASSERT_TRUE(limitedGw->start().is_ok());
 
-    ASSERT_TRUE(limitedGw->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(limitedGw->handleConnect(sid(1), "10.0.0.1").is_ok());
 
     // Consume all 5 tokens (chat route, no auth required).
     for (int i = 0; i < 5; ++i) {
         auto r = limitedGw->handleMessage(sid(1), 0x0350, {});
-        ASSERT_TRUE(r.hasValue()) << "Failed at message " << i;
+        ASSERT_TRUE(r.is_ok()) << "Failed at message " << i;
     }
 
     // The next message should be rate-limited.
     auto result = limitedGw->handleMessage(sid(1), 0x0350, {});
-    EXPECT_TRUE(result.hasError());
-    EXPECT_EQ(result.error().code(), ErrorCode::GatewayRateLimited);
+    EXPECT_TRUE(result.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::GatewayRateLimited);
     EXPECT_GT(limitedGw->stats().rateLimitHits, 0u);
 }
 
@@ -343,11 +330,10 @@ TEST_F(GatewayServerTest, RateLimitExceeded) {
 // =============================================================================
 
 TEST_F(GatewayServerTest, PongHandled) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
 
-    auto result = gateway_->handleMessage(
-        sid(1), GatewayOpcode::Pong, {});
-    ASSERT_TRUE(result.hasValue());
+    auto result = gateway_->handleMessage(sid(1), GatewayOpcode::Pong, {});
+    ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(result.value().type, GatewayActionType::Drop);
     EXPECT_EQ(result.value().reason, "pong received");
 }
@@ -360,16 +346,16 @@ TEST_F(GatewayServerTest, StatsReflectState) {
     auto s0 = gateway_->stats();
     EXPECT_EQ(s0.totalConnections, 0u);
 
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleConnect(sid(2), "10.0.0.2").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(gateway_->handleConnect(sid(2), "10.0.0.2").is_ok());
 
     auto s1 = gateway_->stats();
     EXPECT_EQ(s1.totalConnections, 2u);
     EXPECT_EQ(s1.unauthenticatedConnections, 2u);
 
     // Authenticate one.
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload()).hasValue());
+    ASSERT_TRUE(
+        gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload()).is_ok());
 
     auto s2 = gateway_->stats();
     EXPECT_EQ(s2.authenticatedConnections, 1u);
@@ -384,9 +370,9 @@ TEST_F(GatewayServerTest, StatsReflectState) {
 }
 
 TEST_F(GatewayServerTest, StatsCountRouted) {
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").hasValue());
-    ASSERT_TRUE(gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload()).hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "10.0.0.1").is_ok());
+    ASSERT_TRUE(
+        gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload()).is_ok());
 
     (void)gateway_->handleMessage(sid(1), 0x0150, {});
     (void)gateway_->handleMessage(sid(1), 0x0250, {});
@@ -411,34 +397,31 @@ TEST_F(GatewayServerTest, ConfigAccess) {
 
 TEST_F(GatewayServerTest, FullClientLifecycle) {
     // 1. Client connects.
-    ASSERT_TRUE(gateway_->handleConnect(sid(1), "192.168.1.10").hasValue());
+    ASSERT_TRUE(gateway_->handleConnect(sid(1), "192.168.1.10").is_ok());
     EXPECT_EQ(gateway_->stats().totalConnections, 1u);
 
     // 2. Client authenticates.
-    auto authResult = gateway_->handleMessage(
-        sid(1), GatewayOpcode::Authenticate, tokenPayload());
-    ASSERT_TRUE(authResult.hasValue());
+    auto authResult = gateway_->handleMessage(sid(1), GatewayOpcode::Authenticate, tokenPayload());
+    ASSERT_TRUE(authResult.is_ok());
     EXPECT_EQ(authResult.value().replyPayload[0], 0x00);
 
     // 3. Client sends game messages.
     auto gameMsg = gateway_->handleMessage(sid(1), 0x0150, {0xAA, 0xBB});
-    ASSERT_TRUE(gameMsg.hasValue());
+    ASSERT_TRUE(gameMsg.is_ok());
     EXPECT_EQ(gameMsg.value().type, GatewayActionType::Forward);
     EXPECT_EQ(gameMsg.value().targetService, "game");
 
     // 4. Server transfer initiated.
-    ASSERT_TRUE(
-        gateway_->initiateServerTransfer(sid(1), "game-server-2").hasValue());
+    ASSERT_TRUE(gateway_->initiateServerTransfer(sid(1), "game-server-2").is_ok());
     EXPECT_EQ(gateway_->stats().migratingConnections, 1u);
 
     // 5. Client acknowledges migration.
-    auto ack = gateway_->handleMessage(
-        sid(1), GatewayOpcode::MigrationAck, {});
-    ASSERT_TRUE(ack.hasValue());
+    auto ack = gateway_->handleMessage(sid(1), GatewayOpcode::MigrationAck, {});
+    ASSERT_TRUE(ack.is_ok());
 
     // 6. Client continues sending after migration.
     auto lobbyMsg = gateway_->handleMessage(sid(1), 0x0250, {});
-    ASSERT_TRUE(lobbyMsg.hasValue());
+    ASSERT_TRUE(lobbyMsg.is_ok());
     EXPECT_EQ(lobbyMsg.value().targetService, "lobby");
 
     // 7. Client disconnects.

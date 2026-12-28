@@ -2,7 +2,6 @@
 /// @brief DBProxy service entry point.
 ///
 /// Standalone executable for the database proxy server.
-/// Provides connection pooling, query caching, and read replica routing.
 
 #include "cgs/foundation/config_manager.hpp"
 #include "cgs/foundation/game_metrics.hpp"
@@ -23,22 +22,22 @@ cgs::service::DBEndpointConfig buildEndpointConfig(const cgs::foundation::Config
     cgs::service::DBEndpointConfig ep;
 
     auto connStr = config.get<std::string>(prefix + ".connection_string");
-    if (connStr) {
+    if (connStr.is_ok()) {
         ep.connectionString = std::move(connStr).value();
     }
 
     auto minConn = config.get<unsigned int>(prefix + ".min_connections");
-    if (minConn) {
+    if (minConn.is_ok()) {
         ep.minConnections = minConn.value();
     }
 
     auto maxConn = config.get<unsigned int>(prefix + ".max_connections");
-    if (maxConn) {
+    if (maxConn.is_ok()) {
         ep.maxConnections = maxConn.value();
     }
 
     auto timeout = config.get<int>(prefix + ".connection_timeout_seconds");
-    if (timeout) {
+    if (timeout.is_ok()) {
         ep.connectionTimeout = std::chrono::seconds(timeout.value());
     }
 
@@ -50,11 +49,10 @@ cgs::service::DBProxyConfig buildDBProxyConfig(const cgs::foundation::ConfigMana
 
     cfg.primary = buildEndpointConfig(config, "dbproxy.primary");
 
-    // Check for numbered replicas: dbproxy.replicas.0, dbproxy.replicas.1, ...
     for (unsigned int i = 0; i < 8; ++i) {
         auto prefix = "dbproxy.replicas." + std::to_string(i);
         auto connStr = config.get<std::string>(prefix + ".connection_string");
-        if (connStr) {
+        if (connStr.is_ok()) {
             cfg.replicas.push_back(buildEndpointConfig(config, prefix));
         } else {
             break;
@@ -62,22 +60,22 @@ cgs::service::DBProxyConfig buildDBProxyConfig(const cgs::foundation::ConfigMana
     }
 
     auto cacheEnabled = config.get<bool>("dbproxy.cache.enabled");
-    if (cacheEnabled) {
+    if (cacheEnabled.is_ok()) {
         cfg.cache.enabled = cacheEnabled.value();
     }
 
     auto maxEntries = config.get<unsigned int>("dbproxy.cache.max_entries");
-    if (maxEntries) {
+    if (maxEntries.is_ok()) {
         cfg.cache.maxEntries = static_cast<std::size_t>(maxEntries.value());
     }
 
     auto ttl = config.get<int>("dbproxy.cache.default_ttl_seconds");
-    if (ttl) {
+    if (ttl.is_ok()) {
         cfg.cache.defaultTtl = std::chrono::seconds(ttl.value());
     }
 
     auto healthCheck = config.get<int>("dbproxy.health_check_interval_seconds");
-    if (healthCheck) {
+    if (healthCheck.is_ok()) {
         cfg.healthCheckInterval = std::chrono::seconds(healthCheck.value());
     }
 
@@ -87,7 +85,7 @@ cgs::service::DBProxyConfig buildDBProxyConfig(const cgs::foundation::ConfigMana
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    cgs::service::SignalHandler signals;
+    cgs::service::ServiceBootstrap bootstrap;
 
     auto configPath = cgs::service::parseConfigArg(argc, argv);
     if (configPath.empty()) {
@@ -96,18 +94,17 @@ int main(int argc, char* argv[]) {
 
     cgs::foundation::ConfigManager config;
     auto loadResult = cgs::service::loadConfig(config, configPath);
-    if (!loadResult) {
-        std::cerr << "Failed to load config: " << loadResult.error().message() << "\n";
+    if (loadResult.is_err()) {
+        std::cerr << "Failed to load config: " << loadResult.error().message << "\n";
         return EXIT_FAILURE;
     }
 
-    // Health server + metrics.
     auto& metrics = cgs::foundation::GameMetrics::instance();
     cgs::service::HealthServer health({.port = 9103, .serviceName = "dbproxy"}, metrics);
 
     auto healthResult = health.start();
-    if (!healthResult) {
-        std::cerr << "Failed to start health server: " << healthResult.error().message() << "\n";
+    if (healthResult.is_err()) {
+        std::cerr << "Failed to start health server: " << healthResult.error().message << "\n";
         return EXIT_FAILURE;
     }
 
@@ -115,22 +112,27 @@ int main(int argc, char* argv[]) {
     cgs::service::DBProxyServer server(dbCfg);
 
     auto startResult = server.start();
-    if (!startResult) {
-        std::cerr << "Failed to start dbproxy server: " << startResult.error().message() << "\n";
+    if (startResult.is_err()) {
+        std::cerr << "Failed to start dbproxy server: " << startResult.error().message << "\n";
         return EXIT_FAILURE;
     }
+
+    (void)bootstrap.registerShutdownHook("health_stop",
+                                         [&](std::chrono::milliseconds) { health.stop(); });
+    (void)bootstrap.registerShutdownHook("dbproxy_stop",
+                                         [&](std::chrono::milliseconds) { server.stop(); });
+    (void)bootstrap.registerShutdownHook(
+        "health_unready", [&](std::chrono::milliseconds) { health.setReady(false); });
 
     health.setReady(true);
 
     std::cout << "DBProxy server started (primary: " << dbCfg.primary.connectionString
               << ", replicas: " << dbCfg.replicas.size() << ", health_port: 9103)\n";
 
-    signals.waitForShutdown();
+    bootstrap.waitForShutdown();
 
     std::cout << "Shutting down dbproxy server...\n";
-    health.setReady(false);
-    server.stop();
-    health.stop();
+    (void)bootstrap.shutdown();
     std::cout << "DBProxy server stopped\n";
     return EXIT_SUCCESS;
 }

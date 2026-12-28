@@ -1,113 +1,131 @@
 /// @file snapshot_manager.cpp
-/// @brief SnapshotManager implementation with binary format and retention policy.
+/// @brief SnapshotManager implementation backed by kcenon::container::value_container
+///        (MessagePack binary encoding with schema validation and retention policy).
 
 #include "cgs/service/snapshot_manager.hpp"
 
 #include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <fstream>
+#include <kcenon/container/container.h>
+#include <kcenon/container/schema.h>
 #include <mutex>
-#include <regex>
+#include <string>
+#include <variant>
 
 namespace cgs::service {
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
-
-// -- Binary format helpers ---------------------------------------------------
+using cgs::foundation::makeError;
 
 namespace {
 
-/// Snapshot file binary layout:
-///   [8: walSequence] [8: timestampUs] [4: playerCount]
-///   For each player:
-///     [8: playerId] [4: instanceId] [4: dataSize] [N: data]
+template <typename T>
+bool extractUnsigned(const kcenon::container::value_container& vc,
+                     std::string_view key,
+                     T& out) noexcept {
+    auto opt = vc.get(key);
+    if (!opt.has_value()) {
+        return false;
+    }
+    return std::visit(
+        [&out](const auto& v) -> bool {
+            using V = std::decay_t<decltype(v)>;
+            if constexpr (std::is_integral_v<V> && !std::is_same_v<V, bool>) {
+                if constexpr (sizeof(V) == 8) {
+                    out = static_cast<T>(static_cast<uint64_t>(v));
+                    return true;
+                }
+                if constexpr (std::is_signed_v<V>) {
+                    if (v < 0) {
+                        return false;
+                    }
+                }
+                out = static_cast<T>(v);
+                return true;
+            }
+            return false;
+        },
+        opt->data);
+}
 
 std::vector<uint8_t> serializeSnapshot(const Snapshot& snap) {
-    // Calculate total size.
-    std::size_t totalSize = 8 + 8 + 4;
-    for (const auto& p : snap.players) {
-        totalSize += 8 + 4 + 4 + p.data.size();
+    kcenon::container::value_container vc;
+    vc.set_message_type("cgs_snapshot");
+    vc.set("wal_sequence", static_cast<long long>(snap.walSequence));
+    vc.set("timestamp_us", static_cast<long long>(snap.timestampUs));
+    vc.set("player_count", static_cast<unsigned int>(snap.players.size()));
+
+    for (std::size_t i = 0; i < snap.players.size(); ++i) {
+        const auto& p = snap.players[i];
+        const std::string prefix = "p" + std::to_string(i) + "_";
+        vc.set(prefix + "id", static_cast<long long>(p.playerId.value()));
+        vc.set(prefix + "inst", static_cast<unsigned int>(p.instanceId));
+        std::vector<uint8_t> tagged;
+        tagged.reserve(p.data.size() + 1);
+        tagged.push_back(0x00);
+        tagged.insert(tagged.end(), p.data.begin(), p.data.end());
+        vc.set(prefix + "data", std::move(tagged));
     }
 
-    std::vector<uint8_t> buf(totalSize);
-    auto* ptr = buf.data();
-
-    std::memcpy(ptr, &snap.walSequence, 8);
-    ptr += 8;
-    std::memcpy(ptr, &snap.timestampUs, 8);
-    ptr += 8;
-    auto count = static_cast<uint32_t>(snap.players.size());
-    std::memcpy(ptr, &count, 4);
-    ptr += 4;
-
-    for (const auto& p : snap.players) {
-        auto pid = p.playerId.value();
-        std::memcpy(ptr, &pid, 8);
-        ptr += 8;
-        std::memcpy(ptr, &p.instanceId, 4);
-        ptr += 4;
-        auto dataSize = static_cast<uint32_t>(p.data.size());
-        std::memcpy(ptr, &dataSize, 4);
-        ptr += 4;
-        if (!p.data.empty()) {
-            std::memcpy(ptr, p.data.data(), p.data.size());
-            ptr += p.data.size();
-        }
-    }
-
-    return buf;
+    auto res = vc.serialize(kcenon::container::value_container::serialization_format::msgpack);
+    return res.is_ok() ? std::move(res).value() : std::vector<uint8_t>{};
 }
 
 GameResult<Snapshot> deserializeSnapshot(const std::vector<uint8_t>& buf) {
-    constexpr std::size_t kHeaderSize = 8 + 8 + 4;
-    if (buf.size() < kHeaderSize) {
+    if (buf.empty()) {
         return GameResult<Snapshot>::err(
-            GameError(ErrorCode::SnapshotCorrupted, "snapshot too small for header"));
+            makeError(ErrorCode::SnapshotCorrupted, "empty snapshot buffer"));
+    }
+
+    kcenon::container::value_container vc;
+    auto res = vc.deserialize(std::span<const uint8_t>(buf),
+                              kcenon::container::value_container::serialization_format::msgpack);
+    if (res.is_err()) {
+        return GameResult<Snapshot>::err(
+            makeError(ErrorCode::SnapshotCorrupted,
+                      "snapshot MsgPack decode failed: " + res.error().message));
     }
 
     Snapshot snap;
-    const auto* ptr = buf.data();
-
-    std::memcpy(&snap.walSequence, ptr, 8);
-    ptr += 8;
-    std::memcpy(&snap.timestampUs, ptr, 8);
-    ptr += 8;
     uint32_t count = 0;
-    std::memcpy(&count, ptr, 4);
-    ptr += 4;
+    if (!extractUnsigned(vc, "wal_sequence", snap.walSequence) ||
+        !extractUnsigned(vc, "timestamp_us", snap.timestampUs) ||
+        !extractUnsigned(vc, "player_count", count)) {
+        return GameResult<Snapshot>::err(
+            makeError(ErrorCode::SnapshotCorrupted, "snapshot missing required header fields"));
+    }
 
-    const auto* end = buf.data() + buf.size();
-
+    snap.players.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        if (ptr + 16 > end) {
-            return GameResult<Snapshot>::err(GameError(
+        const std::string prefix = "p" + std::to_string(i) + "_";
+        uint64_t pid = 0;
+        uint32_t instId = 0;
+        if (!extractUnsigned(vc, prefix + "id", pid) ||
+            !extractUnsigned(vc, prefix + "inst", instId)) {
+            return GameResult<Snapshot>::err(makeError(
                 ErrorCode::SnapshotCorrupted, "snapshot truncated at player " + std::to_string(i)));
         }
 
-        PlayerSnapshot player;
-        uint64_t pid = 0;
-        std::memcpy(&pid, ptr, 8);
-        ptr += 8;
-        player.playerId = cgs::foundation::PlayerId(pid);
-        std::memcpy(&player.instanceId, ptr, 4);
-        ptr += 4;
-        uint32_t dataSize = 0;
-        std::memcpy(&dataSize, ptr, 4);
-        ptr += 4;
-
-        if (ptr + dataSize > end) {
+        auto dataOpt = vc.get(prefix + "data");
+        if (!dataOpt.has_value() || !std::holds_alternative<std::vector<uint8_t>>(dataOpt->data)) {
             return GameResult<Snapshot>::err(
-                GameError(ErrorCode::SnapshotCorrupted, "player data truncated"));
+                makeError(ErrorCode::SnapshotCorrupted, "player data missing or corrupted"));
         }
 
-        player.data.assign(ptr, ptr + dataSize);
-        ptr += dataSize;
+        const auto& raw = std::get<std::vector<uint8_t>>(dataOpt->data);
+        if (raw.empty() || raw[0] != 0x00) {
+            return GameResult<Snapshot>::err(
+                makeError(ErrorCode::SnapshotCorrupted, "player data envelope corrupted"));
+        }
 
+        PlayerSnapshot player;
+        player.playerId = cgs::foundation::PlayerId(pid);
+        player.instanceId = instId;
+        player.data.assign(raw.begin() + 1, raw.end());
         snap.players.push_back(std::move(player));
     }
 
@@ -131,12 +149,10 @@ struct SnapshotManager::Impl {
 
     explicit Impl(SnapshotConfig cfg) : config(std::move(cfg)) {}
 
-    /// Generate a snapshot filename with timestamp for ordering.
     std::filesystem::path snapshotPath(uint64_t timestampUs) const {
         return config.directory / ("snapshot_" + std::to_string(timestampUs) + ".bin");
     }
 
-    /// List all snapshot files sorted by timestamp (oldest first).
     std::vector<std::filesystem::path> listSnapshots() const {
         std::vector<std::filesystem::path> files;
 
@@ -156,7 +172,6 @@ struct SnapshotManager::Impl {
         return files;
     }
 
-    /// Prune old snapshots to keep only maxRetained.
     void pruneOldSnapshots() {
         auto files = listSnapshots();
         while (files.size() > config.maxRetained) {
@@ -184,18 +199,18 @@ GameResult<void> SnapshotManager::open() {
     std::lock_guard lock(impl_->mutex);
 
     if (impl_->open) {
-        return GameResult<void>::ok();
+        return GameResult<void>::ok(std::monostate{});
     }
 
     std::error_code ec;
     std::filesystem::create_directories(impl_->config.directory, ec);
     if (ec) {
-        return GameResult<void>::err(GameError(
+        return GameResult<void>::err(makeError(
             ErrorCode::PersistenceError, "failed to create snapshot directory: " + ec.message()));
     }
 
     impl_->open = true;
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 void SnapshotManager::close() {
@@ -210,18 +225,22 @@ GameResult<void> SnapshotManager::save(const Snapshot& snapshot) {
 
     if (!impl_->open) {
         return GameResult<void>::err(
-            GameError(ErrorCode::PersistenceNotStarted, "snapshot manager is not open"));
+            makeError(ErrorCode::PersistenceNotStarted, "snapshot manager is not open"));
     }
 
     auto timestampUs = snapshot.timestampUs > 0 ? snapshot.timestampUs : nowMicros();
 
     auto path = impl_->snapshotPath(timestampUs);
     auto data = serializeSnapshot(snapshot);
+    if (data.empty()) {
+        return GameResult<void>::err(
+            makeError(ErrorCode::SnapshotWriteFailed, "failed to serialize snapshot"));
+    }
 
     std::ofstream file(path, std::ios::binary);
     if (!file) {
         return GameResult<void>::err(
-            GameError(ErrorCode::SnapshotWriteFailed, "cannot open snapshot file for writing"));
+            makeError(ErrorCode::SnapshotWriteFailed, "cannot open snapshot file for writing"));
     }
 
     file.write(reinterpret_cast<const char*>(data.data()),
@@ -230,15 +249,14 @@ GameResult<void> SnapshotManager::save(const Snapshot& snapshot) {
 
     if (!file) {
         return GameResult<void>::err(
-            GameError(ErrorCode::SnapshotWriteFailed, "failed to write snapshot data"));
+            makeError(ErrorCode::SnapshotWriteFailed, "failed to write snapshot data"));
     }
 
     file.close();
 
-    // Prune old snapshots.
     impl_->pruneOldSnapshots();
 
-    return GameResult<void>::ok();
+    return GameResult<void>::ok(std::monostate{});
 }
 
 GameResult<Snapshot> SnapshotManager::loadLatest() const {
@@ -247,16 +265,15 @@ GameResult<Snapshot> SnapshotManager::loadLatest() const {
     auto files = impl_->listSnapshots();
     if (files.empty()) {
         return GameResult<Snapshot>::err(
-            GameError(ErrorCode::SnapshotReadFailed, "no snapshots found"));
+            makeError(ErrorCode::SnapshotReadFailed, "no snapshots found"));
     }
 
-    // Load the newest (last sorted) snapshot.
     const auto& latestPath = files.back();
 
     std::ifstream file(latestPath, std::ios::binary);
     if (!file) {
         return GameResult<Snapshot>::err(
-            GameError(ErrorCode::SnapshotReadFailed, "cannot open snapshot file"));
+            makeError(ErrorCode::SnapshotReadFailed, "cannot open snapshot file"));
     }
 
     auto fileSize = std::filesystem::file_size(latestPath);
@@ -265,7 +282,7 @@ GameResult<Snapshot> SnapshotManager::loadLatest() const {
 
     if (static_cast<std::size_t>(file.gcount()) < fileSize) {
         return GameResult<Snapshot>::err(
-            GameError(ErrorCode::SnapshotCorrupted, "snapshot file read incomplete"));
+            makeError(ErrorCode::SnapshotCorrupted, "snapshot file read incomplete"));
     }
 
     return deserializeSnapshot(data);

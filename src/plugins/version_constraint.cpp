@@ -10,8 +10,8 @@
 #include <charconv>
 
 using cgs::foundation::ErrorCode;
-using cgs::foundation::GameError;
 using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
 namespace cgs::plugin {
 
@@ -30,7 +30,7 @@ GameResult<Version> ParseVersion(std::string_view str) {
 
     if (str.empty()) {
         return GameResult<Version>::err(
-            GameError(ErrorCode::InvalidArgument, "Empty version string"));
+            makeError(ErrorCode::InvalidArgument, "Empty version string"));
     }
 
     // Parse major.
@@ -40,7 +40,7 @@ GameResult<Version> ParseVersion(std::string_view str) {
         std::from_chars(majorStr.data(), majorStr.data() + majorStr.size(), ver.major);
     if (ecMaj != std::errc()) {
         return GameResult<Version>::err(
-            GameError(ErrorCode::InvalidArgument, "Invalid major version: " + std::string(str)));
+            makeError(ErrorCode::InvalidArgument, "Invalid major version: " + std::string(str)));
     }
 
     if (dotPos == std::string_view::npos) {
@@ -55,7 +55,7 @@ GameResult<Version> ParseVersion(std::string_view str) {
         std::from_chars(minorStr.data(), minorStr.data() + minorStr.size(), ver.minor);
     if (ecMin != std::errc()) {
         return GameResult<Version>::err(
-            GameError(ErrorCode::InvalidArgument, "Invalid minor version: " + std::string(str)));
+            makeError(ErrorCode::InvalidArgument, "Invalid minor version: " + std::string(str)));
     }
 
     if (dotPos == std::string_view::npos) {
@@ -67,7 +67,7 @@ GameResult<Version> ParseVersion(std::string_view str) {
     auto [pPat, ecPat] = std::from_chars(str.data(), str.data() + str.size(), ver.patch);
     if (ecPat != std::errc()) {
         return GameResult<Version>::err(
-            GameError(ErrorCode::InvalidArgument, "Invalid patch version: " + std::string(str)));
+            makeError(ErrorCode::InvalidArgument, "Invalid patch version: " + std::string(str)));
     }
 
     return GameResult<Version>::ok(ver);
@@ -102,7 +102,7 @@ GameResult<VersionConstraint> VersionConstraint::Parse(std::string_view spec) {
 
     if (spec.empty()) {
         return GameResult<VersionConstraint>::err(
-            GameError(ErrorCode::InvalidArgument, "Empty constraint string"));
+            makeError(ErrorCode::InvalidArgument, "Empty constraint string"));
     }
 
     VersionConstraint constraint;
@@ -132,7 +132,7 @@ GameResult<VersionConstraint> VersionConstraint::Parse(std::string_view spec) {
     }
 
     auto verResult = ParseVersion(spec);
-    if (verResult.hasError()) {
+    if (verResult.is_err()) {
         return GameResult<VersionConstraint>::err(verResult.error());
     }
     constraint.version = verResult.value();
@@ -189,7 +189,7 @@ GameResult<DependencySpec> DependencySpec::Parse(std::string_view dep) {
 
     if (dep.empty()) {
         return GameResult<DependencySpec>::err(
-            GameError(ErrorCode::InvalidArgument, "Empty dependency string"));
+            makeError(ErrorCode::InvalidArgument, "Empty dependency string"));
     }
 
     DependencySpec spec;
@@ -211,7 +211,7 @@ GameResult<DependencySpec> DependencySpec::Parse(std::string_view dep) {
     }
 
     if (spec.name.empty()) {
-        return GameResult<DependencySpec>::err(GameError(
+        return GameResult<DependencySpec>::err(makeError(
             ErrorCode::InvalidArgument, "Missing plugin name in dependency: " + std::string(dep)));
     }
 
@@ -223,7 +223,7 @@ GameResult<DependencySpec> DependencySpec::Parse(std::string_view dep) {
         auto part = remaining.substr(0, commaPos);
 
         auto constraintResult = VersionConstraint::Parse(part);
-        if (constraintResult.hasError()) {
+        if (constraintResult.is_err()) {
             return GameResult<DependencySpec>::err(constraintResult.error());
         }
         spec.constraints.push_back(constraintResult.value());

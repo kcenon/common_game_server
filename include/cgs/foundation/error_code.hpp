@@ -1,210 +1,259 @@
 #pragma once
 
 /// @file error_code.hpp
-/// @brief Categorized error codes for the game server framework.
+/// @brief Categorized negative error codes and kcenon error_category for CGS.
 
 #include <cstdint>
+#include <kcenon/common/error/error_category.h>
+#include <kcenon/common/patterns/result.h>
+#include <string>
 #include <string_view>
 
 namespace cgs::foundation {
 
-/// Error codes categorized by subsystem using hex ranges.
+/// Error codes categorized by subsystem using negative 100-code blocks in [-2599, -1000].
 ///
-/// Each subsystem occupies a 256-value range (0x100), making it possible
-/// to determine the error source from the code value alone.
-enum class ErrorCode : uint32_t {
-    // General (0x0000 - 0x00FF)
-    Success = 0x0000,
-    Unknown = 0x0001,
-    InvalidArgument = 0x0002,
-    NotFound = 0x0003,
-    AlreadyExists = 0x0004,
-    NotImplemented = 0x0005,
+/// Follows kcenon::common::error conventions:
+///   - 0 represents Success.
+///   - Negative values represent errors (-1..-999 are allocated to kcenon core
+///     systems, pacs_system, and file_trans_system; -1000+ is reserved for
+///     downstream systems).
+///   - Each CGS subsystem occupies a 100-value negative block so the error
+///     source can be determined directly from the numeric value.
+enum class ErrorCode : int {
+    // Success
+    Success = 0,
 
-    // Network (0x0100 - 0x01FF)
-    NetworkError = 0x0100,
-    ConnectionFailed = 0x0101,
-    ConnectionLost = 0x0102,
-    Timeout = 0x0103,
-    SendFailed = 0x0104,
-    ListenFailed = 0x0105,
-    SessionNotFound = 0x0106,
-    InvalidMessage = 0x0107,
-    TlsHandshakeFailed = 0x0108,
-    TlsCertificateInvalid = 0x0109,
-    TlsNotSupported = 0x010A,
+    // General (-1000 to -1099)
+    Unknown = -1001,
+    InvalidArgument = -1002,
+    NotFound = -1003,
+    AlreadyExists = -1004,
+    NotImplemented = -1005,
 
-    // Database (0x0200 - 0x02FF)
-    DatabaseError = 0x0200,
-    QueryFailed = 0x0201,
-    TransactionFailed = 0x0202,
-    ConnectionPoolExhausted = 0x0203,
-    ConnectionPoolTimeout = 0x0204,
-    NotConnected = 0x0205,
-    PreparedStatementFailed = 0x0206,
+    // Network (-1100 to -1199)
+    NetworkError = -1100,
+    ConnectionFailed = -1101,
+    ConnectionLost = -1102,
+    Timeout = -1103,
+    SendFailed = -1104,
+    ListenFailed = -1105,
+    SessionNotFound = -1106,
+    InvalidMessage = -1107,
+    TlsHandshakeFailed = -1108,
+    TlsCertificateInvalid = -1109,
+    TlsNotSupported = -1110,
 
-    // ECS (0x0300 - 0x03FF)
-    EntityNotFound = 0x0300,
-    ComponentNotFound = 0x0301,
-    SystemError = 0x0302,
+    // Database (-1200 to -1299)
+    DatabaseError = -1200,
+    QueryFailed = -1201,
+    TransactionFailed = -1202,
+    ConnectionPoolExhausted = -1203,
+    ConnectionPoolTimeout = -1204,
+    NotConnected = -1205,
+    PreparedStatementFailed = -1206,
 
-    // Plugin (0x0400 - 0x04FF)
-    PluginLoadFailed = 0x0400,
-    PluginNotFound = 0x0401,
-    DependencyError = 0x0402,
-    PluginAlreadyLoaded = 0x0403,
-    PluginInvalidState = 0x0404,
-    PluginVersionMismatch = 0x0405,
-    PluginInitFailed = 0x0406,
-    HotReloadFailed = 0x0407,
-    HotReloadDisabled = 0x0408,
-    StateSerializationFailed = 0x0409,
-    StateDeserializationFailed = 0x040A,
+    // ECS (-1300 to -1399)
+    EntityNotFound = -1300,
+    ComponentNotFound = -1301,
+    SystemError = -1302,
 
-    // Auth (0x0500 - 0x05FF)
-    AuthenticationFailed = 0x0500,
-    TokenExpired = 0x0501,
-    InvalidToken = 0x0502,
-    PermissionDenied = 0x0503,
-    UserAlreadyExists = 0x0504,
-    InvalidEmail = 0x0505,
-    WeakPassword = 0x0506,
-    RateLimitExceeded = 0x0507,
-    TokenRevoked = 0x0508,
-    InvalidCredentials = 0x0509,
-    RefreshTokenExpired = 0x050A,
-    InvalidUsername = 0x050B,
+    // Plugin (-1400 to -1499)
+    PluginLoadFailed = -1400,
+    PluginNotFound = -1401,
+    DependencyError = -1402,
+    PluginAlreadyLoaded = -1403,
+    PluginInvalidState = -1404,
+    PluginVersionMismatch = -1405,
+    PluginInitFailed = -1406,
+    HotReloadFailed = -1407,
+    HotReloadDisabled = -1408,
+    StateSerializationFailed = -1409,
+    StateDeserializationFailed = -1410,
 
-    // Config (0x0600 - 0x06FF)
-    ConfigLoadFailed = 0x0600,
-    ConfigKeyNotFound = 0x0601,
-    ConfigTypeMismatch = 0x0602,
+    // Auth (-1500 to -1599)
+    AuthenticationFailed = -1500,
+    TokenExpired = -1501,
+    InvalidToken = -1502,
+    PermissionDenied = -1503,
+    UserAlreadyExists = -1504,
+    InvalidEmail = -1505,
+    WeakPassword = -1506,
+    RateLimitExceeded = -1507,
+    TokenRevoked = -1508,
+    InvalidCredentials = -1509,
+    RefreshTokenExpired = -1510,
+    InvalidUsername = -1511,
 
-    // Thread (0x0700 - 0x07FF)
-    ThreadError = 0x0700,
-    JobScheduleFailed = 0x0701,
-    JobNotFound = 0x0702,
-    JobCancelled = 0x0703,
-    JobTimeout = 0x0704,
-    JobDependencyFailed = 0x0705,
+    // Config (-1600 to -1699)
+    ConfigLoadFailed = -1600,
+    ConfigKeyNotFound = -1601,
+    ConfigTypeMismatch = -1602,
 
-    // Logger (0x0800 - 0x08FF)
-    LoggerError = 0x0800,
-    LoggerNotInitialized = 0x0801,
-    LoggerFlushFailed = 0x0802,
+    // Thread (-1700 to -1799)
+    ThreadError = -1700,
+    JobScheduleFailed = -1701,
+    JobNotFound = -1702,
+    JobCancelled = -1703,
+    JobTimeout = -1704,
+    JobDependencyFailed = -1705,
 
-    // Monitoring (0x0900 - 0x09FF)
-    MonitoringError = 0x0900,
-    MetricNotFound = 0x0901,
-    InvalidMetricType = 0x0902,
-    HistogramNotRegistered = 0x0903,
+    // Logger (-1800 to -1899)
+    LoggerError = -1800,
+    LoggerNotInitialized = -1801,
+    LoggerFlushFailed = -1802,
 
-    // Serialization (0x0A00 - 0x0AFF)
-    SerializationError = 0x0A00,
-    InvalidBinaryData = 0x0A01,
-    InvalidJsonData = 0x0A02,
+    // Monitoring (-1900 to -1999)
+    MonitoringError = -1900,
+    MetricNotFound = -1901,
+    InvalidMetricType = -1902,
+    HistogramNotRegistered = -1903,
 
-    // GameServer (0x0B00 - 0x0BFF)
-    GameServerError = 0x0B00,
-    MapInstanceNotFound = 0x0B01,
-    MapInstanceLimitReached = 0x0B02,
-    MapInstanceInvalidState = 0x0B03,
-    GameLoopAlreadyRunning = 0x0B04,
-    GameLoopNotRunning = 0x0B05,
-    PlayerAlreadyInWorld = 0x0B06,
-    PlayerNotInWorld = 0x0B07,
-    InstanceFull = 0x0B08,
-    SystemSchedulerBuildFailed = 0x0B09,
+    // Serialization (-2000 to -2099)
+    SerializationError = -2000,
+    InvalidBinaryData = -2001,
+    InvalidJsonData = -2002,
 
-    // Lobby (0x0C00 - 0x0CFF)
-    LobbyError = 0x0C00,
-    QueueFull = 0x0C01,
-    AlreadyInQueue = 0x0C02,
-    NotInQueue = 0x0C03,
-    InvalidRating = 0x0C04,
-    PartyNotFound = 0x0C05,
-    PartyFull = 0x0C06,
-    PlayerAlreadyInParty = 0x0C07,
-    NotPartyLeader = 0x0C08,
-    LobbyNotStarted = 0x0C09,
-    LobbyAlreadyStarted = 0x0C0A,
-    NoServerAvailable = 0x0C0B,
-    PlayerNotInParty = 0x0C0C,
+    // GameServer (-2100 to -2199)
+    GameServerError = -2100,
+    MapInstanceNotFound = -2101,
+    MapInstanceLimitReached = -2102,
+    MapInstanceInvalidState = -2103,
+    GameLoopAlreadyRunning = -2104,
+    GameLoopNotRunning = -2105,
+    PlayerAlreadyInWorld = -2106,
+    PlayerNotInWorld = -2107,
+    InstanceFull = -2108,
+    SystemSchedulerBuildFailed = -2109,
 
-    // DBProxy (0x0D00 - 0x0DFF)
-    DBProxyError = 0x0D00,
-    CacheMiss = 0x0D01,
-    CacheInvalidation = 0x0D02,
-    ReplicaUnavailable = 0x0D03,
-    PrimaryUnavailable = 0x0D04,
-    QueryRoutingFailed = 0x0D05,
-    DBProxyNotStarted = 0x0D06,
+    // Lobby (-2200 to -2299)
+    LobbyError = -2200,
+    QueueFull = -2201,
+    AlreadyInQueue = -2202,
+    NotInQueue = -2203,
+    InvalidRating = -2204,
+    PartyNotFound = -2205,
+    PartyFull = -2206,
+    PlayerAlreadyInParty = -2207,
+    NotPartyLeader = -2208,
+    LobbyNotStarted = -2209,
+    LobbyAlreadyStarted = -2210,
+    NoServerAvailable = -2211,
+    PlayerNotInParty = -2212,
 
-    // Gateway (0x0E00 - 0x0EFF)
-    GatewayError = 0x0E00,
-    GatewayNotStarted = 0x0E01,
-    GatewayAlreadyStarted = 0x0E02,
-    ConnectionLimitReached = 0x0E03,
-    ClientNotAuthenticated = 0x0E04,
-    RouteNotFound = 0x0E05,
-    MigrationFailed = 0x0E06,
-    GatewayRateLimited = 0x0E07,
-    AuthTimeoutExpired = 0x0E08,
+    // DBProxy (-2300 to -2399)
+    DBProxyError = -2300,
+    CacheMiss = -2301,
+    CacheInvalidation = -2302,
+    ReplicaUnavailable = -2303,
+    PrimaryUnavailable = -2304,
+    QueryRoutingFailed = -2305,
+    DBProxyNotStarted = -2306,
 
-    // Persistence (0x0F00 - 0x0FFF)
-    PersistenceError = 0x0F00,
-    WalWriteFailed = 0x0F01,
-    WalReadFailed = 0x0F02,
-    WalCorrupted = 0x0F03,
-    WalTruncateFailed = 0x0F04,
-    SnapshotWriteFailed = 0x0F05,
-    SnapshotReadFailed = 0x0F06,
-    SnapshotCorrupted = 0x0F07,
-    RecoveryFailed = 0x0F08,
-    PersistenceNotStarted = 0x0F09,
-    PersistenceAlreadyStarted = 0x0F0A,
+    // Gateway (-2400 to -2499)
+    GatewayError = -2400,
+    GatewayNotStarted = -2401,
+    GatewayAlreadyStarted = -2402,
+    ConnectionLimitReached = -2403,
+    ClientNotAuthenticated = -2404,
+    RouteNotFound = -2405,
+    MigrationFailed = -2406,
+    GatewayRateLimited = -2407,
+    AuthTimeoutExpired = -2408,
+
+    // Persistence (-2500 to -2599)
+    PersistenceError = -2500,
+    WalWriteFailed = -2501,
+    WalReadFailed = -2502,
+    WalCorrupted = -2503,
+    WalTruncateFailed = -2504,
+    SnapshotWriteFailed = -2505,
+    SnapshotReadFailed = -2506,
+    SnapshotCorrupted = -2507,
+    RecoveryFailed = -2508,
+    PersistenceNotStarted = -2509,
+    PersistenceAlreadyStarted = -2510,
 };
 
 /// Return the subsystem name for a given error code.
-constexpr std::string_view errorSubsystem(ErrorCode code) {
-    auto value = static_cast<uint32_t>(code);
-    auto category = value & 0xFF00;
-    switch (category) {
-        case 0x0000:
+[[nodiscard]] constexpr std::string_view errorSubsystem(ErrorCode code) noexcept {
+    const int value = static_cast<int>(code);
+    if (value == 0) {
+        return "General";
+    }
+    if (value > 0) {
+        return "Unknown";
+    }
+    switch ((-value) / 100) {
+        case 10:
             return "General";
-        case 0x0100:
+        case 11:
             return "Network";
-        case 0x0200:
+        case 12:
             return "Database";
-        case 0x0300:
+        case 13:
             return "ECS";
-        case 0x0400:
+        case 14:
             return "Plugin";
-        case 0x0500:
+        case 15:
             return "Auth";
-        case 0x0600:
+        case 16:
             return "Config";
-        case 0x0700:
+        case 17:
             return "Thread";
-        case 0x0800:
+        case 18:
             return "Logger";
-        case 0x0900:
+        case 19:
             return "Monitoring";
-        case 0x0A00:
+        case 20:
             return "Serialization";
-        case 0x0B00:
+        case 21:
             return "GameServer";
-        case 0x0C00:
+        case 22:
             return "Lobby";
-        case 0x0D00:
+        case 23:
             return "DBProxy";
-        case 0x0E00:
+        case 24:
             return "Gateway";
-        case 0x0F00:
+        case 25:
             return "Persistence";
         default:
             return "Unknown";
     }
+}
+
+/// Extract typed ErrorCode from a kcenon::common::error_info.
+[[nodiscard]] constexpr ErrorCode errorCode(const kcenon::common::error_info& err) noexcept {
+    return static_cast<ErrorCode>(err.code);
+}
+
+/// Decentralized kcenon::common::error_category implementation for common_game_server.
+class cgs_error_category final : public kcenon::common::error_category {
+public:
+    [[nodiscard]] static const cgs_error_category& instance() noexcept {
+        static const cgs_error_category inst;
+        return inst;
+    }
+
+    [[nodiscard]] std::string_view name() const noexcept override { return "cgs"; }
+
+    [[nodiscard]] std::string message(int code) const override {
+        const auto ec = static_cast<ErrorCode>(code);
+        if (ec == ErrorCode::Success) {
+            return "Success";
+        }
+        const auto subsystem = errorSubsystem(ec);
+        return std::string(subsystem) + " error (" + std::to_string(code) + ")";
+    }
+
+private:
+    cgs_error_category() = default;
+};
+
+/// Create a category-backed typed_error_code from a CGS ErrorCode.
+[[nodiscard]] inline kcenon::common::typed_error_code make_typed_error_code(
+    ErrorCode code) noexcept {
+    return kcenon::common::typed_error_code(static_cast<int>(code), cgs_error_category::instance());
 }
 
 }  // namespace cgs::foundation

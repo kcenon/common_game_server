@@ -1,12 +1,13 @@
-#include <gtest/gtest.h>
+#include "cgs/foundation/monitoring_adapter.hpp"
+
+#include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_result.hpp"
 
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "cgs/foundation/monitoring_adapter.hpp"
-#include "cgs/foundation/error_code.hpp"
-#include "cgs/foundation/game_error.hpp"
+#include <gtest/gtest.h>
 
 using namespace cgs::foundation;
 
@@ -21,10 +22,10 @@ TEST(MonitoringErrorCodeTest, SubsystemLookup) {
     EXPECT_EQ(errorSubsystem(ErrorCode::HistogramNotRegistered), "Monitoring");
 }
 
-TEST(MonitoringErrorCodeTest, GameErrorSubsystem) {
-    GameError err(ErrorCode::MetricNotFound, "metric not found");
-    EXPECT_EQ(err.subsystem(), "Monitoring");
-    EXPECT_EQ(err.message(), "metric not found");
+TEST(MonitoringErrorCodeTest, ErrorInfoSubsystem) {
+    auto err = makeError(ErrorCode::MetricNotFound, "metric not found");
+    EXPECT_EQ(err.module, "Monitoring");
+    EXPECT_EQ(err.message, "metric not found");
 }
 
 // ===========================================================================
@@ -113,8 +114,7 @@ TEST_F(GameMetricsTest, GaugeOverwrite) {
 // ===========================================================================
 
 TEST_F(GameMetricsTest, HistogramRegisterAndRecord) {
-    metrics_.registerHistogram("cgs_tick_ms",
-                               HistogramBuckets{{1, 5, 10, 50, 100}});
+    metrics_.registerHistogram("cgs_tick_ms", HistogramBuckets{{1, 5, 10, 50, 100}});
     metrics_.recordHistogram("cgs_tick_ms", 3.0);
     metrics_.recordHistogram("cgs_tick_ms", 7.5);
     metrics_.recordHistogram("cgs_tick_ms", 75.0);
@@ -147,9 +147,9 @@ TEST_F(GameMetricsTest, HistogramUnregisteredRecordIsNoop) {
 
 TEST_F(GameMetricsTest, HistogramBucketCounts) {
     metrics_.registerHistogram("latency", HistogramBuckets{{10, 50, 100}});
-    metrics_.recordHistogram("latency", 5.0);   // le=10, le=50, le=100, +Inf
-    metrics_.recordHistogram("latency", 30.0);  // le=50, le=100, +Inf
-    metrics_.recordHistogram("latency", 200.0); // +Inf only
+    metrics_.recordHistogram("latency", 5.0);    // le=10, le=50, le=100, +Inf
+    metrics_.recordHistogram("latency", 30.0);   // le=50, le=100, +Inf
+    metrics_.recordHistogram("latency", 200.0);  // +Inf only
 
     auto output = metrics_.scrape();
     EXPECT_TRUE(output.find("latency_bucket{le=\"10\"} 1") != std::string::npos);
@@ -199,8 +199,7 @@ TEST_F(GameMetricsTest, TraceSpanDurationMeasurable) {
     metrics_.endSpan(span);
 
     auto elapsed = std::chrono::steady_clock::now() - span.startTime;
-    EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
-              10);
+    EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 10);
 }
 
 // ===========================================================================
@@ -351,7 +350,6 @@ TEST_F(GameMetricsTest, ResetClearsAll) {
 // ===========================================================================
 
 TEST(MonitoringAdapterTest, AggregateHeaderIncludesAll) {
-    // Verify that monitoring_adapter.hpp includes all metric types
     GameMetrics metrics;
     HistogramBuckets buckets = HistogramBuckets::defaultLatency();
     TraceSpan span{};
@@ -360,4 +358,56 @@ TEST(MonitoringAdapterTest, AggregateHeaderIncludesAll) {
     EXPECT_FALSE(buckets.boundaries.empty());
     EXPECT_EQ(span.id, 0u);
     EXPECT_EQ(result.status, HealthStatus::Healthy);
+}
+
+// ===========================================================================
+// M10 Distributed Tracing & Bounded Label Cardinality
+// ===========================================================================
+
+TEST_F(GameMetricsTest, DistributedTracingW3cTraceparentPropagation) {
+    auto root = metrics_.startSpan("gateway.login");
+    EXPECT_EQ(root.traceId.size(), 32u);
+    EXPECT_EQ(root.spanId.size(), 16u);
+    EXPECT_TRUE(root.parentSpanId.empty());
+
+    const auto header = root.traceparent();
+    ASSERT_EQ(header.size(), 55u);
+    EXPECT_EQ(header.substr(0, 3), "00-");
+    EXPECT_EQ(header.substr(3, 32), root.traceId);
+    EXPECT_EQ(header.substr(36, 16), root.spanId);
+
+    auto child = metrics_.startChildSpan(root, "auth.verify");
+    EXPECT_EQ(child.traceId, root.traceId);
+    EXPECT_EQ(child.parentSpanId, root.spanId);
+    EXPECT_NE(child.spanId, root.spanId);
+
+    auto remote = metrics_.startSpanFromTraceparent(header, "dbproxy.query");
+    EXPECT_EQ(remote.traceId, root.traceId);
+    EXPECT_EQ(remote.parentSpanId, root.spanId);
+    EXPECT_NE(remote.spanId, root.spanId);
+
+    metrics_.endSpan(remote);
+    metrics_.endSpan(child);
+    metrics_.endSpan(root);
+    EXPECT_TRUE(remote.ended);
+    EXPECT_TRUE(child.ended);
+    EXPECT_TRUE(root.ended);
+}
+
+TEST_F(GameMetricsTest, HighCardinalityTagsAreStripped) {
+    MetricTags raw = {
+        {"service", "gateway"},
+        {"player_id", "99999"},
+        {"session_id", "sess-123"},
+        {"entity_id", "42"},
+    };
+    auto sanitized = GameMetrics::sanitizeTags(raw);
+    EXPECT_EQ(sanitized.size(), 1u);
+    EXPECT_EQ(sanitized.at("service"), "gateway");
+
+    metrics_.incrementCounter("cgs_tagged_requests_total", 3, raw);
+    auto output = metrics_.scrape();
+    EXPECT_NE(output.find("service=\"gateway\""), std::string::npos);
+    EXPECT_EQ(output.find("player_id"), std::string::npos);
+    EXPECT_EQ(output.find("session_id"), std::string::npos);
 }

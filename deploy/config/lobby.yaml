@@ -9,3 +9,6 @@ lobby:
     expansion_step: 50
     expansion_interval_seconds: 10
     max_queue_size: 10000
+  rpc:
+    bind_address: "0.0.0.0"
+    port: 9002

@@ -430,10 +430,29 @@ add_executable(cgs_foundation_network_integration_tests
 )
 target_link_libraries(cgs_foundation_network_integration_tests PRIVATE
     cgs::foundation_network
+    cgs::service_runner
     network_system::network_system
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_foundation_network_integration_tests
+    PROPERTIES LABELS "integration"
+)
+
+# Integration tests - 5-service distributed gRPC/QUIC mesh
+add_executable(cgs_service_distributed_mesh_integration_tests
+    integration/service/distributed_mesh_integration_test.cpp
+)
+target_link_libraries(cgs_service_distributed_mesh_integration_tests PRIVATE
+    cgs::service_gateway
+    cgs::service_auth
+    cgs::service_lobby
+    cgs::service_game
+    cgs::service_dbproxy
+    cgs::service_runner
+    network_system::network_system
+    GTest::gtest_main
+)
+gtest_discover_tests(cgs_service_distributed_mesh_integration_tests
     PROPERTIES LABELS "integration"
 )
 

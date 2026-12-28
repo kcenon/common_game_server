@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,7 @@
 namespace cgs::service {
 
 class AuthServer;
+class AuthGrpcClient;
 
 // -- Action types returned by message handling --------------------------------
 
@@ -95,6 +97,7 @@ struct GatewayStats {
 class GatewayServer {
 public:
     GatewayServer(GatewayConfig config, std::shared_ptr<AuthServer> authServer);
+    GatewayServer(GatewayConfig config, std::shared_ptr<AuthGrpcClient> authClient);
 
     ~GatewayServer();
 
@@ -152,6 +155,10 @@ public:
     [[nodiscard]] std::vector<cgs::foundation::SessionId> cleanupExpiredAuth();
 
     // -- Statistics -----------------------------------------------------------
+
+    /// Get a snapshot of a single client session, if present.
+    [[nodiscard]] std::optional<ClientSession> getSession(
+        cgs::foundation::SessionId sessionId) const;
 
     /// Get a snapshot of current gateway statistics.
     [[nodiscard]] GatewayStats stats() const;

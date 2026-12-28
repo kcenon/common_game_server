@@ -1,11 +1,13 @@
 /// @file main.cpp
 /// @brief Auth service entry point.
 ///
-/// Standalone executable for the authentication service.
+/// Standalone executable for the authentication service exposing
+/// cgs.auth.v1.AuthService over gRPC/HTTP2+TLS.
 
 #include "cgs/foundation/config_manager.hpp"
 #include "cgs/foundation/game_database.hpp"
 #include "cgs/foundation/game_metrics.hpp"
+#include "cgs/service/auth_grpc.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/auth_types.hpp"
 #include "cgs/service/health_server.hpp"
@@ -111,6 +113,39 @@ std::optional<cgs::foundation::DatabaseConfig> buildAuthDatabaseConfig(
     return dbCfg;
 }
 
+cgs::service::ServiceRpcServerConfig buildAuthRpcConfig(
+    const cgs::foundation::ConfigManager& config) {
+    cgs::service::ServiceRpcServerConfig rpc;
+    rpc.serviceName = std::string(cgs::service::AuthGrpcServer::kServiceName);
+    rpc.port = 9001;
+
+    auto port = config.get<int>("auth.rpc.port");
+    if (port.is_ok() && port.value() >= 0 && port.value() <= 65535) {
+        rpc.port = static_cast<uint16_t>(port.value());
+    }
+    auto bindAddr = config.get<std::string>("auth.rpc.bind_address");
+    if (bindAddr.is_ok() && !bindAddr.value().empty()) {
+        rpc.bindAddress = std::move(bindAddr).value();
+    }
+    auto certPath = config.get<std::string>("auth.rpc.tls.cert_path");
+    if (certPath.is_ok()) {
+        rpc.tls.certPath = std::move(certPath).value();
+    }
+    auto keyPath = config.get<std::string>("auth.rpc.tls.key_path");
+    if (keyPath.is_ok()) {
+        rpc.tls.keyPath = std::move(keyPath).value();
+    }
+    auto caPath = config.get<std::string>("auth.rpc.tls.ca_path");
+    if (caPath.is_ok()) {
+        rpc.tls.caPath = std::move(caPath).value();
+    }
+    auto verifyPeer = config.get<bool>("auth.rpc.tls.verify_peer");
+    if (verifyPeer.is_ok()) {
+        rpc.tls.verifyPeer = verifyPeer.value();
+    }
+    return rpc;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -182,7 +217,18 @@ int main(int argc, char* argv[]) {
         tokenStore = std::make_shared<cgs::service::InMemoryTokenStore>();
     }
 
-    cgs::service::AuthServer server(authConfig, userRepo, tokenStore);
+    auto authServer = std::make_shared<cgs::service::AuthServer>(authConfig, userRepo, tokenStore);
+    cgs::service::AuthGrpcServer grpcServer(authServer, buildAuthRpcConfig(config));
+
+    auto rpcStart = grpcServer.start();
+    if (rpcStart.is_err()) {
+        std::cerr << "Failed to start auth gRPC server: " << rpcStart.error().message << "\n";
+        if (authDb) {
+            authDb->disconnect();
+        }
+        health.stop();
+        return EXIT_FAILURE;
+    }
 
     (void)bootstrap.registerShutdownHook("health_stop",
                                          [&](std::chrono::milliseconds) { health.stop(); });
@@ -190,13 +236,18 @@ int main(int argc, char* argv[]) {
         (void)bootstrap.registerShutdownHook(
             "auth_db_disconnect", [&](std::chrono::milliseconds) { authDb->disconnect(); });
     }
-    (void)bootstrap.registerShutdownHook(
-        "health_unready", [&](std::chrono::milliseconds) { health.setReady(false); });
+    (void)bootstrap.registerShutdownHook("auth_grpc_stop",
+                                         [&](std::chrono::milliseconds) { grpcServer.stop(); });
+    (void)bootstrap.registerShutdownHook("health_unready", [&](std::chrono::milliseconds) {
+        grpcServer.setServing(false);
+        health.setReady(false);
+    });
 
     health.setReady(true);
 
     std::cout << "Auth service started (config: " << configPath.string()
-              << ", health_port: " << health.port() << ")\n";
+              << ", grpc_port: " << grpcServer.boundPort() << ", health_port: " << health.port()
+              << ")\n";
 
     bootstrap.waitForShutdown();
 

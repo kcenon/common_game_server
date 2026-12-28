@@ -1,44 +1,69 @@
 /// @file main.cpp
 /// @brief Gateway service entry point.
 ///
-/// Standalone executable for the gateway server.
+/// Standalone executable for the gateway server: accepts client connections
+/// via GameNetworkManager (TCP, WebSocket, optional QUIC/DTLS) and delegates
+/// authentication and message forwarding to remote Auth, Lobby, and Game
+/// microservices over gRPC/HTTP2+TLS.
 
 #include "cgs/foundation/config_manager.hpp"
 #include "cgs/foundation/game_metrics.hpp"
-#include "cgs/service/auth_server.hpp"
-#include "cgs/service/auth_types.hpp"
+#include "cgs/service/auth_grpc.hpp"
+#include "cgs/service/game_grpc.hpp"
+#include "cgs/service/gateway_network_runtime.hpp"
 #include "cgs/service/gateway_server.hpp"
 #include "cgs/service/gateway_types.hpp"
 #include "cgs/service/health_server.hpp"
+#include "cgs/service/lobby_grpc.hpp"
+#include "cgs/service/service_rpc.hpp"
 #include "cgs/service/service_runner.hpp"
-#include "cgs/service/token_store.hpp"
-#include "cgs/service/user_repository.hpp"
 
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
 
 namespace {
 
-cgs::service::AuthConfig buildAuthConfig(const cgs::foundation::ConfigManager& config) {
-    cgs::service::AuthConfig cfg;
-
-    auto signingKey = config.get<std::string>("auth.signing_key");
-    if (signingKey.is_ok()) {
-        cfg.signingKey = std::move(signingKey).value();
+std::vector<cgs::service::RpcEndpoint> parseEndpointList(const std::string& csv,
+                                                         const std::string& fallback) {
+    std::vector<cgs::service::RpcEndpoint> out;
+    std::stringstream ss(csv.empty() ? fallback : csv);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        if (auto ep = cgs::service::parseRpcEndpoint(token); ep.has_value()) {
+            out.push_back(std::move(*ep));
+        }
     }
-
-    auto accessExpiry = config.get<int>("auth.access_token_expiry_seconds");
-    if (accessExpiry.is_ok()) {
-        cfg.accessTokenExpiry = std::chrono::seconds(accessExpiry.value());
+    if (out.empty()) {
+        if (auto ep = cgs::service::parseRpcEndpoint(fallback); ep.has_value()) {
+            out.push_back(std::move(*ep));
+        }
     }
+    return out;
+}
 
-    auto refreshExpiry = config.get<int>("auth.refresh_token_expiry_seconds");
-    if (refreshExpiry.is_ok()) {
-        cfg.refreshTokenExpiry = std::chrono::seconds(refreshExpiry.value());
+cgs::service::RpcTlsConfig buildRpcClientTls(const cgs::foundation::ConfigManager& config) {
+    cgs::service::RpcTlsConfig tls;
+    auto caPath = config.get<std::string>("gateway.rpc.tls.ca_path");
+    if (caPath.is_ok()) {
+        tls.caPath = std::move(caPath).value();
     }
-
-    return cfg;
+    auto certPath = config.get<std::string>("gateway.rpc.tls.cert_path");
+    if (certPath.is_ok()) {
+        tls.certPath = std::move(certPath).value();
+    }
+    auto keyPath = config.get<std::string>("gateway.rpc.tls.key_path");
+    if (keyPath.is_ok()) {
+        tls.keyPath = std::move(keyPath).value();
+    }
+    auto serverName = config.get<std::string>("gateway.rpc.tls.server_name");
+    if (serverName.is_ok() && !serverName.value().empty()) {
+        tls.serverName = std::move(serverName).value();
+    }
+    return tls;
 }
 
 cgs::service::GatewayConfig buildGatewayConfig(const cgs::foundation::ConfigManager& config) {
@@ -82,6 +107,47 @@ cgs::service::GatewayConfig buildGatewayConfig(const cgs::foundation::ConfigMana
     return cfg;
 }
 
+cgs::service::GatewayNetworkConfig buildNetworkConfig(const cgs::foundation::ConfigManager& config,
+                                                      const cgs::service::GatewayConfig& gwCfg) {
+    cgs::service::GatewayNetworkConfig net;
+    net.enableTcp = gwCfg.tcpPort > 0;
+    net.tcpPort = gwCfg.tcpPort;
+    net.enableWebSocket = gwCfg.webSocketPort > 0;
+    net.webSocketPort = gwCfg.webSocketPort;
+
+    auto quicPort = config.get<int>("gateway.quic_port");
+    if (quicPort.is_ok() && quicPort.value() > 0 && quicPort.value() <= 65535) {
+        net.enableQuic = true;
+        net.quicPort = static_cast<uint16_t>(quicPort.value());
+    }
+
+    auto dtlsPort = config.get<int>("gateway.dtls_port");
+    if (dtlsPort.is_ok() && dtlsPort.value() > 0 && dtlsPort.value() <= 65535) {
+        net.enableDtls = true;
+        net.dtlsPort = static_cast<uint16_t>(dtlsPort.value());
+    }
+
+    auto certPath = config.get<std::string>("gateway.tls.cert_path");
+    if (certPath.is_ok()) {
+        net.tls.certPath = std::move(certPath).value();
+    }
+    auto keyPath = config.get<std::string>("gateway.tls.key_path");
+    if (keyPath.is_ok()) {
+        net.tls.keyPath = std::move(keyPath).value();
+    }
+    auto caPath = config.get<std::string>("gateway.tls.ca_path");
+    if (caPath.is_ok()) {
+        net.tls.caPath = std::move(caPath).value();
+    }
+
+    auto maxPending = config.get<unsigned int>("gateway.max_pending_outbound_messages");
+    if (maxPending.is_ok()) {
+        net.maxPendingOutboundMessages = static_cast<std::size_t>(maxPending.value());
+    }
+
+    return net;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -100,7 +166,10 @@ int main(int argc, char* argv[]) {
     }
 
     auto& metrics = cgs::foundation::GameMetrics::instance();
-    cgs::service::HealthServer health({.port = 9100, .serviceName = "gateway"}, metrics);
+    cgs::service::HealthServerConfig healthCfg;
+    healthCfg.port = 9100;
+    healthCfg.serviceName = "gateway";
+    cgs::service::HealthServer health(healthCfg, metrics);
 
     auto healthResult = health.start();
     if (healthResult.is_err()) {
@@ -108,32 +177,91 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    auto authConfig = buildAuthConfig(config);
-    auto userRepo = std::make_shared<cgs::service::InMemoryUserRepository>();
-    auto tokenStore = std::make_shared<cgs::service::InMemoryTokenStore>();
-    auto authServer = std::make_shared<cgs::service::AuthServer>(authConfig, userRepo, tokenStore);
+    const auto rpcTls = buildRpcClientTls(config);
+
+    auto authEpStr = config.get<std::string>("gateway.rpc.auth_endpoint");
+    cgs::service::ServiceRpcClientConfig authRpcCfg;
+    authRpcCfg.clientId = "gateway-auth-client";
+    authRpcCfg.endpoints =
+        parseEndpointList(authEpStr.is_ok() ? authEpStr.value() : "", "127.0.0.1:9001");
+    authRpcCfg.tls = rpcTls;
+    auto authClient = std::make_shared<cgs::service::AuthGrpcClient>(authRpcCfg);
+
+    auto lobbyEpStr = config.get<std::string>("gateway.rpc.lobby_endpoint");
+    cgs::service::ServiceRpcClientConfig lobbyRpcCfg;
+    lobbyRpcCfg.clientId = "gateway-lobby-client";
+    lobbyRpcCfg.endpoints =
+        parseEndpointList(lobbyEpStr.is_ok() ? lobbyEpStr.value() : "", "127.0.0.1:9002");
+    lobbyRpcCfg.tls = rpcTls;
+    auto lobbyClient = std::make_shared<cgs::service::LobbyGrpcClient>(lobbyRpcCfg);
+
+    auto gameEpsStr = config.get<std::string>("gateway.rpc.game_endpoints");
+    cgs::service::ServiceRpcClientConfig gameRpcCfg;
+    gameRpcCfg.clientId = "gateway-game-client";
+    gameRpcCfg.endpoints =
+        parseEndpointList(gameEpsStr.is_ok() ? gameEpsStr.value() : "", "127.0.0.1:9010");
+    gameRpcCfg.lbPolicy = cgs::service::RpcLoadBalancePolicy::RoundRobin;
+    gameRpcCfg.tls = rpcTls;
+    auto gameClient = std::make_shared<cgs::service::GameGrpcClient>(gameRpcCfg);
+
+    // Best-effort initial connect; autoReconnect handles lazy connection if
+    // downstream pods finish starting after the gateway.
+    (void)authClient->connect();
+    (void)lobbyClient->connect();
+    (void)gameClient->connect();
 
     auto gwConfig = buildGatewayConfig(config);
-    cgs::service::GatewayServer gateway(gwConfig, authServer);
+    auto gateway = std::make_shared<cgs::service::GatewayServer>(gwConfig, authClient);
+    gateway->addRoute(0x0100, 0x01FF, "game", true);
+    gateway->addRoute(0x0200, 0x02FF, "lobby", true);
 
-    auto startResult = gateway.start();
+    auto startResult = gateway->start();
     if (startResult.is_err()) {
         std::cerr << "Failed to start gateway: " << startResult.error().message << "\n";
+        health.stop();
         return EXIT_FAILURE;
     }
 
-    // Hooks execute in LIFO order: unready -> gateway.stop -> health.stop.
+    auto netCfg = buildNetworkConfig(config, gwConfig);
+    std::optional<cgs::service::EphemeralTlsCerts> ephemeralTls;
+    if ((netCfg.enableQuic || netCfg.enableDtls) && !netCfg.tls.isValid()) {
+        auto certsRes = cgs::service::generateSelfSignedTlsCerts("gateway");
+        if (certsRes.is_ok()) {
+            ephemeralTls.emplace(std::move(certsRes).value());
+            netCfg.tls.certPath = ephemeralTls->certPath;
+            netCfg.tls.keyPath = ephemeralTls->keyPath;
+        }
+    }
+
+    cgs::service::GatewayNetworkRuntime runtime(gateway, netCfg, gameClient, lobbyClient);
+    auto runtimeRes = runtime.start();
+    if (runtimeRes.is_err()) {
+        std::cerr << "Failed to start gateway network runtime: " << runtimeRes.error().message
+                  << "\n";
+        gateway->stop();
+        health.stop();
+        return EXIT_FAILURE;
+    }
+
+    // Hooks execute in LIFO order: unready -> runtime -> gateway -> rpc clients -> health.
     (void)bootstrap.registerShutdownHook("health_stop",
                                          [&](std::chrono::milliseconds) { health.stop(); });
+    (void)bootstrap.registerShutdownHook("rpc_clients_disconnect", [&](std::chrono::milliseconds) {
+        gameClient->disconnect();
+        lobbyClient->disconnect();
+        authClient->disconnect();
+    });
     (void)bootstrap.registerShutdownHook("gateway_stop",
-                                         [&](std::chrono::milliseconds) { gateway.stop(); });
+                                         [&](std::chrono::milliseconds) { gateway->stop(); });
+    (void)bootstrap.registerShutdownHook("gateway_net_stop",
+                                         [&](std::chrono::milliseconds) { runtime.stop(); });
     (void)bootstrap.registerShutdownHook(
         "health_unready", [&](std::chrono::milliseconds) { health.setReady(false); });
 
     health.setReady(true);
 
     std::cout << "Gateway server started (tcp:" << gwConfig.tcpPort
-              << " ws:" << gwConfig.webSocketPort << ", health_port: 9100)\n";
+              << " ws:" << gwConfig.webSocketPort << ", health_port: " << health.port() << ")\n";
 
     bootstrap.waitForShutdown();
 

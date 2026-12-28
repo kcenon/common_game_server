@@ -17,12 +17,11 @@ data:
       min_password_length: 8
       rate_limit_max_attempts: 5
       rate_limit_window_seconds: 60
+      rpc:
+        bind_address: "0.0.0.0"
+        port: 9001
 
   gateway.yaml: |
-    auth:
-      signing_key: "injected-from-secret"
-      access_token_expiry_seconds: 900
-      refresh_token_expiry_seconds: 604800
     gateway:
       tcp_port: 8080
       websocket_port: 8081
@@ -31,6 +30,11 @@ data:
       rate_limit_refill_rate: 50
       max_connections: 10000
       idle_timeout_seconds: 300
+      max_pending_outbound_messages: 256
+      rpc:
+        auth_endpoint: "auth.cgs-system.svc.cluster.local:9001"
+        lobby_endpoint: "lobby.cgs-system.svc.cluster.local:9002"
+        game_endpoints: "game.cgs-system.svc.cluster.local:9010"
 
   game.yaml: |
     game:
@@ -38,6 +42,9 @@ data:
       max_instances: 1000
       spatial_cell_size: 32.0
       ai_tick_interval: 0.1
+      rpc:
+        bind_address: "0.0.0.0"
+        port: 9010
 
   lobby.yaml: |
     lobby:
@@ -50,6 +57,9 @@ data:
         expansion_step: 50
         expansion_interval_seconds: 10
         max_queue_size: 10000
+      rpc:
+        bind_address: "0.0.0.0"
+        port: 9002
 
   dbproxy.yaml: |
     dbproxy:
@@ -63,3 +73,6 @@ data:
         max_entries: 10000
         default_ttl_seconds: 300
       health_check_interval_seconds: 30
+      rpc:
+        bind_address: "0.0.0.0"
+        port: 9003

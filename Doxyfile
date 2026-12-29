@@ -3,8 +3,8 @@
 # Styled with the kcenon ecosystem doxygen-awesome theme.
 
 PROJECT_NAME           = "common_game_server"
-PROJECT_NUMBER         = "0.1.0"
-PROJECT_BRIEF          = "Unified Game Server Framework — Tier 3 of the kcenon ecosystem"
+PROJECT_NUMBER         = "2.0.0"
+PROJECT_BRIEF          = "Unified C++20 Game Server Framework on the kcenon 2.0.0 ecosystem"
 OUTPUT_DIRECTORY       = docs/api
 
 INPUT                  = include/cgs \

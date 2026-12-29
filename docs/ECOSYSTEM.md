@@ -2,85 +2,55 @@
 
 ## Position in kcenon Ecosystem
 
-**common_game_server** is the **Tier 3 application layer** of the kcenon
-ecosystem. It is a complete game server framework built on top of the entire
-kcenon foundation stack and exposes higher-level abstractions (ECS, plugin
-manager, microservices) to game studios.
+**common_game_server** v2.0.0 is an **application-tier framework** built on top
+of the **7 stable kcenon 2.0.0 foundation systems**. It delegates generic
+control/infrastructure concerns (error handling, DI, configuration, logging,
+metrics/tracing, database pooling, and Zero-Asio networking/gRPC) to kcenon
+2.0.0 while keeping its 20 Hz real-time ECS hot path, compact 6-byte game wire
+framing, and `IPlugin` boundary in-house.
 
 ```
-Tier 0   common_system          ◀── foundation interfaces
+Tier 0   common_system          ◀── Result<T>, DI, config, circuit breaker, event bus
             │
 Tier 1   thread_system          container_system
             │                       │
-Tier 2   logger_system          monitoring_system          database_system          network_system
-            │                       │                          │                         │
-            └───────────────────────┴──────────────────────────┴─────────────────────────┘
-                                                  │
-Tier 3   common_game_server     ◀── this project
+Tier 2   logger_system              │
+            │                       │
+Tier 3   monitoring_system      database_system (PostgreSQL + SQLite)
+            │                       │
+Tier 4   network_system (Zero-Asio TCP/UDP/WS/QUIC/DTLS, HTTP, gRPC/HTTP2+TLS)
+            │
+App      common_game_server 2.0.0  ◀── this project
 ```
 
-`common_game_server` is an **application leaf** — no other kcenon system
-depends on it. Game projects built on top of it are out-of-tree consumers
-(game studios, sample MMORPG plugins, etc.).
+`common_game_server` is an **application leaf** -- no other kcenon system
+depends on it. Alpha/beta/experimental modules (`messaging_system`,
+`file_trans_system`, Redis, MongoDB) are intentionally excluded.
 
-## Dependencies
+## Dependencies (7 Stable kcenon 2.0.0 Systems)
 
-| System | How It Is Used |
-|--------|---------------|
-| common_system | `Result<T, E>` error handling, DI container, event bus, error code registry, core interfaces |
-| thread_system | Foundation thread pool adapter (`IGameThreadPool`), DAG scheduler |
-| logger_system | Foundation logger adapter (`IGameLogger`), structured JSON output, correlation IDs |
-| network_system | Foundation network adapter (`IGameNetwork`), TCP server, WebSocket |
-| database_system | Foundation database adapter (`IGameDatabase`), PostgreSQL pool, prepared statements |
-| monitoring_system | Foundation monitor adapter (`IGameMonitor`), metrics, Prometheus exposition |
-| container_system | Type-safe state containers, SIMD serialization |
+| System | Version | License | How It Is Used |
+|--------|---------|---------|----------------|
+| common_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | `Result<T>`/`VoidResult`, negative `ErrorCode` category, `di::service_container`, `config_loader`/`config_watcher`, `cli_config_parser`, `circuit_breaker`, `simple_event_bus` |
+| thread_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | `typed_thread_pool`, `cancellation_token`, lock-free `token_bucket` |
+| container_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | `value_container` MessagePack/JSON serialization, `container_schema` |
+| logger_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | `logger`, `json_formatter`, `otel_context_storage`, crash-safe `signal_manager`, `audit_logger` |
+| monitoring_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | `performance_monitor`, `health_monitor`, `distributed_tracer`, `zipkin_exporter` |
+| database_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | `connection_pool`, PostgreSQL + SQLite wire-bound `select_prepared`/`execute_prepared` |
+| network_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | Zero-Asio TCP/UDP/WebSocket/QUIC/DTLS, `http_server`, HTTP/2+TLS `grpc_server`/`grpc_client` |
 
-Pinned versions: see [`../DEPENDENCY_MATRIX.md`](../DEPENDENCY_MATRIX.md).
+Pinned versions and commits: see [`../DEPENDENCY_MATRIX.md`](../DEPENDENCY_MATRIX.md).
 
 ## Dependent Systems
 
 | System | Relationship |
 |--------|-------------|
-| (none) | `common_game_server` is an application leaf — no kcenon system depends on it |
-
-## All Ecosystem Systems
-
-| System | Tier | Description | Docs |
-|--------|------|-------------|------|
-| common_system | 0 | Foundation interfaces, patterns, utilities | [Docs](https://kcenon.github.io/common_system/) |
-| thread_system | 1 | High-performance thread pool, DAG scheduling | [Docs](https://kcenon.github.io/thread_system/) |
-| container_system | 1 | Type-safe containers, SIMD serialization | [Docs](https://kcenon.github.io/container_system/) |
-| logger_system | 2 | Async logging, decorators, OpenTelemetry | [Docs](https://kcenon.github.io/logger_system/) |
-| monitoring_system | 2 | Metrics, tracing, alerts, plugins | [Docs](https://kcenon.github.io/monitoring_system/) |
-| database_system | 2 | Multi-backend DB (PostgreSQL, SQLite, MongoDB, Redis) | [Docs](https://kcenon.github.io/database_system/) |
-| network_system | 2 | TCP/UDP/WebSocket/HTTP2/QUIC/gRPC networking | [Docs](https://kcenon.github.io/network_system/) |
-| pacs_system | 3 | DICOM medical imaging | [Docs](https://kcenon.github.io/pacs_system/) |
-| **common_game_server** | **3** | **Game server framework with ECS, plugins, microservices** | [Docs](https://kcenon.github.io/common_game_server/) |
-
-## Why Use the kcenon Ecosystem?
-
-`common_game_server` benefits from the kcenon ecosystem in several ways:
-
-1. **Consistent error handling** — `Result<T, E>` flows through every layer; no exceptions
-2. **Production-tested foundations** — Each kcenon system is independently
-   benchmarked and stress-tested before being adopted as a dependency
-3. **Unified observability** — Logging, metrics, and tracing share correlation IDs
-4. **Pluggable interfaces** — Foundation adapters can be swapped (e.g., a mock
-   logger for tests, a structured JSON logger for production)
-5. **Build system consistency** — Same CMake presets, same vcpkg/Conan layout
-6. **Decoupled releases** — Each foundation system versions independently;
-   `common_game_server` pins to release tags for reproducibility
+| (none) | `common_game_server` is an application leaf -- no kcenon system depends on it |
 
 ## Compatibility Matrix
 
-| common_game_server | common_system | thread_system | logger_system | network_system | database_system | monitoring_system | container_system |
+| common_game_server | common_system | thread_system | container_system | logger_system | monitoring_system | database_system | network_system |
 |---|---|---|---|---|---|---|---|
-| 0.1.0 (current) | ≥ v0.2.0 | ≥ v0.2.0 | ≥ v0.2.0 | ≥ v0.2.0 | ≥ v0.2.0 | ≥ v0.2.0 | ≥ v0.2.0 |
+| 2.0.0 (current) | 2.0.0 | 2.0.0 | 2.0.0 | 2.0.0 | 2.0.0 | 2.0.0 | 2.0.0 |
 
 See [`../DEPENDENCY_MATRIX.md`](../DEPENDENCY_MATRIX.md) for the maintained version table.
-
-## Ecosystem Overview
-
-For the complete dependency graph and system selection guide, see the
-[Ecosystem Overview](https://kcenon.github.io/common_system/) maintained in
-`common_system` (Tier 0).

@@ -1,44 +1,49 @@
 # API Quick Reference
 
-A 1-page cheat sheet of the most-used `cgs::*` types and functions. For full
-details, see [`API_REFERENCE.md`](API_REFERENCE.md).
+A 1-page cheat sheet of the most-used `cgs::*` v2.0.0 types and functions. For
+full details, see [`API_REFERENCE.md`](API_REFERENCE.md).
 
 ## Headers
 
 ```cpp
-#include <cgs/cgs.hpp>          // Umbrella header (all submodules)
-#include <cgs/version.hpp>      // Version macros (CGS_VERSION_MAJOR, ...)
+#include <cgs/cgs.hpp>                              // Umbrella header
+#include <cgs/version.hpp>                          // CGS_VERSION_MAJOR == 2
 
-// Or import individual modules:
-#include <cgs/core/result.hpp>
-#include <cgs/foundation/game_logger.hpp>
-#include <cgs/foundation/game_foundation.hpp>
+// Individual modules:
+#include <cgs/foundation/game_result.hpp>           // GameResult<T> (= kcenon::common::Result<T>)
+#include <cgs/foundation/error_code.hpp>            // Negative ErrorCode [-2599, -1000]
+#include <cgs/foundation/game_logger.hpp>           // GameLogger, CorrelationScope
+#include <cgs/foundation/game_network_manager.hpp>  // TCP/UDP/WebSocket/QUIC/DTLS + backpressure
+#include <cgs/foundation/game_database.hpp>         // PostgreSQL + SQLite connection_pool
+#include <cgs/foundation/game_metrics.hpp>          // Metrics, health, W3C distributed tracing
+#include <cgs/foundation/game_serializer.hpp>       // value_container MessagePack/JSON
 #include <cgs/ecs/entity_manager.hpp>
 #include <cgs/ecs/system_scheduler.hpp>
-#include <cgs/game/combat_system.hpp>
-#include <cgs/plugin/game_plugin.hpp>
-#include <cgs/plugin/plugin_manager.hpp>
-#include <cgs/service/auth_server.hpp>
+#include <cgs/plugin/iplugin.hpp>
+#include <cgs/service/service_rpc.hpp>              // ServiceRpcServer / ServiceRpcClient (gRPC)
+#include <cgs/service/gateway_network_runtime.hpp>  // Client listeners -> Gateway -> gRPC
 ```
 
 ## Result and Error Handling
 
 ```cpp
-using cgs::core::Result;
+using cgs::foundation::ErrorCode;
+using cgs::foundation::GameResult;
+using cgs::foundation::makeError;
 
-Result<int, error_code> divide(int a, int b) {
-    if (b == 0) return cgs::core::error{error_code::div_by_zero, "b == 0"};
-    return a / b;
+GameResult<int> divide(int a, int b) {
+    if (b == 0) {
+        return GameResult<int>::err(makeError(ErrorCode::InvalidArgument, "division by zero"));
+    }
+    return GameResult<int>::ok(a / b);
 }
 
-auto r = divide(10, 0);
-if (r) { use(r.value()); } else { log(r.error()); }
-
-// Monadic composition
-divide(10, 2)
-    .and_then([](int x) { return divide(x, 1); })
-    .map([](int x) { return x * 2; })
-    .or_else([](auto e) { return Result<int, error_code>{42}; });
+auto r = divide(10, 2);
+if (r.is_ok()) {
+    int val = r.value();
+} else {
+    auto code = cgs::foundation::errorCode(r.error());
+}
 ```
 
 ## Foundation Adapters
@@ -46,109 +51,50 @@ divide(10, 2)
 ```cpp
 using namespace cgs::foundation;
 
-GameFoundation foundation = GameFoundation::create_default();
+GameLogger::instance().log(LogLevel::Info, LogCategory::Core, "server started");
 
-foundation.logger().info("server started");
-foundation.network().listen(8080);
-foundation.database().query("SELECT 1");
-foundation.thread_pool().submit([] { do_work(); });
-foundation.monitor().counter("requests_total").increment();
+GameNetworkManager net;
+(void)net.listen(8080, Protocol::TCP);
+
+GameDatabase db;
+DatabaseConfig dbCfg;
+dbCfg.connectionString = ":memory:";
+dbCfg.dbType = DatabaseType::SQLite;
+(void)db.connect(dbCfg);
+
+auto stmt = db.prepare("SELECT id, name FROM players WHERE id = $id");
+stmt.value().bindInt("id", 42);
+auto rows = db.query(stmt.value());
+
+GameMetrics::instance().incrementCounter("cgs_requests_total");
 ```
 
-## Entity-Component System
-
-```cpp
-using namespace cgs::ecs;
-
-EntityManager em;
-auto entity = em.create();
-
-em.add<Position>(entity, {10.0f, 20.0f});
-em.add<Velocity>(entity, {1.0f, 0.0f});
-
-// Query: iterate all entities with Position + Velocity
-em.query<Position, Velocity>().each([](auto& pos, const auto& vel) {
-    pos.x += vel.dx;
-    pos.y += vel.dy;
-});
-
-// System scheduler: parallel execution
-SystemScheduler sched;
-sched.add<MovementSystem>();
-sched.add<CombatSystem>().depends_on<MovementSystem>();
-sched.tick(em, 0.05f);  // 50 ms (20 Hz)
-```
-
-## Plugins
-
-```cpp
-using namespace cgs::plugin;
-
-class MyPlugin : public GamePlugin {
-public:
-    Result<void, error_code> on_load(PluginContext& ctx) override { ... }
-    Result<void, error_code> on_tick(float dt) override { ... }
-    Result<void, error_code> on_unload() override { ... }
-};
-
-PluginManager pm;
-auto r = pm.load("plugins/libmy_plugin.so");
-pm.tick(0.05f);  // forwards to all plugins
-```
-
-## Microservices
+## Inter-Service gRPC Mesh & Tracing
 
 ```cpp
 using namespace cgs::service;
 
-AuthServerConfig cfg;
-cfg.port = 8000;
-cfg.jwt_private_key_path = "config/keys/jwt_private.pem";
+ServiceRpcServerConfig srvCfg;
+srvCfg.port = 9001;
+AuthGrpcServer authRpc(authServer, srvCfg);
+(void)authRpc.start();
 
-AuthServer server(cfg, foundation);
-server.start();
-// ... runs until SIGINT
-server.stop();
-```
-
-## Common Patterns
-
-### Logging with correlation ID
-
-```cpp
-auto correlation_id = ctx.correlation_id();
-foundation.logger()
-    .with_correlation(correlation_id)
-    .info("processing request {}", request.id);
-```
-
-### Metric increment
-
-```cpp
-foundation.monitor()
-    .counter("auth_login_total")
-    .with_tag("result", "success")
-    .increment();
-```
-
-### Database query with prepared statement
-
-```cpp
-auto result = co_await foundation.database()
-    .prepare("SELECT id, name FROM users WHERE id = $1")
-    .bind(user_id)
-    .execute();
+ServiceRpcClientConfig cliCfg;
+cliCfg.endpoints.push_back({"127.0.0.1", authRpc.boundPort()});
+cliCfg.tls.caPath = authRpc.activeCertPath();
+AuthGrpcClient authClient(cliCfg);
+(void)authClient.connect();
 ```
 
 ## Build Macros
 
 ```cpp
-#if CGS_VERSION_MAJOR >= 1
-    // 1.x+ behavior
+#if CGS_VERSION_MAJOR >= 2
+    // v2.0.0+ kcenon 2.0.0 API
 #endif
 
 #if defined(CGS_HOT_RELOAD)
-    // Plugin hot reload enabled
+    // Plugin hot reload enabled (development only)
 #endif
 ```
 
@@ -156,5 +102,5 @@ auto result = co_await foundation.database()
 
 - Full API: [`API_REFERENCE.md`](API_REFERENCE.md)
 - Architecture: [`ARCHITECTURE.md`](ARCHITECTURE.md)
-- Tutorial: [`GETTING_STARTED.md`](GETTING_STARTED.md)
-- Plugin guide: [`guides/PLUGIN_DEVELOPMENT_GUIDE.md`](guides/PLUGIN_DEVELOPMENT_GUIDE.md)
+- Getting started: [`GETTING_STARTED.md`](GETTING_STARTED.md)
+- Benchmarks: [`BENCHMARKS.md`](BENCHMARKS.md)

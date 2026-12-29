@@ -1,54 +1,63 @@
 # Third-Party Licenses
 
 This file enumerates the third-party dependencies bundled with or required by
-`common_game_server` and their respective licenses.
+`common_game_server` v2.0.0 and their respective licenses.
 
 `common_game_server` itself is licensed under the [BSD 3-Clause License](LICENSE).
 
 ---
 
-## Runtime Dependencies (Conan-managed)
+## Runtime Dependencies (CMake / System / vcpkg)
 
 | Package | Version | License | Source |
 |---------|---------|---------|--------|
+| OpenSSL | 3.5.0+ | Apache-2.0 | https://github.com/openssl/openssl |
 | yaml-cpp | 0.8.0 | MIT | https://github.com/jbeder/yaml-cpp |
+| libpqxx | 7.9.2 | BSD-3-Clause | https://github.com/jtv/libpqxx |
+| libpq (PostgreSQL client) | 14+ | PostgreSQL | https://www.postgresql.org/ |
+| SQLite | 3.x | Public Domain | https://www.sqlite.org/ |
 
 ## Development & Test Dependencies
 
 | Package | Version | License | Source |
 |---------|---------|---------|--------|
-| googletest (gtest) | 1.15.0 | BSD-3-Clause | https://github.com/google/googletest |
-| google-benchmark | 1.9.1 | Apache-2.0 | https://github.com/google/benchmark |
+| googletest (gtest) | 1.15.2 | BSD-3-Clause | https://github.com/google/googletest |
 
-## Ecosystem Dependencies (kcenon, FetchContent / vcpkg)
+## Ecosystem Dependencies (kcenon 2.0.0, CMake / vcpkg / FetchContent)
 
-The following kcenon ecosystem libraries are pulled in via
-`cmake/kcenon_deps.cmake`. Each ships with its own LICENSE file.
+The following 7 stable kcenon 2.0.0 ecosystem libraries are resolved via
+`cmake/kcenon_deps.cmake`. Each ships with its own `LICENSE` and `NOTICE` file.
+Alpha, beta, and experimental modules (`messaging_system`, `file_trans_system`,
+Redis, and MongoDB backends) are excluded.
 
-| Library | License | Source |
-|---------|---------|--------|
-| common_system | BSD-3-Clause | https://github.com/kcenon/common_system |
-| thread_system | BSD-3-Clause | https://github.com/kcenon/thread_system |
-| logger_system | BSD-3-Clause | https://github.com/kcenon/logger_system |
-| network_system | BSD-3-Clause | https://github.com/kcenon/network_system |
-| database_system | BSD-3-Clause | https://github.com/kcenon/database_system |
-| monitoring_system | BSD-3-Clause | https://github.com/kcenon/monitoring_system |
-| container_system | BSD-3-Clause | https://github.com/kcenon/container_system |
+| Library | Version | License | Source |
+|---------|---------|---------|--------|
+| common_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | https://github.com/kcenon/common_system |
+| thread_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | https://github.com/kcenon/thread_system |
+| container_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | https://github.com/kcenon/container_system |
+| logger_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | https://github.com/kcenon/logger_system |
+| monitoring_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | https://github.com/kcenon/monitoring_system |
+| database_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | https://github.com/kcenon/database_system |
+| network_system | 2.0.0 | Apache-2.0 WITH LLVM-exception | https://github.com/kcenon/network_system |
 
 ## Notes
 
-- All third-party dependencies are dynamically resolved at build time and are
-  not vendored in this repository.
-- Transitive dependencies of the above packages may carry additional licenses;
-  consult each package's documentation for the full transitive license tree.
+- All third-party dependencies are resolved at build time via `find_package`,
+  local sibling checkouts, vcpkg manifest mode (`vcpkg.json`), or pinned
+  `FetchContent` commits and are not vendored in this repository.
+- Transitive dependencies (such as `simdutf` pulled by `thread_system`) carry
+  their own licenses; see [`docs/SOUP.md`](docs/SOUP.md) for the structured
+  Bill of Materials.
 - This file is updated whenever a dependency is added, removed, or version-
-  bumped. See [`SOUP.md`](docs/SOUP.md) for the structured Bill of Materials.
+  bumped.
 
 ## Compliance
 
 `common_game_server` complies with the obligations of all listed licenses:
 
-- **MIT / BSD-3-Clause**: License notices preserved in source distribution
-- **Apache-2.0**: NOTICE file maintained at [`NOTICES`](NOTICES)
+- **Apache-2.0 / Apache-2.0 WITH LLVM-exception**: Upstream `NOTICE`
+  attributions preserved in [`NOTICES`](NOTICES)
+- **MIT / BSD-3-Clause / PostgreSQL**: License notices preserved in source
+  distribution
 
 For inquiries regarding license compliance, contact: kcenon@naver.com

@@ -9,22 +9,23 @@
 
 > 한국어 문서: [README.kr.md](README.kr.md)
 
-A unified, production-ready C++20 game server framework combining proven
-patterns from multiple game server implementations. Built as the **Tier 3
-application layer** of the [kcenon ecosystem](docs/ECOSYSTEM.md).
+A unified, production-ready C++20 game server framework (v2.0.0) built
+directly on the **7 stable [kcenon 2.0.0](docs/ECOSYSTEM.md) foundation
+systems** (`common_system`, `thread_system`, `container_system`,
+`logger_system`, `monitoring_system`, `database_system`, `network_system`).
 
 ## Key Features
 
-- **Entity-Component System (ECS)** — Data-oriented design with parallel execution and component queries
-- **Plugin Architecture** — Hot-reloadable plugins with dependency resolution and event communication
-- **Microservices** — 5 horizontally scalable services (Auth, Gateway, Game, Lobby, DBProxy)
-- **7 Foundation Adapters** — Logging, networking, database, threading, monitoring, serialization, common utilities
-- **Game Logic Systems** — Object, Combat, World, AI (BehaviorTree), Quest, Inventory
-- **Security** — JWT RS256 signing, TLS 1.3, input validation, SQL parameterization
-- **Reliability** — WAL + snapshots, circuit breaker, graceful shutdown, chaos testing
-- **Cloud-Native** — Kubernetes-ready with HPA, StatefulSet, PDB, Prometheus/Grafana
-- **Structured Logging** — JSON output with correlation IDs
-- **Doxygen API Docs** — Auto-generated from source comments
+- **Entity-Component System (ECS)** -- Data-oriented `SparseSet` design with parallel execution and compile-time component queries
+- **Plugin Architecture** -- `IPlugin` boundary with hot-reload (dev), dependency resolution, and event communication
+- **Distributed Microservices** -- 5 horizontally scalable services (Auth, Gateway, Game, Lobby, DBProxy) connected over an HTTP/2+TLS gRPC mesh
+- **7 Stable kcenon 2.0.0 Adapters** -- Logging, Zero-Asio networking (TCP/UDP/WebSocket/QUIC/DTLS/gRPC), PostgreSQL + SQLite database pooling, threading, monitoring, MessagePack/JSON serialization, and common DI/config/resilience
+- **Game Logic Systems** -- Object, Combat, World, AI (BehaviorTree), Quest, Inventory
+- **Security** -- JWT HS256/RS256 signing, TLS 1.3 (mandatory on gRPC/QUIC/DTLS), token bucket rate limiting, wire-bound SQL prepared statements, audit logging
+- **Reliability** -- WAL + MessagePack snapshots, circuit breaker, graceful shutdown, `http_server` health/metrics probes (`/healthz`, `/readyz`, `/metrics`)
+- **Cloud-Native** -- Kubernetes-ready with HPA, StatefulSet, PDB, Prometheus/Grafana
+- **Observability** -- Structured JSON logging with OTel correlation, Prometheus exposition, W3C `traceparent` distributed tracing across gRPC hops
+- **Doxygen API Docs** -- Auto-generated from source comments
 
 See [`docs/FEATURES.md`](docs/FEATURES.md) for the complete feature matrix.
 
@@ -59,29 +60,32 @@ Detailed architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ## Ecosystem Position
 
-`common_game_server` is the **Tier 3 application layer** of the kcenon
-ecosystem and consumes the entire kcenon foundation stack.
+`common_game_server` v2.0.0 is an **application-tier framework** consuming
+all 7 stable kcenon 2.0.0 modules (alpha/beta/experimental modules such as
+`messaging_system`, `file_trans_system`, Redis, and MongoDB are excluded).
 
 ```
-Tier 0  common_system        ◀── foundation interfaces
+Tier 0  common_system        ◀── Result<T>, DI, config, circuit breaker, event bus
 Tier 1  thread_system, container_system
-Tier 2  logger_system, monitoring_system, database_system, network_system
-Tier 3  common_game_server   ◀── this project
+Tier 2  logger_system
+Tier 3  monitoring_system, database_system (PostgreSQL + SQLite)
+Tier 4  network_system (Zero-Asio TCP/UDP/WS/QUIC/DTLS, HTTP, gRPC/HTTP2+TLS)
+App     common_game_server   ◀── this project (v2.0.0)
 ```
 
 Full ecosystem map: [`docs/ECOSYSTEM.md`](docs/ECOSYSTEM.md) ·
 Dependencies: [`DEPENDENCY_MATRIX.md`](DEPENDENCY_MATRIX.md)
 
-## Performance Targets
+## Performance Targets vs. Measured (v2.0.0)
 
-| Metric | Target |
-|--------|--------|
-| Concurrent Users | 10,000+ per cluster |
-| Message Throughput | 300K+ msg/sec |
-| World Tick Rate | 20 Hz (50ms) |
-| Entity Processing | 10K entities @ <5ms |
-| Database Latency | <50ms p99 |
-| Plugin Load Time | <100ms |
+| Metric | Target | Measured (Release) |
+|--------|--------|--------------------|
+| World Tick Rate (10K entities, 6 systems) | 20 Hz (50 ms budget) | 0.11 ms median / 0.13 ms p99 (9,216 Hz) |
+| Entity Component Iteration (10K) | <5 ms | 0.010 ms median / 0.016 ms p99 |
+| Message Serialization (64 B frame) | 300K+ msg/sec | 85.3M msg/sec (42.7M round-trip) |
+| DBProxy Cache Latency (p99) | <50 ms | 0.090 ms read / 0.115 ms write |
+| Plugin Startup Time | <100 ms | 0.0024 ms median / 0.0039 ms p99 |
+| 1K CCU Tick Latency (10 instances) | <50 ms P95 | 0.031 ms P95 (4.14 MB RSS delta) |
 
 Detailed benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 
@@ -90,12 +94,13 @@ Detailed benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 | Component | Technology |
 |-----------|------------|
 | Language | C++20 |
-| Build System | CMake 3.20+ with presets |
-| Package Manager | Conan 2 (or vcpkg) |
-| Database | PostgreSQL 14+ |
+| Build System | CMake 3.24+ with presets (Ninja recommended) |
+| Dependency Resolution | `cmake/kcenon_deps.cmake` (packages / sibling checkouts / FetchContent / vcpkg) |
+| TLS & QUIC | OpenSSL 3.5.0+ |
+| Database | PostgreSQL 14+ (`libpqxx` 7.9.2) & SQLite 3 |
 | Container | Docker + Docker Compose |
 | Orchestration | Kubernetes (HPA, StatefulSet, PDB) |
-| Monitoring | Prometheus + Grafana |
+| Monitoring | Prometheus + Grafana + Zipkin/OTel W3C tracing |
 | Code Style | clang-format 21 (Google-based) |
 | Documentation | Doxygen 1.12.0 |
 
@@ -103,10 +108,10 @@ Detailed benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 
 ### Prerequisites
 
-- C++20 compiler (GCC 11+, Clang 14+, MSVC 2022+, Apple Clang 14+)
-- CMake 3.20 or higher
-- Conan 2 package manager
-- PostgreSQL 14+ (for database features)
+- C++20 compiler (GCC 13+, Clang 16+, Apple Clang 15+, MSVC 2022+)
+- CMake 3.24 or higher (Ninja recommended)
+- OpenSSL 3.5.0+ (required for TLS 1.3, HTTP/2 gRPC, and native QUIC)
+- SQLite 3 (included for embedded/test deployments) and PostgreSQL 14+ / `libpqxx` 7.9.2
 - Docker (optional, for containerized deployment)
 
 ### Build from Source
@@ -115,15 +120,12 @@ Detailed benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 git clone https://github.com/kcenon/common_game_server.git
 cd common_game_server
 
-# Install dependencies via Conan
-conan install . --output-folder=build --build=missing -s build_type=Release
-
 # Configure and build using CMake presets
-cmake --preset conan-release
-cmake --build --preset conan-release -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+cmake --preset default
+cmake --build --preset default -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-# Run tests
-ctest --preset conan-release --output-on-failure
+# Run unit and integration tests
+ctest --preset default --output-on-failure -LE benchmark
 ```
 
 Step-by-step tutorial: [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) ·
@@ -132,9 +134,12 @@ Full build guide: [`docs/guides/BUILD_GUIDE.md`](docs/guides/BUILD_GUIDE.md)
 ### Run a Service
 
 ```bash
-./build/bin/auth_server --config config/auth.yaml
-./build/bin/gateway_server --config config/gateway.yaml
-./build/bin/game_server --config config/game.yaml
+cmake --preset ci
+cmake --build --preset ci -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+
+./build-ci/src/services/auth/cgs_auth_server --config deploy/config/auth.yaml
+./build-ci/src/services/gateway/cgs_gateway_server --config deploy/config/gateway.yaml
+./build-ci/src/services/game/cgs_game_server --config deploy/config/game.yaml
 ```
 
 ### Docker Deployment
@@ -154,13 +159,13 @@ Production deployment: [`docs/guides/DEPLOYMENT_GUIDE.md`](docs/guides/DEPLOYMEN
 
 ## Microservices
 
-| Service | Description | Default Port |
-|---------|-------------|--------------|
-| AuthServer | JWT RS256 authentication, session management, rate limiting | 8000 |
-| GatewayServer | Client routing, load balancing, token bucket rate limiting | 8080/8081 |
-| GameServer | World simulation, game loop, map instance management | 9000 |
-| LobbyServer | Matchmaking (ELO), party management, region-based queues | 9100 |
-| DBProxy | Connection pooling, prepared statements, SQL injection prevention | 5432 |
+| Service | Description | gRPC / Client Port | Health Port |
+|---------|-------------|--------------------|-------------|
+| GatewayServer | Client TCP/WS/QUIC/DTLS routing, rate limiting, remote gRPC forwarding | 8080 (TCP) / 8081 (WS) | 9100 |
+| AuthServer | JWT HS256/RS256 authentication, SQLite/PostgreSQL stores, audit logging | 9001 (gRPC) | 9101 |
+| LobbyServer | ELO matchmaking, party management, region queues | 9002 (gRPC) | 9102 |
+| DBProxyServer | `connection_pool`, LRU cache, read replica routing, wire-bound SQL | 9003 (gRPC) | 9103 |
+| GameServer | 20 Hz ECS world simulation, map instances, RoundRobin-balanced nodes | 9010 (gRPC) | 9110 |
 
 ## Documentation
 

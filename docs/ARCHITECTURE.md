@@ -30,65 +30,70 @@ flow. Higher layers may depend on lower layers, but never the reverse.
 |  Layer 3: SERVICE LAYER                                            |
 |  ----------------------------------------------------------------- |
 |  AuthServer · GatewayServer · GameServer · LobbyServer · DBProxy   |
-|  Shared service_runner template, YAML configuration                |
+|  HTTP/2+TLS gRPC mesh, GatewayNetworkRuntime, cgs_service_runner   |
 +-------------------------------------------------------------------+
 |  Layer 2: FOUNDATION ADAPTER LAYER                                 |
 |  ----------------------------------------------------------------- |
-|  IGameLogger · IGameNetwork · IGameDatabase · IGameThreadPool      |
-|  IGameMonitor · IGameContainer · IGameCommon                       |
-|  Result<T, E> error model, no exceptions across boundaries         |
+|  GameLogger · GameNetworkManager · GameDatabase · GameJobScheduler |
+|  GameMetrics · GameSerializer · ConfigManager · ServiceLocator     |
+|  GameResult<T> (kcenon::common::Result<T>), ErrorCode [-2599..-1000]|
 +-------------------------------------------------------------------+
-|  Layer 1: KCENON FOUNDATION SYSTEMS                                |
+|  Layer 1: 7 STABLE KCENON 2.0.0 FOUNDATION SYSTEMS                 |
 |  ----------------------------------------------------------------- |
 |  common_system (Tier 0) · thread_system · container_system         |
-|  logger_system · monitoring_system · database_system               |
-|  network_system                                                    |
+|  logger_system · monitoring_system · database_system (PG + SQLite) |
+|  network_system (Zero-Asio, OpenSSL 3.5+)                          |
 +-------------------------------------------------------------------+
 ```
 
 ## Layer Responsibilities
 
-### Layer 1 — kcenon Foundation Systems
+### Layer 1 -- 7 Stable kcenon 2.0.0 Foundation Systems
 
-External dependencies fetched via FetchContent or vcpkg. `common_game_server`
-pins to release tags (currently v0.2.0+). See [`../DEPENDENCY_MATRIX.md`](../DEPENDENCY_MATRIX.md).
+External dependencies resolved via `cmake/kcenon_deps.cmake` (installed
+packages, sibling checkouts, vcpkg, or pinned 2.0.0 FetchContent SHAs).
+Alpha/beta/experimental modules (`messaging_system`, `file_trans_system`,
+Redis, MongoDB) are strictly excluded. See [`../DEPENDENCY_MATRIX.md`](../DEPENDENCY_MATRIX.md).
 
 **Key principle**: `common_game_server` does not modify or fork the foundation
 systems. All ecosystem improvements are upstreamed to the respective repos.
 
-### Layer 2 — Foundation Adapter Layer
+### Layer 2 -- Foundation Adapter Layer
 
-Thin wrappers translating kcenon APIs into game-server-friendly interfaces.
+Thin PIMPL wrappers translating kcenon 2.0.0 APIs into game-server-friendly
+facades without leaking kcenon networking or OpenSSL headers into public APIs.
 
 **Why a wrapper layer?**
-1. Game-specific naming (`IGameLogger` vs. `kcenon::logger::ILogger`)
-2. Consistent error model (`cgs::core::Result<T, E>` everywhere)
-3. Test mocking — adapters can be replaced for unit tests
-4. Insulation from upstream API changes
+1. Game-specific domain facades (`GameLogger`, `GameNetworkManager`, `GameDatabase`, `GameMetrics`, `GameSerializer`)
+2. Consistent error model (`cgs::foundation::GameResult<T>` = `kcenon::common::Result<T>`, negative `ErrorCode` band `[-2599, -1000]`)
+3. Compact 6-byte `[4B length][2B opcode]` wire framing and backpressure control
+4. Insulation from upstream ABI/header changes
 
 Headers: [`include/cgs/foundation/`](../include/cgs/foundation/)
 Implementation: [`src/foundation/`](../src/foundation/)
 Detail: [`advanced/FOUNDATION_ADAPTERS.md`](advanced/FOUNDATION_ADAPTERS.md)
 
-### Layer 3 — Service Layer
+### Layer 3 -- Service Layer
 
-Five microservices, each a standalone executable:
+Five microservices, each a standalone executable communicating over a
+persistent multiplexed **HTTP/2+TLS gRPC mesh** (`ServiceRpcServer` /
+`ServiceRpcClient`):
 
-| Service | Role |
-|---------|------|
-| AuthServer | Authentication, JWT issuance, session store |
-| GatewayServer | Client routing, load balancing, rate limiting |
-| GameServer | World simulation, game tick loop |
-| LobbyServer | Matchmaking, party management |
-| DBProxy | Connection pooling, prepared statements |
+| Service | gRPC / Client Port | Health Port | Role |
+|---------|--------------------|-------------|------|
+| GatewayServer | TCP `8080`, WS `8081` (optional QUIC/DTLS) | `9100` | Client routing, rate limiting, remote gRPC delegation via `GatewayNetworkRuntime` |
+| AuthServer | gRPC `9001` | `9101` | JWT HS256/RS256 authentication, SQLite/PostgreSQL stores, audit logging |
+| LobbyServer | gRPC `9002` | `9102` | ELO matchmaking, party management, region queues |
+| DBProxyServer | gRPC `9003` | `9103` | `database_system` connection pool, LRU cache, read replicas, wire-bound SQL |
+| GameServer | gRPC `9010` | `9110` | 20 Hz ECS world simulation, map instances, RoundRobin-balanced nodes |
 
-All services share the `service_runner` template ([`src/services/shared/`](../src/services/shared/)),
+All services share `cgs_service_runner` ([`src/services/runner/`](../src/services/runner/)),
 which handles:
-- YAML config loading
-- Foundation adapter wiring
-- Signal handling (SIGINT, SIGTERM)
-- Graceful shutdown
-- Health/readiness probe endpoints
+- YAML config loading (`kcenon::common::config`)
+- Signal handling (SIGINT, SIGTERM) and LIFO graceful shutdown hooks
+- HTTP health/readiness/metrics endpoints (`/healthz`, `/readyz`, `/metrics` via `kcenon::network::core::http_server`)
+- Shared inter-service gRPC over HTTP/2+TLS (`ServiceRpcServer` / `ServiceRpcClient` with W3C `traceparent` propagation)
+- WAL + MessagePack snapshots (`PersistenceManager`)
 
 Implementation: [`src/services/`](../src/services/)
 Detail: [`adr/ADR-004-microservice-decomposition.md`](adr/ADR-004-microservice-decomposition.md)
@@ -156,33 +161,32 @@ Detail: [`adr/ADR-003-plugin-hot-reload.md`](adr/ADR-003-plugin-hot-reload.md)
 
 ### Error Handling
 
-Every fallible operation returns `cgs::core::Result<T, E>`. Exceptions are
-forbidden across layer boundaries. The error type `E` is typically
-`cgs::core::error_code` or a domain-specific enum.
+Every fallible operation returns `cgs::foundation::GameResult<T>` (a direct
+alias for `kcenon::common::Result<T>`). Exceptions are forbidden across layer
+boundaries. Errors carry a categorized negative `cgs::foundation::ErrorCode`
+in `[-2599, -1000]` backed by `cgs_error_category` and are preserved verbatim
+across gRPC hops via the `cgs-error-code` trailer.
 
-Why no exceptions?
-- Predictable performance (no stack unwinding cost on hot paths)
-- Plugin ABI safety (exceptions don't cross shared library boundaries reliably)
-- Consistent with the kcenon ecosystem (`common_system::Result<T>`)
+### Logging & Tracing
 
-### Logging
+All logging flows through `GameLogger` (`kcenon::logger::logger` +
+`json_formatter` + `otel_context_storage` + crash-safe `signal_manager`).
+W3C `traceparent` headers flow automatically across `ServiceRpcClient` ->
+`ServiceRpcServer` into `GameMetrics` (`distributed_tracer` + `zipkin_exporter`)
+and `CorrelationScope`.
 
-All logging flows through `IGameLogger`. Logs are emitted as structured JSON
-with mandatory fields: `timestamp`, `level`, `service`, `correlation_id`,
-`message`. Correlation IDs are generated at the gateway and propagated through
-every service hop and ECS system invocation.
+### Metrics & Health Probes
 
-### Metrics
-
-All services expose Prometheus metrics on port 9090 (`/metrics`). Standard
-metrics: request count, request duration histograms, error count, active
-connections, world tick duration.
+Every service exposes `/healthz`, `/readyz`, and Prometheus `/metrics` via
+`HealthServer` (`kcenon::network::core::http_server`) on ports `9100..9110`,
+plus standard gRPC Health Checking (`grpc.health.v1.Health/Check`) on RPC ports.
 
 ### Configuration
 
-Each service loads a YAML config file. Schemas are documented in
+Each service loads a YAML config file (`deploy/config/*.yaml` or Kubernetes
+ConfigMap). Schemas are documented in
 [`guides/CONFIGURATION_GUIDE.md`](guides/CONFIGURATION_GUIDE.md). Hot reload
-of config is supported via SIGHUP.
+is backed by `kcenon::common::config::config_watcher`.
 
 ## Deployment Topology
 

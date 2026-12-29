@@ -31,8 +31,7 @@ See [`../CHANGELOG.md`](../CHANGELOG.md) for the full release history.
 
 ## Versioning Policy
 
-Pre-1.0: Breaking changes may occur in MINOR releases.
-1.0+: Full SemVer guarantees apply.
+`common_game_server` v2.0.0+ follows full Semantic Versioning 2.0.0 guarantees.
 
 Details: [`../VERSIONING.md`](../VERSIONING.md)
 

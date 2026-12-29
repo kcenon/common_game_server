@@ -38,7 +38,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        # macOS arm64 builds run via local-macos.yml and scripts/ci/macos-arm64.yml.
+        os: [ubuntu-24.04]
         build_type: [Release]
         include:
           - os: ubuntu-24.04
@@ -101,11 +102,6 @@ jobs:
           cmake --build /tmp/libpqxx/build -j"$(nproc)"
           sudo cmake --install /tmp/libpqxx/build
           rm -rf /tmp/libpqxx
-
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install ninja pkg-config openssl@3 yaml-cpp googletest sqlite3
 
       - name: Configure CMake (Ubuntu)
         if: runner.os == 'Linux'

@@ -1,0 +1,54 @@
+# Reviewed shell steps for isolated local macOS arm64 verification.
+jobs:
+  regression:
+    steps:
+      - name: Record macOS arm64 toolchain metadata
+        run: |
+          set -euo pipefail
+          sw_vers
+          clang++ --version | head -n 1
+          cmake --version | head -n 1
+          ninja --version
+          /opt/homebrew/opt/openssl@3/bin/openssl version
+
+      - name: Clone 7 pinned kcenon 2.0.0 dependencies into sibling directories
+        run: |
+          set -euo pipefail
+          parent="$(dirname "$GITHUB_WORKSPACE")"
+          clone_pinned() {
+            local name=$1 sha=$2
+            rm -rf "${parent}/${name}"
+            git init -q "${parent}/${name}"
+            git -C "${parent}/${name}" fetch --no-tags --depth=1 "https://github.com/kcenon/${name}.git" "$sha"
+            git -C "${parent}/${name}" checkout --detach FETCH_HEAD
+          }
+          clone_pinned common_system     2d42bb7a6fbf781061e8de2fe0bcafec13d9ef7a
+          clone_pinned thread_system     912ee9acb80ec2fa45a090c9e77d1dfad2ef5ac3
+          clone_pinned container_system  9fa879b38492fc657449dcb93287296bf7696cd2
+          clone_pinned logger_system     2b770a6c4c68e77b8978a734e21f97a2fb38fdff
+          clone_pinned monitoring_system 7d15a596f4aa5bb90492693c666b3a03f6486f87
+          clone_pinned database_system   eb95289058ba10b647220239a5043a2a4aeec2ad
+          clone_pinned network_system    341c1b068a685dc489b5a1fab3a3784e526195ff
+
+      - name: Configure, build, and run unit tests and loopback example
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_FIND_PACKAGE_TARGETS_GLOBAL=ON \
+            -DCMAKE_C_COMPILER=/usr/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DCMAKE_PREFIX_PATH="$OPENSSL_ROOT_DIR;/opt/homebrew" \
+            -DCGS_BUILD_TESTS=ON \
+            -DCGS_BUILD_EXAMPLES=ON \
+            -DCGS_BUILD_SERVICES=ON \
+            -DCGS_BUILD_BENCHMARKS=ON
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build \
+            --output-on-failure \
+            --no-tests=error \
+            -LE "benchmark|integration" \
+            -E "PerformanceTest|^common_|^network_|^database_|^thread_|GameServerTest\.PlayerSlotReused" \
+            -j"$(sysctl -n hw.ncpu)"
+          ./build/examples/cgs_example_11_client

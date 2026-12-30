@@ -476,15 +476,6 @@ public:
     [[nodiscard]] std::size_t pendingCount() const;
     [[nodiscard]] uint64_t droppedCount() const noexcept;
 
-    /// Actively probe health of all configured endpoints and update circuit state.
-    [[nodiscard]] std::size_t refreshEndpointHealth(std::string_view serviceName = "");
-
-    /// Inspect current client circuit-breaker state.
-    [[nodiscard]] RpcCircuitState circuitState() const noexcept;
-
-    /// Reset circuit breaker back to Closed state.
-    void resetCircuitBreaker();
-
 private:
     std::size_t maxQueueSize_;
     mutable std::mutex mu_;

@@ -6,16 +6,21 @@
 
 #include "cgs/foundation/config_manager.hpp"
 #include "cgs/foundation/game_metrics.hpp"
+#include "cgs/service/game_grpc.hpp"
 #include "cgs/service/health_server.hpp"
 #include "cgs/service/lobby_grpc.hpp"
+#include "cgs/service/lobby_matchmaking_coordinator.hpp"
 #include "cgs/service/lobby_server.hpp"
 #include "cgs/service/lobby_types.hpp"
 #include "cgs/service/service_runner.hpp"
 
+#include <cctype>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -98,6 +103,72 @@ cgs::service::ServiceRpcServerConfig buildLobbyRpcConfig(
     return rpc;
 }
 
+cgs::service::RpcTlsConfig buildLobbyClientTls(const cgs::foundation::ConfigManager& config) {
+    cgs::service::RpcTlsConfig tls;
+    if (auto caPath = config.get<std::string>("lobby.rpc.tls.ca_path"); caPath.is_ok()) {
+        tls.caPath = std::move(caPath).value();
+    }
+    if (auto certPath = config.get<std::string>("lobby.rpc.tls.cert_path"); certPath.is_ok()) {
+        tls.certPath = std::move(certPath).value();
+    }
+    if (auto keyPath = config.get<std::string>("lobby.rpc.tls.key_path"); keyPath.is_ok()) {
+        tls.keyPath = std::move(keyPath).value();
+    }
+    if (auto srvName = config.get<std::string>("lobby.rpc.tls.server_name");
+        srvName.is_ok() && !srvName.value().empty()) {
+        tls.serverName = std::move(srvName).value();
+    }
+    return tls;
+}
+
+std::string trimAscii(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
+    return std::string(sv);
+}
+
+std::vector<cgs::service::LobbyGameNode> buildGameNodeClients(
+    const cgs::foundation::ConfigManager& config, const cgs::service::RpcTlsConfig& tls) {
+    std::vector<cgs::service::LobbyGameNode> nodes;
+    auto csvRes = config.get<std::string>("lobby.rpc.game_endpoints");
+    if (csvRes.is_err() || csvRes.value().empty()) {
+        return nodes;
+    }
+    std::stringstream ss(csvRes.value());
+    std::string token;
+    std::size_t idx = 0;
+    while (std::getline(ss, token, ',')) {
+        auto trimmed = trimAscii(token);
+        if (trimmed.empty()) {
+            continue;
+        }
+        std::string nodeId;
+        std::string epRaw = trimmed;
+        if (auto eq = trimmed.find('='); eq != std::string::npos) {
+            nodeId = trimAscii(std::string_view(trimmed).substr(0, eq));
+            epRaw = trimAscii(std::string_view(trimmed).substr(eq + 1));
+        }
+        if (auto ep = cgs::service::parseRpcEndpoint(epRaw); ep.has_value()) {
+            if (nodeId.empty()) {
+                nodeId = "game-" + std::to_string(idx);
+            }
+            cgs::service::ServiceRpcClientConfig cliCfg;
+            cliCfg.clientId = "lobby-" + nodeId + "-client";
+            cliCfg.endpoints = {*ep};
+            cliCfg.tls = tls;
+            auto client = std::make_shared<cgs::service::GameGrpcClient>(cliCfg);
+            (void)client->connect();
+            nodes.push_back(cgs::service::LobbyGameNode{std::move(nodeId), std::move(client)});
+            ++idx;
+        }
+    }
+    return nodes;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -146,12 +217,54 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    const auto clientTls = buildLobbyClientTls(config);
+    auto gameNodes = buildGameNodeClients(config, clientTls);
+
+    std::shared_ptr<cgs::service::GatewayPushClient> gatewayPush;
+    if (auto gwEpRaw = config.get<std::string>("lobby.rpc.gateway_endpoint");
+        gwEpRaw.is_ok() && !gwEpRaw.value().empty()) {
+        if (auto ep = cgs::service::parseRpcEndpoint(gwEpRaw.value()); ep.has_value()) {
+            cgs::service::ServiceRpcClientConfig gwCfg;
+            gwCfg.clientId = "lobby-gateway-push-client";
+            gwCfg.endpoints = {*ep};
+            gwCfg.tls = clientTls;
+            gatewayPush = std::make_shared<cgs::service::GatewayPushClient>(gwCfg);
+            (void)gatewayPush->connect();
+        }
+    }
+
+    cgs::service::LobbyMatchmakingConfig mmCfg;
+    if (auto tickMs = config.get<int>("lobby.tick_interval_ms");
+        tickMs.is_ok() && tickMs.value() > 0) {
+        mmCfg.tickInterval = std::chrono::milliseconds(tickMs.value());
+    }
+    if (auto mapId = config.get<unsigned int>("lobby.default_map_id");
+        mapId.is_ok() && mapId.value() > 0) {
+        mmCfg.defaultMapId = mapId.value();
+    }
+    cgs::service::LobbyMatchmakingCoordinator matchmaking(
+        server, mmCfg, &grpcServer, gatewayPush, gameNodes);
+    matchmaking.start();
+
     (void)bootstrap.registerShutdownHook("health_stop",
                                          [&](std::chrono::milliseconds) { health.stop(); });
+    (void)bootstrap.registerShutdownHook("lobby_clients_disconnect",
+                                         [&](std::chrono::milliseconds) {
+                                             if (gatewayPush) {
+                                                 gatewayPush->disconnect();
+                                             }
+                                             for (const auto& node : gameNodes) {
+                                                 if (node.client) {
+                                                     node.client->disconnect();
+                                                 }
+                                             }
+                                         });
     (void)bootstrap.registerShutdownHook("lobby_stop",
                                          [&](std::chrono::milliseconds) { server->stop(); });
     (void)bootstrap.registerShutdownHook("lobby_grpc_stop",
                                          [&](std::chrono::milliseconds) { grpcServer.stop(); });
+    (void)bootstrap.registerShutdownHook("lobby_matchmaking_stop",
+                                         [&](std::chrono::milliseconds) { matchmaking.stop(); });
     (void)bootstrap.registerShutdownHook("health_unready", [&](std::chrono::milliseconds) {
         grpcServer.setServing(false);
         health.setReady(false);

@@ -18,7 +18,7 @@ const authSuccessRate = new Rate("auth_success_rate");
 const loginLatency = new Trend("login_latency", true);
 
 // Configuration from environment
-const BASE_URL = __ENV.AUTH_URL || "http://localhost:9001";
+const BASE_URL = __ENV.AUTH_URL || "http://localhost:9081";
 const SCENARIO = __ENV.SCENARIO || "smoke";
 
 // Scenario definitions
@@ -94,6 +94,10 @@ export default function () {
     tags: { name: "register" },
   });
 
+  check(registerRes, {
+    "register status 201": (r) => r.status === 201 || r.status === 200,
+  });
+
   // Step 2: Login (POST /auth/login)
   const loginPayload = JSON.stringify({
     username: userId,
@@ -121,10 +125,12 @@ export default function () {
 
   authSuccessRate.add(loginOk);
 
-  // Step 3: Validate token (GET /auth/validate)
+  // Step 3: Validate & refresh token (GET /auth/validate, POST /auth/refresh)
   if (loginOk && loginRes.body) {
     try {
-      const token = JSON.parse(loginRes.body).access_token;
+      const parsed = JSON.parse(loginRes.body);
+      const token = parsed.access_token;
+      const refresh = parsed.refresh_token;
       const validateRes = http.get(`${BASE_URL}/auth/validate`, {
         headers: {
           Authorization: `Bearer ${token}`,
@@ -136,6 +142,19 @@ export default function () {
       check(validateRes, {
         "validate status 200": (r) => r.status === 200,
       });
+
+      if (refresh) {
+        const refreshRes = http.post(
+            `${BASE_URL}/auth/refresh`,
+            JSON.stringify({ refresh_token: refresh }),
+            {
+              headers: { "Content-Type": "application/json" },
+              tags: { name: "refresh" },
+            });
+        check(refreshRes, {
+          "refresh status 200": (r) => r.status === 200,
+        });
+      }
     } catch (_e) {
       // Token parse failed, skip validation
     }

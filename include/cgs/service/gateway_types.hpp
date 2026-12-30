@@ -120,6 +120,18 @@ constexpr uint16_t ServerTransfer = 0x0010;
 /// Client → Gateway: migration acknowledgement.
 constexpr uint16_t MigrationAck = 0x0011;
 
+/// Client → Gateway: register user account (unauthenticated).
+constexpr uint16_t Register = 0x0020;
+
+/// Client → Gateway: password login returning JWT pair (unauthenticated).
+constexpr uint16_t Login = 0x0021;
+
+/// Client → Gateway: refresh JWT access/refresh token pair.
+constexpr uint16_t RefreshToken = 0x0022;
+
+/// Gateway → Client: JSON response for Register / Login / RefreshToken.
+constexpr uint16_t AuthTokensReply = 0x0023;
+
 /// Gateway → Client: heartbeat ping.
 constexpr uint16_t Ping = 0x00FE;
 

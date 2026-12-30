@@ -9,11 +9,13 @@
 #include "cgs/service/auth_grpc.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/gateway_session_manager.hpp"
+#include "cgs/service/json_util.hpp"
 #include "cgs/service/route_table.hpp"
 #include "cgs/service/token_bucket.hpp"
 
 #include <atomic>
 #include <functional>
+#include <sstream>
 #include <string>
 
 namespace cgs::service {
@@ -53,15 +55,49 @@ std::vector<uint8_t> statusPayload(bool success) {
     return {success ? static_cast<uint8_t>(0x00) : static_cast<uint8_t>(0x01)};
 }
 
+std::vector<uint8_t> toBytes(std::string_view s) {
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+std::vector<uint8_t> authErrorJson(std::string_view action, const kcenon::common::error_info& err) {
+    std::ostringstream oss;
+    oss << R"({"ok":false,"action":")" << json::escape(action) << R"(","code":)" << err.code
+        << R"(,"error":")" << json::escape(err.message) << R"("})";
+    return toBytes(oss.str());
+}
+
+std::vector<uint8_t> tokenPairReplyJson(std::string_view action, const TokenPair& tp) {
+    std::ostringstream oss;
+    oss << R"({"ok":true,"action":")" << json::escape(action) << R"(","access_token":")"
+        << json::escape(tp.accessToken) << R"(","refresh_token":")" << json::escape(tp.refreshToken)
+        << R"(","access_expires_in":)" << tp.accessExpiresIn.count() << R"(,"refresh_expires_in":)"
+        << tp.refreshExpiresIn.count() << '}';
+    return toBytes(oss.str());
+}
+
+std::vector<uint8_t> registerReplyJson(const UserRecord& user) {
+    std::ostringstream oss;
+    oss << R"({"ok":true,"action":"register","user_id":)" << user.id << R"(,"username":")"
+        << json::escape(user.username) << R"("})";
+    return toBytes(oss.str());
+}
+
 }  // anonymous namespace
 
 // -- Impl ---------------------------------------------------------------------
 
 struct GatewayServer::Impl {
     using TokenValidatorFn = std::function<GameResult<TokenClaims>(std::string_view)>;
+    using RegisterUserFn = std::function<GameResult<UserRecord>(const UserCredentials&)>;
+    using LoginUserFn = std::function<GameResult<TokenPair>(
+        std::string_view, std::string_view, const std::string&)>;
+    using RefreshTokenFn = std::function<GameResult<TokenPair>(std::string_view)>;
 
     GatewayConfig config;
     TokenValidatorFn validateTokenFn;
+    RegisterUserFn registerUserFn;
+    LoginUserFn loginFn;
+    RefreshTokenFn refreshTokenFn;
 
     GatewaySessionManager sessions;
     RouteTable routes;
@@ -74,9 +110,16 @@ struct GatewayServer::Impl {
     std::atomic<uint64_t> authFailureCount{0};
     std::atomic<uint64_t> rateLimitHits{0};
 
-    explicit Impl(GatewayConfig cfg, TokenValidatorFn validator)
+    explicit Impl(GatewayConfig cfg,
+                  TokenValidatorFn validator,
+                  RegisterUserFn regFn = {},
+                  LoginUserFn loginFnArg = {},
+                  RefreshTokenFn refreshFn = {})
         : config(std::move(cfg)),
           validateTokenFn(std::move(validator)),
+          registerUserFn(std::move(regFn)),
+          loginFn(std::move(loginFnArg)),
+          refreshTokenFn(std::move(refreshFn)),
           sessions(config.maxConnections),
           rateLimiter(config.rateLimitCapacity, config.rateLimitRefillRate) {}
 
@@ -122,6 +165,102 @@ struct GatewayServer::Impl {
                     makeReply(GatewayOpcode::AuthResult, statusPayload(true)));
             }
 
+            case GatewayOpcode::Register: {
+                if (!registerUserFn) {
+                    return GameResult<GatewayAction>::ok(makeReply(
+                        GatewayOpcode::AuthTokensReply,
+                        authErrorJson(
+                            "register",
+                            makeError(ErrorCode::RpcUnavailable, "auth service unavailable"))));
+                }
+                std::string body(payload.begin(), payload.end());
+                auto fields = json::parseFlatObject(body);
+                if (!fields.has_value()) {
+                    return GameResult<GatewayAction>::ok(
+                        makeReply(GatewayOpcode::AuthTokensReply,
+                                  authErrorJson("register",
+                                                makeError(ErrorCode::InvalidJsonData,
+                                                          "expected JSON credentials payload"))));
+                }
+                UserCredentials creds;
+                if (auto it = fields->find("username"); it != fields->end()) {
+                    creds.username = it->second;
+                }
+                if (auto it = fields->find("email"); it != fields->end()) {
+                    creds.email = it->second;
+                }
+                if (auto it = fields->find("password"); it != fields->end()) {
+                    creds.password = it->second;
+                }
+                auto regRes = registerUserFn(creds);
+                if (regRes.is_err()) {
+                    return GameResult<GatewayAction>::ok(makeReply(
+                        GatewayOpcode::AuthTokensReply, authErrorJson("register", regRes.error())));
+                }
+                return GameResult<GatewayAction>::ok(
+                    makeReply(GatewayOpcode::AuthTokensReply, registerReplyJson(regRes.value())));
+            }
+
+            case GatewayOpcode::Login: {
+                if (!loginFn) {
+                    return GameResult<GatewayAction>::ok(makeReply(
+                        GatewayOpcode::AuthTokensReply,
+                        authErrorJson(
+                            "login",
+                            makeError(ErrorCode::RpcUnavailable, "auth service unavailable"))));
+                }
+                std::string body(payload.begin(), payload.end());
+                auto fields = json::parseFlatObject(body);
+                if (!fields.has_value()) {
+                    return GameResult<GatewayAction>::ok(
+                        makeReply(GatewayOpcode::AuthTokensReply,
+                                  authErrorJson("login",
+                                                makeError(ErrorCode::InvalidJsonData,
+                                                          "expected JSON credentials payload"))));
+                }
+                std::string username;
+                std::string password;
+                if (auto it = fields->find("username"); it != fields->end()) {
+                    username = it->second;
+                }
+                if (auto it = fields->find("password"); it != fields->end()) {
+                    password = it->second;
+                }
+                auto loginRes = loginFn(username, password, session.remoteAddress);
+                if (loginRes.is_err()) {
+                    return GameResult<GatewayAction>::ok(makeReply(
+                        GatewayOpcode::AuthTokensReply, authErrorJson("login", loginRes.error())));
+                }
+                return GameResult<GatewayAction>::ok(makeReply(
+                    GatewayOpcode::AuthTokensReply, tokenPairReplyJson("login", loginRes.value())));
+            }
+
+            case GatewayOpcode::RefreshToken: {
+                if (!refreshTokenFn) {
+                    return GameResult<GatewayAction>::ok(makeReply(
+                        GatewayOpcode::AuthTokensReply,
+                        authErrorJson(
+                            "refresh",
+                            makeError(ErrorCode::RpcUnavailable, "auth service unavailable"))));
+                }
+                std::string body(payload.begin(), payload.end());
+                std::string refreshTok = body;
+                if (auto fields = json::parseFlatObject(body); fields.has_value()) {
+                    if (auto it = fields->find("refresh_token"); it != fields->end()) {
+                        refreshTok = it->second;
+                    }
+                }
+                auto refreshRes = refreshTokenFn(refreshTok);
+                if (refreshRes.is_err()) {
+                    return GameResult<GatewayAction>::ok(
+                        makeReply(GatewayOpcode::AuthTokensReply,
+                                  authErrorJson("refresh", refreshRes.error())));
+                }
+                return GameResult<GatewayAction>::ok(
+                    makeReply(GatewayOpcode::AuthTokensReply,
+                              tokenPairReplyJson("refresh", refreshRes.value())));
+            }
+
             case GatewayOpcode::MigrationAck: {
                 if (session.state != ClientState::Migrating) {
                     messagesDropped.fetch_add(1, std::memory_order_relaxed);
@@ -150,23 +289,69 @@ struct GatewayServer::Impl {
 GatewayServer::GatewayServer(GatewayConfig config, std::shared_ptr<AuthServer> authServer)
     : impl_(std::make_unique<Impl>(
           std::move(config),
-          [auth = std::move(authServer)](std::string_view token) -> GameResult<TokenClaims> {
+          [auth = authServer](std::string_view token) -> GameResult<TokenClaims> {
               if (!auth) {
                   return GameResult<TokenClaims>::err(
                       makeError(ErrorCode::RpcUnavailable, "auth server unavailable"));
               }
               return auth->validateToken(token);
+          },
+          [auth = authServer](const UserCredentials& creds) -> GameResult<UserRecord> {
+              if (!auth) {
+                  return GameResult<UserRecord>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth server unavailable"));
+              }
+              return auth->registerUser(creds);
+          },
+          [auth = authServer](std::string_view username,
+                              std::string_view password,
+                              const std::string& clientIp) -> GameResult<TokenPair> {
+              if (!auth) {
+                  return GameResult<TokenPair>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth server unavailable"));
+              }
+              return auth->login(username, password, clientIp);
+          },
+          [auth = authServer](std::string_view refreshToken) -> GameResult<TokenPair> {
+              if (!auth) {
+                  return GameResult<TokenPair>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth server unavailable"));
+              }
+              return auth->refreshToken(refreshToken);
           })) {}
 
 GatewayServer::GatewayServer(GatewayConfig config, std::shared_ptr<AuthGrpcClient> authClient)
     : impl_(std::make_unique<Impl>(
           std::move(config),
-          [client = std::move(authClient)](std::string_view token) -> GameResult<TokenClaims> {
+          [client = authClient](std::string_view token) -> GameResult<TokenClaims> {
               if (!client) {
                   return GameResult<TokenClaims>::err(
                       makeError(ErrorCode::RpcUnavailable, "auth gRPC client unavailable"));
               }
               return client->validateToken(token);
+          },
+          [client = authClient](const UserCredentials& creds) -> GameResult<UserRecord> {
+              if (!client) {
+                  return GameResult<UserRecord>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth gRPC client unavailable"));
+              }
+              return client->registerUser(creds);
+          },
+          [client = authClient](std::string_view username,
+                                std::string_view password,
+                                const std::string& clientIp) -> GameResult<TokenPair> {
+              if (!client) {
+                  return GameResult<TokenPair>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth gRPC client unavailable"));
+              }
+              return client->login(username, password, clientIp);
+          },
+          [client = authClient](std::string_view refreshToken) -> GameResult<TokenPair> {
+              if (!client) {
+                  return GameResult<TokenPair>::err(
+                      makeError(ErrorCode::RpcUnavailable, "auth gRPC client unavailable"));
+              }
+              return client->refreshToken(refreshToken);
           })) {}
 
 GatewayServer::~GatewayServer() {
@@ -344,6 +529,17 @@ std::vector<SessionId> GatewayServer::cleanupExpiredAuth() {
         handleDisconnect(sid);
     }
     return expired;
+}
+
+std::vector<SessionId> GatewayServer::authenticatedSessionIds() const {
+    std::vector<SessionId> out;
+    for (const auto& s : impl_->sessions.getSessionsByState(ClientState::Authenticated)) {
+        out.push_back(s.sessionId);
+    }
+    for (const auto& s : impl_->sessions.getSessionsByState(ClientState::Migrating)) {
+        out.push_back(s.sessionId);
+    }
+    return out;
 }
 
 std::optional<ClientSession> GatewayServer::getSession(SessionId sessionId) const {

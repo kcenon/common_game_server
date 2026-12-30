@@ -4,6 +4,15 @@ game:
   max_instances: 1000
   spatial_cell_size: 32.0       # World spatial partitioning cell size
   ai_tick_interval: 0.1         # AI update interval in seconds
+  bootstrap_maps: "1"
+  persistence:
+    enabled: true
+    wal_dir: "/tmp/cgs/wal"
+    snapshot_dir: "/tmp/cgs/snapshots"
+    snapshot_interval_seconds: 60
+    max_snapshots: 5
+    sync_on_write: true
   rpc:
     bind_address: "0.0.0.0"
     port: 9010
+    dbproxy_endpoint: "127.0.0.1:9003"

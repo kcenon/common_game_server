@@ -1,6 +1,8 @@
 # Lobby Service Configuration
 lobby:
   max_party_size: 5
+  tick_interval_ms: 500
+  default_map_id: 1
   queue:
     min_players_per_match: 2
     max_players_per_match: 2
@@ -12,3 +14,4 @@ lobby:
   rpc:
     bind_address: "0.0.0.0"
     port: 9002
+    game_endpoints: "game-0=127.0.0.1:9010"

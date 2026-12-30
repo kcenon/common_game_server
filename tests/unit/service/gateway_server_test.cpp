@@ -4,6 +4,7 @@
 #include "cgs/foundation/types.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/gateway_types.hpp"
+#include "cgs/service/json_util.hpp"
 #include "cgs/service/token_store.hpp"
 #include "cgs/service/user_repository.hpp"
 
@@ -431,4 +432,68 @@ TEST_F(GatewayServerTest, FullClientLifecycle) {
     auto finalStats = gateway_->stats();
     EXPECT_EQ(finalStats.authSuccessCount, 1u);
     EXPECT_GE(finalStats.messagesRouted, 2u);
+}
+
+TEST_F(GatewayServerTest, PublicAuthOpcodesRegisterLoginRefresh) {
+    // Public auth opcodes sit in 0x0020-0x0023 and must not collide with
+    // ServerTransfer (0x0010) / MigrationAck (0x0011).
+    EXPECT_EQ(GatewayOpcode::ServerTransfer, 0x0010u);
+    EXPECT_EQ(GatewayOpcode::MigrationAck, 0x0011u);
+    EXPECT_EQ(GatewayOpcode::Register, 0x0020u);
+
+    ASSERT_TRUE(gateway_->handleConnect(sid(10), "192.168.1.50").is_ok());
+
+    const std::string regJson =
+        R"({"username":"alice2026","email":"alice2026@test.com","password":"StrongPass1!"})";
+    auto regAct = gateway_->handleMessage(
+        sid(10), GatewayOpcode::Register, std::vector<uint8_t>(regJson.begin(), regJson.end()));
+    ASSERT_TRUE(regAct.is_ok());
+    EXPECT_EQ(regAct.value().type, GatewayActionType::Reply);
+    EXPECT_EQ(regAct.value().replyOpcode, GatewayOpcode::AuthTokensReply);
+    auto regFields = json::parseFlatObject(
+        std::string(regAct.value().replyPayload.begin(), regAct.value().replyPayload.end()));
+    ASSERT_TRUE(regFields.has_value());
+    EXPECT_EQ((*regFields)["ok"], "true");
+    EXPECT_EQ((*regFields)["username"], "alice2026");
+
+    const std::string loginJson = R"({"username":"alice2026","password":"StrongPass1!"})";
+    auto loginAct = gateway_->handleMessage(
+        sid(10), GatewayOpcode::Login, std::vector<uint8_t>(loginJson.begin(), loginJson.end()));
+    ASSERT_TRUE(loginAct.is_ok());
+    EXPECT_EQ(loginAct.value().replyOpcode, GatewayOpcode::AuthTokensReply);
+    auto loginFields = json::parseFlatObject(
+        std::string(loginAct.value().replyPayload.begin(), loginAct.value().replyPayload.end()));
+    ASSERT_TRUE(loginFields.has_value());
+    EXPECT_EQ((*loginFields)["ok"], "true");
+    const std::string accessToken = (*loginFields)["access_token"];
+    const std::string refreshToken = (*loginFields)["refresh_token"];
+    ASSERT_FALSE(accessToken.empty());
+    ASSERT_FALSE(refreshToken.empty());
+
+    const std::string refreshJson = std::string(R"({"refresh_token":")") + refreshToken + R"("})";
+    auto refAct =
+        gateway_->handleMessage(sid(10),
+                                GatewayOpcode::RefreshToken,
+                                std::vector<uint8_t>(refreshJson.begin(), refreshJson.end()));
+    ASSERT_TRUE(refAct.is_ok());
+    EXPECT_EQ(refAct.value().replyOpcode, GatewayOpcode::AuthTokensReply);
+    auto refFields = json::parseFlatObject(
+        std::string(refAct.value().replyPayload.begin(), refAct.value().replyPayload.end()));
+    ASSERT_TRUE(refFields.has_value());
+    EXPECT_EQ((*refFields)["ok"], "true");
+    ASSERT_FALSE((*refFields)["access_token"].empty());
+
+    // Authenticate the session using the issued access token.
+    auto authAct =
+        gateway_->handleMessage(sid(10),
+                                GatewayOpcode::Authenticate,
+                                std::vector<uint8_t>(accessToken.begin(), accessToken.end()));
+    ASSERT_TRUE(authAct.is_ok());
+    EXPECT_EQ(authAct.value().replyOpcode, GatewayOpcode::AuthResult);
+    ASSERT_EQ(authAct.value().replyPayload.size(), 1u);
+    EXPECT_EQ(authAct.value().replyPayload[0], 0x00);
+
+    const auto authIds = gateway_->authenticatedSessionIds();
+    ASSERT_EQ(authIds.size(), 1u);
+    EXPECT_EQ(authIds[0], sid(10));
 }

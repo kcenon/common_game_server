@@ -194,6 +194,25 @@ cgs::service::GatewayNetworkConfig buildNetworkConfig(const cgs::foundation::Con
         net.maxPendingOutboundMessages = static_cast<std::size_t>(maxPending.value());
     }
 
+    if (auto maintMs = config.get<int>("gateway.maintenance_interval_ms");
+        maintMs.is_ok() && maintMs.value() > 0) {
+        net.maintenanceInterval = std::chrono::milliseconds(maintMs.value());
+    }
+    if (auto hbSec = config.get<int>("gateway.heartbeat_interval_seconds");
+        hbSec.is_ok() && hbSec.value() > 0) {
+        net.heartbeatInterval = std::chrono::seconds(hbSec.value());
+    }
+    if (auto pushPort = config.get<int>("gateway.push_rpc.port");
+        pushPort.is_ok() && pushPort.value() > 0 && pushPort.value() <= 65535) {
+        net.enablePushServer = true;
+        net.pushPort = static_cast<uint16_t>(pushPort.value());
+        if (auto bindAddr = config.get<std::string>("gateway.push_rpc.bind_address");
+            bindAddr.is_ok() && !bindAddr.value().empty()) {
+            net.pushBindAddress = std::move(bindAddr).value();
+        }
+        net.pushRpcTls = buildRpcClientTls(config);
+    }
+
     return net;
 }
 

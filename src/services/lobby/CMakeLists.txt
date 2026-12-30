@@ -5,9 +5,10 @@ add_library(cgs_service_lobby
     party_manager.cpp
     lobby_server.cpp
     lobby_grpc.cpp
+    lobby_matchmaking_coordinator.cpp
 )
 target_link_libraries(cgs_service_lobby
-    PUBLIC cgs_core cgs_service_runner
+    PUBLIC cgs_core cgs_service_runner cgs_service_game
 )
 add_library(cgs::service_lobby ALIAS cgs_service_lobby)
 

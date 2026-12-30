@@ -61,6 +61,14 @@ public:
         cgs::game::MapType type = cgs::game::MapType::OpenWorld,
         uint32_t maxPlayers = 100);
 
+    /// Ensure an instance with the specified explicit `instanceId` exists
+    /// (used when recovering persisted snapshots and WAL entries).
+    [[nodiscard]] cgs::foundation::GameResult<uint32_t> ensureInstance(
+        uint32_t instanceId,
+        uint32_t mapId,
+        cgs::game::MapType type = cgs::game::MapType::OpenWorld,
+        uint32_t maxPlayers = 100);
+
     /// Destroy an instance immediately.
     ///
     /// Fails if the instance has players (must drain first).

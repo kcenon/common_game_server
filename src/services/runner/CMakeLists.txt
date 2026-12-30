@@ -4,6 +4,7 @@ find_package(OpenSSL 3.5 REQUIRED)
 
 add_library(cgs_service_runner STATIC
     service_runner.cpp
+    json_util.cpp
     health_server.cpp
     service_rpc.cpp
     write_ahead_log.cpp

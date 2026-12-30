@@ -58,6 +58,8 @@ spec:
             - name: config
               mountPath: /etc/cgs
               readOnly: true
+            - name: cgs-data
+              mountPath: /var/cgs
           resources:
             requests:
               cpu: 500m
@@ -94,6 +96,8 @@ spec:
             items:
               - key: game.yaml
                 path: config.yaml
+        - name: cgs-data
+          emptyDir: {}
 ---
 # Headless Service for StatefulSet DNS resolution.
 # Each pod gets: game-<N>.game.cgs-system.svc.cluster.local

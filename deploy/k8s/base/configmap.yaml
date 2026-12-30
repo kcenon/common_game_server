@@ -20,6 +20,10 @@ data:
       rpc:
         bind_address: "0.0.0.0"
         port: 9001
+      http:
+        enabled: false
+        bind_address: "0.0.0.0"
+        port: 9081
 
   gateway.yaml: |
     gateway:
@@ -30,11 +34,13 @@ data:
       rate_limit_refill_rate: 50
       max_connections: 10000
       idle_timeout_seconds: 300
+      maintenance_interval_ms: 1000
+      heartbeat_interval_seconds: 30
       max_pending_outbound_messages: 256
       rpc:
         auth_endpoint: "auth.cgs-system.svc.cluster.local:9001"
         lobby_endpoint: "lobby.cgs-system.svc.cluster.local:9002"
-        game_endpoints: "game.cgs-system.svc.cluster.local:9010"
+        game_endpoints: "game-0=game.cgs-system.svc.cluster.local:9010"
 
   game.yaml: |
     game:
@@ -42,13 +48,24 @@ data:
       max_instances: 1000
       spatial_cell_size: 32.0
       ai_tick_interval: 0.1
+      bootstrap_maps: "1"
+      persistence:
+        enabled: true
+        wal_dir: "/var/cgs/wal"
+        snapshot_dir: "/var/cgs/snapshots"
+        snapshot_interval_seconds: 60
+        max_snapshots: 5
+        sync_on_write: true
       rpc:
         bind_address: "0.0.0.0"
         port: 9010
+        dbproxy_endpoint: "dbproxy.cgs-system.svc.cluster.local:9003"
 
   lobby.yaml: |
     lobby:
       max_party_size: 5
+      tick_interval_ms: 500
+      default_map_id: 1
       queue:
         min_players_per_match: 2
         max_players_per_match: 2
@@ -60,6 +77,7 @@ data:
       rpc:
         bind_address: "0.0.0.0"
         port: 9002
+        game_endpoints: "game-0=game.cgs-system.svc.cluster.local:9010"
 
   dbproxy.yaml: |
     dbproxy:

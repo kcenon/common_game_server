@@ -81,6 +81,9 @@ public:
     /// Get session count by state.
     [[nodiscard]] std::size_t sessionCount(ClientState state) const;
 
+    /// Check whether any active session has the given normalized remote address.
+    [[nodiscard]] bool hasSessionsFromAddress(std::string_view remoteAddress) const;
+
     /// Find sessions that have been idle longer than the given duration.
     [[nodiscard]] std::vector<cgs::foundation::SessionId> findIdleSessions(
         std::chrono::seconds idleTimeout) const;

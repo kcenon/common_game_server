@@ -242,3 +242,40 @@ TEST_F(GatewayIntegrationTest, MessageRoutingThroughput) {
                   << "ms (" << throughput << " msg/sec)" << std::endl;
     }
 }
+
+// =============================================================================
+// Shared IP rate-limit bucket across multiple sessions
+// =============================================================================
+
+TEST_F(GatewayIntegrationTest, TwoSessionsFromSameIPShareRateLimitBucket) {
+    GatewayConfig limitedCfg;
+    limitedCfg.maxConnections = 100;
+    limitedCfg.rateLimitCapacity = 4;
+    limitedCfg.rateLimitRefillRate = 1;
+    limitedCfg.authTimeout = std::chrono::seconds{10};
+    limitedCfg.idleTimeout = std::chrono::seconds{300};
+
+    GatewayServer gw(std::move(limitedCfg), authServer_);
+    gw.addRoute(0x0300, 0x03FF, "chat", false);
+    ASSERT_TRUE(gw.start().is_ok());
+
+    ASSERT_TRUE(gw.handleConnect(sid(1), "127.0.0.1").is_ok());
+    ASSERT_TRUE(gw.handleConnect(sid(2), "127.0.0.1").is_ok());
+
+    // Exhaust shared burst capacity across session 1 and session 2.
+    EXPECT_TRUE(gw.handleMessage(sid(1), 0x0350, {}).is_ok());
+    EXPECT_TRUE(gw.handleMessage(sid(1), 0x0350, {}).is_ok());
+    EXPECT_TRUE(gw.handleMessage(sid(2), 0x0350, {}).is_ok());
+    EXPECT_TRUE(gw.handleMessage(sid(2), 0x0350, {}).is_ok());
+
+    // 5th request from either session is rate-limited on the shared 127.0.0.1 bucket.
+    auto blocked = gw.handleMessage(sid(1), 0x0350, {});
+    ASSERT_TRUE(blocked.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(blocked.error()), ErrorCode::GatewayRateLimited);
+
+    // Disconnecting session 1 while session 2 remains active must NOT clear 127.0.0.1's bucket.
+    gw.handleDisconnect(sid(1));
+    auto stillBlocked = gw.handleMessage(sid(2), 0x0350, {});
+    ASSERT_TRUE(stillBlocked.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(stillBlocked.error()), ErrorCode::GatewayRateLimited);
+}

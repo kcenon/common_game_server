@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -53,6 +54,7 @@ struct TickMetrics {
 class GameLoop {
 public:
     using TickCallback = std::function<void(float deltaTime)>;
+    using IdleCallback = std::function<void()>;
     using MetricsCallback = std::function<void(const TickMetrics&)>;
 
     /// Construct a game loop with the given tick rate.
@@ -71,8 +73,15 @@ public:
     /// Set the callback invoked each tick with the delta time in seconds.
     void setTickCallback(TickCallback callback);
 
+    /// Set an optional callback invoked on the loop thread whenever wake()
+    /// interrupts the inter-tick sleep.
+    void setIdleCallback(IdleCallback callback);
+
     /// Set an optional callback invoked after each tick with metrics.
     void setMetricsCallback(MetricsCallback callback);
+
+    /// Wake the loop thread early between ticks to run the idle callback.
+    void wake();
 
     /// Start the game loop on a dedicated thread.
     ///
@@ -114,9 +123,11 @@ private:
     std::chrono::microseconds targetFrameTime_;
 
     TickCallback tickCallback_;
+    IdleCallback idleCallback_;
     MetricsCallback metricsCallback_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> wakeRequested_{false};
     std::atomic<uint64_t> tickCount_{0};
     std::thread thread_;
 
@@ -124,6 +135,8 @@ private:
     TickMetrics lastMetrics_;
 
     mutable std::mutex callbackMutex_;
+    std::mutex sleepMutex_;
+    std::condition_variable sleepCV_;
 };
 
 }  // namespace cgs::service

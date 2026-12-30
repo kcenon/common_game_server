@@ -832,3 +832,37 @@ TEST_F(NetworkIntegrationTest, DefaultHandlerAndFragmentedTcpFrames) {
     EXPECT_EQ(reply->opcode, static_cast<uint16_t>(kUnregisteredOpcode + 1));
     EXPECT_EQ(reply->payload, msg.payload);
 }
+
+// ===========================================================================
+// TCP SessionInfo::remoteAddress Normalized Peer IP
+// ===========================================================================
+
+TEST_F(NetworkIntegrationTest, TCPSessionRemoteAddressIsNormalizedIp) {
+    std::mutex mu;
+    std::condition_variable cv;
+    SessionId connectedSid;
+    bool gotConnect = false;
+
+    mgr_->onConnected.connect([&](SessionId sid) {
+        std::lock_guard lock(mu);
+        connectedSid = sid;
+        gotConnect = true;
+        cv.notify_all();
+    });
+
+    ASSERT_TRUE(mgr_->listen(0, Protocol::TCP).is_ok());
+    const uint16_t port = mgr_->boundPort(Protocol::TCP);
+    ASSERT_GT(port, 0u);
+
+    TestClient client;
+    ASSERT_TRUE(client.connectTCP(port));
+
+    {
+        std::unique_lock lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, kConnectTimeout, [&] { return gotConnect; }));
+    }
+
+    auto info = mgr_->sessionInfo(connectedSid);
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->remoteAddress, "127.0.0.1");
+}

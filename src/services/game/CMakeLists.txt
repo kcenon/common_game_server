@@ -18,6 +18,7 @@ target_link_libraries(cgs_service_game
     PUBLIC cgs_game_ai_system
     PUBLIC cgs_game_quest_system
     PUBLIC cgs_game_inventory_system
+    PRIVATE thread_system::thread_system
 )
 add_library(cgs::service_game ALIAS cgs_service_game)
 

@@ -4,7 +4,9 @@
 
 #include "cgs/foundation/job_scheduler.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <deque>
 #include <future>
 #include <kcenon/thread/core/cancellation_token.h>
 #include <kcenon/thread/impl/typed_pool/callback_typed_job.h>
@@ -12,6 +14,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cgs::foundation {
@@ -47,10 +50,67 @@ struct GameJobScheduler::Impl {
     struct JobState {
         std::mutex mtx;
         bool completed{false};
+        std::atomic<std::size_t> pendingDependents{0};
         std::vector<std::function<void()>> continuations;
     };
 
-    static void markCompleted(const std::shared_ptr<JobState>& state) {
+    struct Metadata {
+        std::size_t maxRetainedCompletedJobs{kDefaultMaxRetainedCompletedJobs};
+        mutable std::mutex mutex;
+        std::unordered_map<JobId, std::shared_future<void>> futures;
+        std::unordered_map<JobId, kcenon::thread::cancellation_token> cancelTokens;
+        std::unordered_map<JobId, std::shared_ptr<JobState>> states;
+        std::deque<JobId> completedOrder;
+        std::deque<JobId> recentlyCompletedOrder;
+        std::unordered_set<JobId> recentlyCompletedSet;
+    };
+
+    static void recordRecentCompletionLocked(Metadata& meta, JobId id) {
+        if (meta.maxRetainedCompletedJobs == 0) {
+            return;
+        }
+        if (meta.recentlyCompletedSet.insert(id).second) {
+            meta.recentlyCompletedOrder.push_back(id);
+            while (meta.recentlyCompletedOrder.size() > meta.maxRetainedCompletedJobs) {
+                auto evicted = meta.recentlyCompletedOrder.front();
+                meta.recentlyCompletedOrder.pop_front();
+                meta.recentlyCompletedSet.erase(evicted);
+            }
+        }
+    }
+
+    static void eraseJobLocked(Metadata& meta, JobId id) {
+        meta.futures.erase(id);
+        meta.cancelTokens.erase(id);
+        meta.states.erase(id);
+    }
+
+    static void evictCompletedLocked(Metadata& meta) {
+        std::size_t scanned = 0;
+        const std::size_t total = meta.completedOrder.size();
+        while (meta.completedOrder.size() > meta.maxRetainedCompletedJobs && scanned < total) {
+            const JobId oldest = meta.completedOrder.front();
+            meta.completedOrder.pop_front();
+            ++scanned;
+
+            auto stateIt = meta.states.find(oldest);
+            if (stateIt == meta.states.end()) {
+                continue;
+            }
+            if (stateIt->second &&
+                stateIt->second->pendingDependents.load(std::memory_order_acquire) > 0) {
+                // Keep dependency metadata until its continuation consumes it.
+                meta.completedOrder.push_back(oldest);
+                continue;
+            }
+            eraseJobLocked(meta, oldest);
+            recordRecentCompletionLocked(meta, oldest);
+        }
+    }
+
+    static void markCompleted(const std::shared_ptr<Metadata>& meta,
+                              JobId id,
+                              const std::shared_ptr<JobState>& state) {
         std::vector<std::function<void()>> next;
         {
             std::lock_guard lock(state->mtx);
@@ -62,24 +122,34 @@ struct GameJobScheduler::Impl {
                 fn();
             }
         }
+
+        if (!meta) {
+            return;
+        }
+
+        std::lock_guard lock(meta->mutex);
+        if (meta->states.contains(id)) {
+            meta->completedOrder.push_back(id);
+            evictCompletedLocked(*meta);
+        } else {
+            recordRecentCompletionLocked(*meta, id);
+        }
     }
 
     std::shared_ptr<kcenon::thread::typed_thread_pool> pool;
+    std::shared_ptr<Metadata> meta{std::make_shared<Metadata>()};
     std::atomic<uint64_t> nextJobId{1};
 
-    std::unordered_map<JobId, std::shared_future<void>> futures;
-    std::unordered_map<JobId, kcenon::thread::cancellation_token> cancelTokens;
-    std::unordered_map<JobId, std::shared_ptr<JobState>> states;
-
     std::vector<TickEntry> tickJobs;
-
-    std::mutex mutex;
+    mutable std::mutex tickMutex;
 };
 
 // ---------------------------------------------------------------------------
 // Construction / Destruction / Move
 // ---------------------------------------------------------------------------
-GameJobScheduler::GameJobScheduler(std::size_t numThreads) : impl_(std::make_unique<Impl>()) {
+GameJobScheduler::GameJobScheduler(std::size_t numThreads, std::size_t maxRetainedCompletedJobs)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->meta->maxRetainedCompletedJobs = maxRetainedCompletedJobs;
     const std::size_t workerCount = (numThreads == 0) ? 1 : numThreads;
     impl_->pool = std::make_shared<kcenon::thread::typed_thread_pool>("GameJobScheduler");
 
@@ -118,16 +188,17 @@ GameResult<GameJobScheduler::JobId> GameJobScheduler::schedule(JobFunc job, JobP
     auto future = promise->get_future().share();
     auto state = std::make_shared<Impl::JobState>();
     auto sharedFn = std::make_shared<JobFunc>(std::move(job));
+    auto meta = impl_->meta;
 
     {
-        std::lock_guard lock(impl_->mutex);
-        impl_->futures[id] = future;
-        impl_->cancelTokens[id] = token;
-        impl_->states[id] = state;
+        std::lock_guard lock(meta->mutex);
+        meta->futures[id] = future;
+        meta->cancelTokens[id] = token;
+        meta->states[id] = state;
     }
 
     auto typedJob = std::make_unique<kcenon::thread::callback_typed_job>(
-        [sharedFn, token, promise, state]() -> kcenon::common::VoidResult {
+        [meta, id, sharedFn, token, promise, state]() -> kcenon::common::VoidResult {
             try {
                 if (!token.is_cancelled() && sharedFn && *sharedFn) {
                     (*sharedFn)();
@@ -140,7 +211,7 @@ GameResult<GameJobScheduler::JobId> GameJobScheduler::schedule(JobFunc job, JobP
                     // Promise already satisfied.
                 }
             }
-            Impl::markCompleted(state);
+            Impl::markCompleted(meta, id, state);
             return kcenon::common::ok();
         },
         mapJobType(priority),
@@ -148,10 +219,8 @@ GameResult<GameJobScheduler::JobId> GameJobScheduler::schedule(JobFunc job, JobP
 
     auto enqResult = impl_->pool->enqueue(std::move(typedJob));
     if (enqResult.is_err()) {
-        std::lock_guard lock(impl_->mutex);
-        impl_->futures.erase(id);
-        impl_->cancelTokens.erase(id);
-        impl_->states.erase(id);
+        std::lock_guard lock(meta->mutex);
+        Impl::eraseJobLocked(*meta, id);
         return GameResult<JobId>::err(makeError(
             ErrorCode::JobScheduleFailed, "failed to enqueue job: " + enqResult.error().message));
     }
@@ -170,54 +239,58 @@ GameResult<GameJobScheduler::JobId> GameJobScheduler::scheduleAfter(JobId depend
     auto future = promise->get_future().share();
     auto state = std::make_shared<Impl::JobState>();
     auto sharedFn = std::make_shared<JobFunc>(std::move(job));
+    auto meta = impl_->meta;
 
     {
-        std::lock_guard lock(impl_->mutex);
-        auto it = impl_->states.find(dependency);
-        if (it == impl_->states.end()) {
+        std::lock_guard lock(meta->mutex);
+        auto it = meta->states.find(dependency);
+        if (it == meta->states.end()) {
             return GameResult<JobId>::err(
                 makeError(ErrorCode::JobNotFound, "dependency job not found"));
         }
         depState = it->second;
+        depState->pendingDependents.fetch_add(1, std::memory_order_acq_rel);
 
         id = impl_->nextJobId.fetch_add(1, std::memory_order_relaxed);
-        impl_->futures[id] = future;
-        impl_->cancelTokens[id] = token;
-        impl_->states[id] = state;
+        meta->futures[id] = future;
+        meta->cancelTokens[id] = token;
+        meta->states[id] = state;
     }
 
-    auto enqueueDependent = [pool = impl_->pool, id, sharedFn, token, promise, state]() {
-        auto typedJob = std::make_unique<kcenon::thread::callback_typed_job>(
-            [sharedFn, token, promise, state]() -> kcenon::common::VoidResult {
-                try {
-                    if (!token.is_cancelled() && sharedFn && *sharedFn) {
-                        (*sharedFn)();
-                    }
-                    promise->set_value();
-                } catch (...) {
+    auto enqueueDependent =
+        [pool = impl_->pool, meta, id, sharedFn, token, promise, state, depState]() {
+            depState->pendingDependents.fetch_sub(1, std::memory_order_acq_rel);
+            auto typedJob = std::make_unique<kcenon::thread::callback_typed_job>(
+                [meta, id, sharedFn, token, promise, state]() -> kcenon::common::VoidResult {
                     try {
-                        promise->set_exception(std::current_exception());
+                        if (!token.is_cancelled() && sharedFn && *sharedFn) {
+                            (*sharedFn)();
+                        }
+                        promise->set_value();
                     } catch (...) {
-                        // Promise already satisfied.
+                        try {
+                            promise->set_exception(std::current_exception());
+                        } catch (...) {
+                            // Promise already satisfied.
+                        }
                     }
-                }
-                Impl::markCompleted(state);
-                return kcenon::common::ok();
-            },
-            mapJobType(JobPriority::Normal),
-            "cgs_job_" + std::to_string(id));
+                    Impl::markCompleted(meta, id, state);
+                    return kcenon::common::ok();
+                },
+                mapJobType(JobPriority::Normal),
+                "cgs_job_" + std::to_string(id));
 
-        auto enqResult = pool->enqueue(std::move(typedJob));
-        if (enqResult.is_err()) {
-            try {
-                promise->set_exception(
-                    std::make_exception_ptr(std::runtime_error(enqResult.error().message)));
-            } catch (...) {
-                // Promise already satisfied.
+            auto enqResult = pool->enqueue(std::move(typedJob));
+            if (enqResult.is_err()) {
+                try {
+                    promise->set_exception(
+                        std::make_exception_ptr(std::runtime_error(enqResult.error().message)));
+                } catch (...) {
+                    // Promise already satisfied.
+                }
+                Impl::markCompleted(meta, id, state);
             }
-            Impl::markCompleted(state);
-        }
-    };
+        };
 
     bool alreadyCompleted = false;
     {
@@ -243,7 +316,7 @@ GameResult<GameJobScheduler::JobId> GameJobScheduler::scheduleTick(
     std::chrono::milliseconds interval, JobFunc job) {
     auto id = impl_->nextJobId.fetch_add(1, std::memory_order_relaxed);
 
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(impl_->tickMutex);
     impl_->tickJobs.push_back(
         Impl::TickEntry{id, interval, std::chrono::milliseconds{0}, std::move(job), true});
 
@@ -256,7 +329,7 @@ GameResult<GameJobScheduler::JobId> GameJobScheduler::scheduleTick(
 void GameJobScheduler::processTick(std::chrono::milliseconds deltaTime) {
     std::vector<std::pair<JobId, JobFunc>> dueJobs;
     {
-        std::lock_guard lock(impl_->mutex);
+        std::lock_guard lock(impl_->tickMutex);
         for (auto& tick : impl_->tickJobs) {
             if (!tick.enabled) {
                 continue;
@@ -289,19 +362,40 @@ void GameJobScheduler::processTick(std::chrono::milliseconds deltaTime) {
 // ---------------------------------------------------------------------------
 GameResult<void> GameJobScheduler::wait(JobId id) {
     std::shared_future<void> future;
+    std::shared_ptr<Impl::JobState> state;
+    auto meta = impl_->meta;
     {
-        std::lock_guard lock(impl_->mutex);
-        auto it = impl_->futures.find(id);
-        if (it == impl_->futures.end()) {
+        std::lock_guard lock(meta->mutex);
+        auto it = meta->futures.find(id);
+        if (it == meta->futures.end()) {
+            if (meta->recentlyCompletedSet.contains(id)) {
+                return GameResult<void>::ok(std::monostate{});
+            }
             return GameResult<void>::err(makeError(ErrorCode::JobNotFound, "job not found"));
         }
         future = it->second;
+        if (auto sit = meta->states.find(id); sit != meta->states.end()) {
+            state = sit->second;
+        }
     }
 
     try {
         future.get();
     } catch (...) {
+        std::lock_guard lock(meta->mutex);
+        if (!state || state->pendingDependents.load(std::memory_order_acquire) == 0) {
+            Impl::eraseJobLocked(*meta, id);
+            Impl::recordRecentCompletionLocked(*meta, id);
+        }
         return GameResult<void>::err(makeError(ErrorCode::ThreadError, "job execution failed"));
+    }
+
+    {
+        std::lock_guard lock(meta->mutex);
+        if (!state || state->pendingDependents.load(std::memory_order_acquire) == 0) {
+            Impl::eraseJobLocked(*meta, id);
+            Impl::recordRecentCompletionLocked(*meta, id);
+        }
     }
 
     return GameResult<void>::ok(std::monostate{});
@@ -311,30 +405,52 @@ GameResult<void> GameJobScheduler::wait(JobId id) {
 // cancel()
 // ---------------------------------------------------------------------------
 GameResult<void> GameJobScheduler::cancel(JobId id) {
-    std::lock_guard lock(impl_->mutex);
+    auto meta = impl_->meta;
+    {
+        std::lock_guard lock(meta->mutex);
 
-    auto tokenIt = impl_->cancelTokens.find(id);
-    if (tokenIt == impl_->cancelTokens.end()) {
-        for (auto& tick : impl_->tickJobs) {
-            if (tick.id == id) {
-                tick.enabled = false;
-                return GameResult<void>::ok(std::monostate{});
+        auto tokenIt = meta->cancelTokens.find(id);
+        if (tokenIt != meta->cancelTokens.end()) {
+            auto futIt = meta->futures.find(id);
+            if (futIt != meta->futures.end()) {
+                auto status = futIt->second.wait_for(std::chrono::seconds(0));
+                if (status == std::future_status::ready) {
+                    return GameResult<void>::err(
+                        makeError(ErrorCode::JobCancelled, "job already completed"));
+                }
             }
+            tokenIt->second.cancel();
+            return GameResult<void>::ok(std::monostate{});
         }
-        return GameResult<void>::err(makeError(ErrorCode::JobNotFound, "job not found"));
-    }
 
-    auto futIt = impl_->futures.find(id);
-    if (futIt != impl_->futures.end()) {
-        auto status = futIt->second.wait_for(std::chrono::seconds(0));
-        if (status == std::future_status::ready) {
+        if (meta->recentlyCompletedSet.contains(id)) {
             return GameResult<void>::err(
                 makeError(ErrorCode::JobCancelled, "job already completed"));
         }
     }
 
-    tokenIt->second.cancel();
-    return GameResult<void>::ok(std::monostate{});
+    std::lock_guard tickLock(impl_->tickMutex);
+    for (auto& tick : impl_->tickJobs) {
+        if (tick.id == id) {
+            tick.enabled = false;
+            return GameResult<void>::ok(std::monostate{});
+        }
+    }
+    return GameResult<void>::err(makeError(ErrorCode::JobNotFound, "job not found"));
+}
+
+// ---------------------------------------------------------------------------
+// Observability
+// ---------------------------------------------------------------------------
+std::size_t GameJobScheduler::trackedJobCount() const {
+    std::lock_guard lock(impl_->meta->mutex);
+    return std::max({impl_->meta->futures.size(),
+                     impl_->meta->cancelTokens.size(),
+                     impl_->meta->states.size()});
+}
+
+std::size_t GameJobScheduler::maxRetainedCompletedJobs() const noexcept {
+    return impl_->meta->maxRetainedCompletedJobs;
 }
 
 }  // namespace cgs::foundation

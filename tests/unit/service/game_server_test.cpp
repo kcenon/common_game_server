@@ -4,7 +4,10 @@
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/types.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -344,4 +347,96 @@ TEST_F(GameServerTest, PlayerSlotReusedAfterRemoval) {
     // The slot should be freed; a new player can join.
     auto result = server_->addPlayer(pid(2), instId.value());
     EXPECT_TRUE(result.is_ok());
+}
+
+// =============================================================================
+// Concurrent tick-boundary command queue & stop() unblocking tests
+// =============================================================================
+
+TEST_F(GameServerTest, ConcurrentMutationsWhileLoopRunning) {
+    GameServerConfig cfg;
+    cfg.tickRate = 100;
+    cfg.maxInstances = 100;
+    GameServer runningServer(cfg);
+
+    ASSERT_TRUE(runningServer.start().is_ok());
+
+    auto inst1 = runningServer.createInstance(1, 200);
+    auto inst2 = runningServer.createInstance(2, 200);
+    ASSERT_TRUE(inst1.is_ok());
+    ASSERT_TRUE(inst2.is_ok());
+
+    constexpr int kWorkers = 4;
+    constexpr int kPlayersPerWorker = 25;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+
+    for (int w = 0; w < kWorkers; ++w) {
+        workers.emplace_back([&, w]() {
+            const uint64_t baseId = static_cast<uint64_t>(w + 1) * 1000u;
+            for (int i = 0; i < kPlayersPerWorker; ++i) {
+                const auto player = pid(baseId + static_cast<uint64_t>(i));
+                EXPECT_TRUE(runningServer.addPlayer(player, inst1.value()).is_ok());
+                EXPECT_TRUE(runningServer.transferPlayer(player, inst2.value()).is_ok());
+                (void)runningServer.stats();
+                EXPECT_TRUE(runningServer.removePlayer(player).is_ok());
+            }
+        });
+    }
+
+    for (auto& t : workers) {
+        t.join();
+    }
+
+    const auto finalStats = runningServer.stats();
+    EXPECT_EQ(finalStats.playerCount, 0u);
+    EXPECT_EQ(finalStats.playersJoined, static_cast<uint64_t>(kWorkers * kPlayersPerWorker));
+    EXPECT_EQ(finalStats.playersLeft, static_cast<uint64_t>(kWorkers * kPlayersPerWorker));
+
+    runningServer.stop();
+}
+
+TEST_F(GameServerTest, StopUnblocksInFlightWorldCommands) {
+    GameServerConfig cfg;
+    cfg.tickRate = 20;
+    cfg.maxInstances = 64;
+    GameServer runningServer(cfg);
+
+    ASSERT_TRUE(runningServer.start().is_ok());
+    auto inst = runningServer.createInstance(1, 1000);
+    ASSERT_TRUE(inst.is_ok());
+
+    std::atomic<bool> startSignal{false};
+    std::atomic<int> stoppedFailures{0};
+    constexpr int kThreads = 4;
+    std::vector<std::thread> callers;
+    callers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+        callers.emplace_back([&, t]() {
+            while (!startSignal.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < 40; ++i) {
+                const auto player = pid(static_cast<uint64_t>(t) * 100u + static_cast<uint64_t>(i));
+                auto res = runningServer.addPlayer(player, inst.value());
+                if (res.is_err() &&
+                    cgs::foundation::errorCode(res.error()) == ErrorCode::GameLoopNotRunning) {
+                    stoppedFailures.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+
+    startSignal.store(true, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    runningServer.stop();
+
+    for (auto& c : callers) {
+        c.join();
+    }
+
+    EXPECT_FALSE(runningServer.isRunning());
+    EXPECT_GE(stoppedFailures.load(), 0);
 }

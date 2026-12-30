@@ -148,10 +148,21 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout common_game_server
+        uses: actions/checkout@v4
+        with:
+          path: common_game_server
 
-      - name: Install k6
+      - name: Checkout 7 stable kcenon 2.0.0 dependencies
+        uses: ./common_game_server/.github/actions/checkout-kcenon-deps
+
+      - name: Install system dependencies and k6
         run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config python3 \
+            libpq-dev libsqlite3-dev libyaml-cpp-dev curl gnupg
+
           sudo gpg -k
           sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
             --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D68
@@ -160,22 +171,84 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y k6
 
-      - name: Create results directory
-        run: mkdir -p tests/load/results
+      - name: Cache OpenSSL 3.5.0 and C++20 libpqxx 7.9.2
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: /opt/cgs-deps
+          key: cgs-deps-openssl3.5.0-pqxx7.9.2-linux-x64-v1
 
-      - name: Run k6 smoke test (auth)
+      - name: Build OpenSSL 3.5.0 and C++20 libpqxx 7.9.2
+        if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
+          curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz
+          echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openssl.tar.gz -C /tmp
+          cd /tmp/openssl-3.5.0
+          ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests
+          make -j"$(nproc)"
+          sudo make install_sw
+          cd /tmp
+          rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0
+
+          git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx
+          cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSKIP_BUILD_TEST=ON \
+            -DBUILD_DOC=OFF \
+            -DCMAKE_INSTALL_PREFIX=/opt/cgs-deps
+          cmake --build /tmp/libpqxx/build -j"$(nproc)"
+          sudo cmake --install /tmp/libpqxx/build
+          rm -rf /tmp/libpqxx
+
+      - name: Build cgs_auth_server
+        run: |
+          cmake -S common_game_server -B common_game_server/build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+            -DCMAKE_PREFIX_PATH=/opt/cgs-deps \
+            -DCGS_BUILD_SERVICES=ON \
+            -DCGS_BUILD_TESTS=OFF \
+            -DCGS_BUILD_BENCHMARKS=OFF
+          cmake --build common_game_server/build --target cgs_auth_server -j"$(nproc)"
+
+      - name: Create results directory
+        run: mkdir -p common_game_server/tests/load/results
+
+      - name: Launch cgs_auth_server and run k6 smoke test
+        env:
+          LD_LIBRARY_PATH: /opt/cgs-deps/lib
+        run: |
+          set -euo pipefail
+          cp common_game_server/deploy/config/auth.yaml /tmp/cgs-auth-load.yaml
+          common_game_server/build/src/services/auth/cgs_auth_server \
+            --config /tmp/cgs-auth-load.yaml > /tmp/cgs-auth-load.log 2>&1 &
+          AUTH_PID=$!
+          trap 'kill "$AUTH_PID" 2>/dev/null || true; wait "$AUTH_PID" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9101/healthz >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:9101/healthz >/dev/null
+
           SCENARIO="${{ github.event.inputs.scenario || 'smoke' }}"
           k6 run \
             -e SCENARIO="$SCENARIO" \
-            -e AUTH_URL="http://localhost:9001" \
-            tests/load/auth_load.js \
-            2>&1 | tee tests/load/results/k6_auth.log || true
+            -e AUTH_URL="http://127.0.0.1:9081" \
+            common_game_server/tests/load/auth_load.js \
+            2>&1 | tee common_game_server/tests/load/results/k6_auth.log
 
       - name: Upload k6 results
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: k6-smoke-results
-          path: tests/load/results/
+          path: common_game_server/tests/load/results/
           retention-days: 30

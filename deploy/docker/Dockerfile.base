@@ -1,0 +1,87 @@
+# Dockerfile.base -- Shared dependency, C++20 service builder, and runtime base images.
+#
+# Build shared stages once:
+#   docker build --target builder -f deploy/docker/Dockerfile.base -t cgs-builder:latest .
+#   docker build --target runtime-base -f deploy/docker/Dockerfile.base -t cgs-runtime-base:latest .
+
+FROM ubuntu:24.04 AS deps
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        ninja-build \
+        git \
+        curl \
+        perl \
+        python3 \
+        libpq-dev \
+        libsqlite3-dev \
+        libyaml-cpp-dev \
+        pkg-config \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build OpenSSL 3.5.0 and C++20 libpqxx 7.9.2 once into /opt/cgs-deps.
+RUN curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz \
+    && echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/openssl.tar.gz -C /tmp \
+    && cd /tmp/openssl-3.5.0 \
+    && ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests \
+    && make -j"$(nproc)" \
+    && make install_sw \
+    && cd /tmp \
+    && rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0 \
+    && git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx \
+    && cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_STANDARD=20 \
+        -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+        -DBUILD_SHARED_LIBS=ON \
+        -DSKIP_BUILD_TEST=ON \
+        -DBUILD_DOC=OFF \
+        -DCMAKE_INSTALL_PREFIX=/opt/cgs-deps \
+    && cmake --build /tmp/libpqxx/build -j"$(nproc)" \
+    && cmake --install /tmp/libpqxx/build \
+    && rm -rf /tmp/libpqxx
+
+FROM deps AS builder
+
+WORKDIR /src
+COPY . .
+
+# Compile all 5 microservice executables in one shared build pass.
+RUN cmake -S . -B build \
+        -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+        -DCMAKE_PREFIX_PATH=/opt/cgs-deps \
+        -DCGS_BUILD_SERVICES=ON \
+        -DCGS_BUILD_TESTS=OFF \
+        -DCGS_BUILD_BENCHMARKS=OFF \
+    && cmake --build build \
+        --target \
+            cgs_auth_server \
+            cgs_gateway_server \
+            cgs_game_server \
+            cgs_lobby_server \
+            cgs_dbproxy_server \
+        -j"$(nproc)"
+
+FROM ubuntu:24.04 AS runtime-base
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl \
+        libpq5 \
+        libsqlite3-0 \
+        libyaml-cpp0.8 \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=deps /opt/cgs-deps/lib /opt/cgs-deps/lib
+RUN echo "/opt/cgs-deps/lib" > /etc/ld.so.conf.d/cgs-deps.conf && ldconfig
+
+RUN groupadd -r cgs && useradd -r -g cgs -d /opt/cgs -m cgs

@@ -40,13 +40,17 @@ env:
 
 jobs:
   # -----------------------------------------------------------------------
-  # Job 1: Set up kind cluster and deploy CGS services
+  # Single unified cluster job: build base + 5 images, load into kind,
+  # deploy manifests, and execute fault-injection + data-loss on the same
+  # live cluster.
   # -----------------------------------------------------------------------
-  setup-cluster:
-    name: Setup Test Cluster
+  chaos-tests:
+    name: Chaos & Fault Tolerance Suite
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     outputs:
-      cluster_ready: ${{ steps.verify.outputs.ready }}
+      fault_injection_status: ${{ steps.fault_test.outputs.status }}
+      data_loss_status: ${{ steps.data_loss_test.outputs.status }}
 
     steps:
       - uses: actions/checkout@v4
@@ -68,84 +72,117 @@ jobs:
         if: inputs.cluster_context != ''
         run: kubectl config use-context "${{ inputs.cluster_context }}"
 
-      - name: Create namespace
+      - name: Build shared base and service images
+        if: inputs.cluster_context == ''
         run: |
+          set -euo pipefail
+          docker build --target builder -f deploy/docker/Dockerfile.base -t cgs-builder:latest .
+          docker build --target runtime-base -f deploy/docker/Dockerfile.base -t cgs-runtime-base:latest .
+          for svc in auth gateway game lobby dbproxy; do
+            docker build -f "deploy/docker/Dockerfile.${svc}" -t "cgs-${svc}:latest" .
+            kind load docker-image "cgs-${svc}:latest" --name cgs-chaos-test
+          done
+
+      - name: Create namespace and deploy PostgreSQL test service
+        run: |
+          set -euo pipefail
           kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml \
             | kubectl apply -f -
 
+          cat <<'EOF' | kubectl apply -n "$NAMESPACE" -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: postgres
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: postgres
+            template:
+              metadata:
+                labels:
+                  app: postgres
+              spec:
+                containers:
+                  - name: postgres
+                    image: postgres:16-alpine
+                    env:
+                      - name: POSTGRES_DB
+                        value: cgs
+                      - name: POSTGRES_USER
+                        value: cgs
+                      - name: POSTGRES_HOST_AUTH_METHOD
+                        value: trust
+                    ports:
+                      - containerPort: 5432
+                    readinessProbe:
+                      exec:
+                        command: ["pg_isready", "-U", "cgs"]
+                      initialDelaySeconds: 2
+                      periodSeconds: 3
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: postgres
+          spec:
+            selector:
+              app: postgres
+            ports:
+              - port: 5432
+                targetPort: 5432
+          EOF
+          kubectl rollout status deployment/postgres -n "$NAMESPACE" --timeout=120s
+
       - name: Deploy CGS services
         run: |
-          kubectl apply -f deploy/k8s/base/ -n "$NAMESPACE"
+          set -euo pipefail
+          kubectl apply -k deploy/k8s/base/
 
-          echo "Waiting for deployments to become ready..."
-          for deploy in auth gateway game lobby dbproxy; do
-            kubectl rollout status deployment/"$deploy" \
-              -n "$NAMESPACE" --timeout=120s 2>/dev/null || \
-            kubectl rollout status statefulset/"$deploy" \
-              -n "$NAMESPACE" --timeout=120s 2>/dev/null || \
-            echo "Warning: $deploy rollout status check skipped"
+          if [[ -z "${{ inputs.cluster_context }}" ]]; then
+            for deploy in auth gateway lobby dbproxy; do
+              kubectl patch deployment "$deploy" -n "$NAMESPACE" --type='json' \
+                -p='[{"op":"add","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"IfNotPresent"}]'
+            done
+            kubectl patch statefulset game -n "$NAMESPACE" --type='json' \
+              -p='[{"op":"add","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"IfNotPresent"}]'
+          fi
+
+          for deploy in auth gateway lobby dbproxy; do
+            kubectl rollout status deployment/"$deploy" -n "$NAMESPACE" --timeout=180s
           done
-
-      - name: Deploy monitoring stack
-        run: |
-          kubectl apply -f deploy/monitoring/prometheus/ -n "$NAMESPACE" 2>/dev/null || true
-          kubectl apply -f deploy/monitoring/grafana/ -n "$NAMESPACE" 2>/dev/null || true
+          kubectl rollout status statefulset/game -n "$NAMESPACE" --timeout=180s
 
       - name: Verify cluster readiness
-        id: verify
         run: |
+          set -euo pipefail
           echo "=== Pod Status ==="
           kubectl get pods -n "$NAMESPACE" -o wide
-
-          echo ""
           echo "=== Service Status ==="
           kubectl get svc -n "$NAMESPACE"
 
           RUNNING=$(kubectl get pods -n "$NAMESPACE" \
             --field-selector=status.phase=Running \
-            -o name 2>/dev/null | wc -l)
-
-          if (( RUNNING > 0 )); then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-            echo "Cluster ready with $RUNNING running pods"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "Warning: No running pods found"
+            -o name | wc -l)
+          if (( RUNNING == 0 )); then
+            echo "Error: No running pods found"
+            exit 1
           fi
-
-  # -----------------------------------------------------------------------
-  # Job 2: Fault injection test — kill pods, measure MTTR
-  # -----------------------------------------------------------------------
-  fault-injection:
-    name: Fault Injection (MTTR)
-    runs-on: ubuntu-24.04
-    needs: setup-cluster
-    if: >-
-      needs.setup-cluster.outputs.cluster_ready == 'true' &&
-      (inputs.test_suite == 'all' || inputs.test_suite == 'fault-injection' || github.event_name == 'schedule')
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up kind cluster
-        if: inputs.cluster_context == ''
-        uses: helm/kind-action@v1
-        with:
-          cluster_name: cgs-chaos-test
+          echo "Cluster ready with $RUNNING running pods"
 
       - name: Run fault injection test
         id: fault_test
+        if: inputs.test_suite == 'all' || inputs.test_suite == 'fault-injection' || github.event_name == 'schedule'
         run: |
           chmod +x tests/chaos/fault_injection_test.sh
 
           TARGET="${{ inputs.target_service || 'game' }}"
           if [[ "${{ inputs.test_suite }}" == "all" || "${{ github.event_name }}" == "schedule" ]]; then
-            TARGET=""  # Test all services
+            TARGET=""
           fi
 
-          tests/chaos/fault_injection_test.sh $TARGET 2>&1 | tee fault_injection_results.txt
-
-          if grep -q "Failed: 0" fault_injection_results.txt; then
+          if tests/chaos/fault_injection_test.sh $TARGET 2>&1 | tee fault_injection_results.txt; then
             echo "status=success" >> "$GITHUB_OUTPUT"
           else
             echo "status=failure" >> "$GITHUB_OUTPUT"
@@ -153,13 +190,13 @@ jobs:
 
       - name: Upload fault injection results
         uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (inputs.test_suite == 'all' || inputs.test_suite == 'fault-injection' || github.event_name == 'schedule')
         with:
           name: fault-injection-results
           path: fault_injection_results.txt
           retention-days: 90
 
-      - name: Create regression issue on failure
+      - name: Create fault injection regression issue on failure
         if: steps.fault_test.outputs.status == 'failure'
         uses: actions/github-script@v7
         with:
@@ -195,34 +232,13 @@ jobs:
               labels: ['type:performance', 'priority:P0-critical', 'srs:nfr'],
             });
 
-  # -----------------------------------------------------------------------
-  # Job 3: Data loss test — kill game pod, verify WAL+snapshot recovery
-  # -----------------------------------------------------------------------
-  data-loss:
-    name: Data Loss Verification
-    runs-on: ubuntu-24.04
-    needs: setup-cluster
-    if: >-
-      needs.setup-cluster.outputs.cluster_ready == 'true' &&
-      (inputs.test_suite == 'all' || inputs.test_suite == 'data-loss' || github.event_name == 'schedule')
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up kind cluster
-        if: inputs.cluster_context == ''
-        uses: helm/kind-action@v1
-        with:
-          cluster_name: cgs-chaos-test
-
       - name: Run data loss test
         id: data_loss_test
+        if: always() && (inputs.test_suite == 'all' || inputs.test_suite == 'data-loss' || github.event_name == 'schedule')
         run: |
           chmod +x tests/chaos/data_loss_test.sh
 
-          PLAYER_COUNT=10 tests/chaos/data_loss_test.sh 2>&1 | tee data_loss_results.txt
-
-          if grep -q "PASS" data_loss_results.txt; then
+          if PLAYER_COUNT=10 tests/chaos/data_loss_test.sh 2>&1 | tee data_loss_results.txt; then
             echo "status=success" >> "$GITHUB_OUTPUT"
           else
             echo "status=failure" >> "$GITHUB_OUTPUT"
@@ -230,13 +246,13 @@ jobs:
 
       - name: Upload data loss results
         uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (inputs.test_suite == 'all' || inputs.test_suite == 'data-loss' || github.event_name == 'schedule')
         with:
           name: data-loss-results
           path: data_loss_results.txt
           retention-days: 90
 
-      - name: Create regression issue on failure
+      - name: Create data loss regression issue on failure
         if: steps.data_loss_test.outputs.status == 'failure'
         uses: actions/github-script@v7
         with:
@@ -279,13 +295,17 @@ jobs:
               labels: ['type:performance', 'priority:P0-critical', 'srs:nfr'],
             });
 
-  # -----------------------------------------------------------------------
-  # Job 4: Summary report
-  # -----------------------------------------------------------------------
+      - name: Enforce chaos test status
+        if: always()
+        run: |
+          if [[ "${{ steps.fault_test.outputs.status }}" == "failure" || "${{ steps.data_loss_test.outputs.status }}" == "failure" ]]; then
+            exit 1
+          fi
+
   summary:
     name: Test Summary
     runs-on: ubuntu-24.04
-    needs: [fault-injection, data-loss]
+    needs: [chaos-tests]
     if: always()
 
     steps:
@@ -301,12 +321,12 @@ jobs:
           echo "| Test | Status |" >> "$GITHUB_STEP_SUMMARY"
           echo "|------|--------|" >> "$GITHUB_STEP_SUMMARY"
 
-          FI_STATUS="${{ needs.fault-injection.result }}"
-          DL_STATUS="${{ needs.data-loss.result }}"
+          FI_STATUS="${{ needs.chaos-tests.outputs.fault_injection_status }}"
+          DL_STATUS="${{ needs.chaos-tests.outputs.data_loss_status }}"
 
           if [[ "$FI_STATUS" == "success" ]]; then
             echo "| Fault Injection (MTTR) | PASS |" >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "$FI_STATUS" == "skipped" ]]; then
+          elif [[ -z "$FI_STATUS" ]]; then
             echo "| Fault Injection (MTTR) | SKIPPED |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| Fault Injection (MTTR) | **FAIL** |" >> "$GITHUB_STEP_SUMMARY"
@@ -314,7 +334,7 @@ jobs:
 
           if [[ "$DL_STATUS" == "success" ]]; then
             echo "| Data Loss Verification | PASS |" >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "$DL_STATUS" == "skipped" ]]; then
+          elif [[ -z "$DL_STATUS" ]]; then
             echo "| Data Loss Verification | SKIPPED |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| Data Loss Verification | **FAIL** |" >> "$GITHUB_STEP_SUMMARY"

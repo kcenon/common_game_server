@@ -243,9 +243,6 @@ GameResult<void> GatewayNetworkRuntime::start() {
             config_.pushBindAddress.empty() ? "127.0.0.1" : config_.pushBindAddress;
         pushCfg.port = config_.pushPort;
         pushCfg.tls = config_.pushRpcTls;
-        if (pushCfg.tls.certPath.empty() && pushCfg.tls.keyPath.empty()) {
-            pushCfg.tls.autoGenerateSelfSigned = true;
-        }
         auto server = std::make_unique<GatewayPushServer>(
             [this](const RpcCallContext&, const ServerPushBatch& batch) -> GameResult<uint64_t> {
                 return GameResult<uint64_t>::ok(deliverPushBatch(batch));

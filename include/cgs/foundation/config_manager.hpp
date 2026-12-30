@@ -61,6 +61,9 @@ public:
     /// Check if a key exists in the current configuration.
     [[nodiscard]] bool hasKey(std::string_view key) const;
 
+    /// Return all flattened dotted keys matching the given prefix.
+    [[nodiscard]] std::vector<std::string> keysWithPrefix(std::string_view prefix) const;
+
     /// Access the kcenon::common unified ecosystem configuration snapshot.
     [[nodiscard]] kcenon::common::config::unified_config unifiedConfig() const;
 

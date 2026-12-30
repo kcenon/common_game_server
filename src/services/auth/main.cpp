@@ -13,6 +13,7 @@
 #include "cgs/service/auth_types.hpp"
 #include "cgs/service/health_server.hpp"
 #include "cgs/service/service_runner.hpp"
+#include "cgs/service/token_blacklist.hpp"
 #include "cgs/service/token_store.hpp"
 #include "cgs/service/user_repository.hpp"
 
@@ -75,6 +76,22 @@ cgs::service::AuthConfig buildAuthConfig(const cgs::foundation::ConfigManager& c
     auto blacklistInterval = config.get<int>("auth.blacklist_cleanup_interval_seconds");
     if (blacklistInterval.is_ok()) {
         cfg.blacklistCleanupInterval = std::chrono::seconds(blacklistInterval.value());
+    }
+
+    if (auto activeKid = config.get<std::string>("auth.active_key_id"); activeKid.is_ok()) {
+        cfg.activeKeyId = std::move(activeKid).value();
+    }
+
+    constexpr std::string_view kVerifyKeyPrefix = "auth.verification_keys.";
+    for (const auto& fullKey : config.keysWithPrefix(kVerifyKeyPrefix)) {
+        const auto kid = std::string_view(fullKey).substr(kVerifyKeyPrefix.size());
+        if (kid.empty()) {
+            continue;
+        }
+        if (auto keyVal = config.get<std::string>(fullKey);
+            keyVal.is_ok() && !keyVal.value().empty()) {
+            cfg.verificationKeys.emplace(std::string(kid), std::move(keyVal).value());
+        }
     }
 
     return cfg;
@@ -144,6 +161,10 @@ cgs::service::ServiceRpcServerConfig buildAuthRpcConfig(
     if (verifyPeer.is_ok()) {
         rpc.tls.verifyPeer = verifyPeer.value();
     }
+    auto autoGen = config.get<bool>("auth.rpc.tls.auto_generate_self_signed");
+    if (autoGen.is_ok()) {
+        rpc.tls.autoGenerateSelfSigned = autoGen.value();
+    }
     return rpc;
 }
 
@@ -210,6 +231,7 @@ int main(int argc, char* argv[]) {
     std::shared_ptr<cgs::foundation::GameDatabase> authDb;
     std::shared_ptr<cgs::service::IUserRepository> userRepo;
     std::shared_ptr<cgs::service::ITokenStore> tokenStore;
+    std::shared_ptr<cgs::service::ITokenBlacklist> tokenBlacklist;
 
     if (auto dbCfg = buildAuthDatabaseConfig(config); dbCfg.has_value()) {
         authDb = std::make_shared<cgs::foundation::GameDatabase>();
@@ -240,19 +262,33 @@ int main(int argc, char* argv[]) {
             return EXIT_FAILURE;
         }
 
+        auto dbBlacklist = std::make_shared<cgs::service::DatabaseTokenBlacklist>(authDb);
+        auto blSchemaRes = dbBlacklist->initializeSchema();
+        if (blSchemaRes.is_err()) {
+            std::cerr << "Failed to initialize auth blacklist schema: "
+                      << blSchemaRes.error().message << "\n";
+            authDb->disconnect();
+            health.stop();
+            return EXIT_FAILURE;
+        }
+
         userRepo = std::move(dbUsers);
         tokenStore = std::move(dbTokens);
+        tokenBlacklist = std::move(dbBlacklist);
     } else {
         userRepo = std::make_shared<cgs::service::InMemoryUserRepository>();
         tokenStore = std::make_shared<cgs::service::InMemoryTokenStore>();
     }
 
-    auto authServer = std::make_shared<cgs::service::AuthServer>(authConfig, userRepo, tokenStore);
+    auto authServer = std::make_shared<cgs::service::AuthServer>(
+        authConfig, userRepo, tokenStore, tokenBlacklist);
+    authServer->startCleanupScheduler();
     cgs::service::AuthGrpcServer grpcServer(authServer, buildAuthRpcConfig(config));
 
     auto rpcStart = grpcServer.start();
     if (rpcStart.is_err()) {
         std::cerr << "Failed to start auth gRPC server: " << rpcStart.error().message << "\n";
+        authServer->stopCleanupScheduler();
         if (authDb) {
             authDb->disconnect();
         }
@@ -268,6 +304,7 @@ int main(int argc, char* argv[]) {
         if (httpStart.is_err()) {
             std::cerr << "Failed to start auth HTTP adapter: " << httpStart.error().message << "\n";
             grpcServer.stop();
+            authServer->stopCleanupScheduler();
             if (authDb) {
                 authDb->disconnect();
             }
@@ -282,6 +319,9 @@ int main(int argc, char* argv[]) {
         (void)bootstrap.registerShutdownHook(
             "auth_db_disconnect", [&](std::chrono::milliseconds) { authDb->disconnect(); });
     }
+    (void)bootstrap.registerShutdownHook("auth_cleanup_stop", [&](std::chrono::milliseconds) {
+        authServer->stopCleanupScheduler();
+    });
     if (httpAdapter) {
         (void)bootstrap.registerShutdownHook(
             "auth_http_stop", [&](std::chrono::milliseconds) { httpAdapter->stop(); });
@@ -296,8 +336,18 @@ int main(int argc, char* argv[]) {
     auto onAuthConfigChange = [&metrics](std::string_view /*key*/) {
         metrics.incrementCounter("cgs_config_reloads_total", 1);
     };
+    auto onKeyConfigChange = [&metrics, &config, authServer](std::string_view /*key*/) {
+        authServer->rotateKeys(buildAuthConfig(config));
+        metrics.incrementCounter("cgs_config_reloads_total", 1);
+    };
     config.watch("auth.rate_limit_max_attempts", onAuthConfigChange);
     config.watch("auth.rate_limit_window_seconds", onAuthConfigChange);
+    config.watch("auth.active_key_id", onKeyConfigChange);
+    config.watch("auth.signing_key", onKeyConfigChange);
+    config.watch("auth.jwt_algorithm", onKeyConfigChange);
+    config.watch("auth.rsa_private_key_pem", onKeyConfigChange);
+    config.watch("auth.rsa_public_key_pem", onKeyConfigChange);
+    config.watch("auth.verification_keys.*", onKeyConfigChange);
     (void)cgs::service::enableLiveConfigWatch(config, bootstrap);
 
     health.setReady(true);

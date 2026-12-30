@@ -79,6 +79,23 @@ jobs:
           find include/cgs src -name '*.hpp' -o -name '*.cpp' \
             | xargs clang-format --dry-run --Werror
 
+      - name: Validate K8s prod overlay (kustomize)
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          command -v kubectl >/dev/null 2>&1
+          rendered=$(kubectl kustomize deploy/k8s/overlays/prod)
+          printf '%s\n' "$rendered" | grep -q 'kind: Deployment'
+          verify_count=$(printf '%s\n' "$rendered" | grep -c 'verify_peer: true')
+          autogen_count=$(printf '%s\n' "$rendered" | grep -c 'auto_generate_self_signed: false')
+          if [ "$verify_count" -lt 5 ] || [ "$autogen_count" -lt 5 ]; then
+            echo "Expected >=5 strict mTLS stanzas (verify_peer=$verify_count, auto_gen=$autogen_count)" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$rendered" | grep -Eq 'change-me-in-production|cgs_dev|kind: Secret'; then
+            echo "Forbidden placeholder secret or Secret manifest found in prod overlay" >&2
+            exit 1
+          fi
+
   build-and-test:
     needs: [changes, lint]
     name: Build & Test (${{ matrix.os }}, ${{ matrix.build_type }})

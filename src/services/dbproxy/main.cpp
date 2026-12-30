@@ -126,6 +126,10 @@ cgs::service::ServiceRpcServerConfig buildDBProxyRpcConfig(
     if (verifyPeer.is_ok()) {
         rpc.tls.verifyPeer = verifyPeer.value();
     }
+    auto autoGen = config.get<bool>("dbproxy.rpc.tls.auto_generate_self_signed");
+    if (autoGen.is_ok()) {
+        rpc.tls.autoGenerateSelfSigned = autoGen.value();
+    }
     return rpc;
 }
 

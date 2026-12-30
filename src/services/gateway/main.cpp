@@ -112,6 +112,14 @@ cgs::service::RpcTlsConfig buildRpcClientTls(const cgs::foundation::ConfigManage
     if (serverName.is_ok() && !serverName.value().empty()) {
         tls.serverName = std::move(serverName).value();
     }
+    auto verifyPeer = config.get<bool>("gateway.rpc.tls.verify_peer");
+    if (verifyPeer.is_ok()) {
+        tls.verifyPeer = verifyPeer.value();
+    }
+    auto autoGen = config.get<bool>("gateway.rpc.tls.auto_generate_self_signed");
+    if (autoGen.is_ok()) {
+        tls.autoGenerateSelfSigned = autoGen.value();
+    }
     return tls;
 }
 
@@ -211,6 +219,22 @@ cgs::service::GatewayNetworkConfig buildNetworkConfig(const cgs::foundation::Con
             net.pushBindAddress = std::move(bindAddr).value();
         }
         net.pushRpcTls = buildRpcClientTls(config);
+        if (auto pCa = config.get<std::string>("gateway.push_rpc.tls.ca_path"); pCa.is_ok()) {
+            net.pushRpcTls.caPath = std::move(pCa).value();
+        }
+        if (auto pCert = config.get<std::string>("gateway.push_rpc.tls.cert_path"); pCert.is_ok()) {
+            net.pushRpcTls.certPath = std::move(pCert).value();
+        }
+        if (auto pKey = config.get<std::string>("gateway.push_rpc.tls.key_path"); pKey.is_ok()) {
+            net.pushRpcTls.keyPath = std::move(pKey).value();
+        }
+        if (auto pVerify = config.get<bool>("gateway.push_rpc.tls.verify_peer"); pVerify.is_ok()) {
+            net.pushRpcTls.verifyPeer = pVerify.value();
+        }
+        if (auto pAutoGen = config.get<bool>("gateway.push_rpc.tls.auto_generate_self_signed");
+            pAutoGen.is_ok()) {
+            net.pushRpcTls.autoGenerateSelfSigned = pAutoGen.value();
+        }
     }
 
     return net;

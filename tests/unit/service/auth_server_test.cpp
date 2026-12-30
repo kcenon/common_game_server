@@ -1,16 +1,23 @@
 #include "cgs/service/auth_server.hpp"
 
 #include "cgs/foundation/error_code.hpp"
+#include "cgs/foundation/game_database.hpp"
 #include "cgs/service/auth_types.hpp"
 #include "cgs/service/input_validator.hpp"
 #include "cgs/service/rate_limiter.hpp"
+#include "cgs/service/token_blacklist.hpp"
+#include "cgs/service/token_provider.hpp"
 #include "cgs/service/token_store.hpp"
 #include "cgs/service/user_repository.hpp"
 
 #include <chrono>
+#include <future>
 #include <memory>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -917,4 +924,200 @@ TEST(InputValidatorTest, UsernameReserved) {
     EXPECT_FALSE(InputValidator::validateUsername("system"));
     EXPECT_FALSE(InputValidator::validateUsername("ADMIN"));  // case-insensitive
     EXPECT_FALSE(InputValidator::validateUsername("Root"));
+}
+
+// =============================================================================
+// TokenProvider kid key-ring rotation & DatabaseTokenBlacklist tests (Issue #170)
+// =============================================================================
+
+namespace {
+
+std::pair<std::string, std::string> makeRsaKeypairPem() {
+    EVP_PKEY* pkey = ::EVP_RSA_gen(2048);
+    EXPECT_NE(pkey, nullptr);
+
+    auto writePem = [](EVP_PKEY* key, bool isPrivate) -> std::string {
+        BIO* bio = ::BIO_new(::BIO_s_mem());
+        if (isPrivate) {
+            ::PEM_write_bio_PrivateKey(bio, key, nullptr, nullptr, 0, nullptr, nullptr);
+        } else {
+            ::PEM_write_bio_PUBKEY(bio, key);
+        }
+        char* data = nullptr;
+        const auto len = ::BIO_get_mem_data(bio, &data);
+        std::string pem(data, static_cast<std::size_t>(len));
+        ::BIO_free(bio);
+        return pem;
+    };
+
+    auto priv = writePem(pkey, true);
+    auto pub = writePem(pkey, false);
+    ::EVP_PKEY_free(pkey);
+    return {priv, pub};
+}
+
+std::string decodeJwtHeaderJson(std::string_view jwt) {
+    const auto dot = jwt.find('.');
+    if (dot == std::string_view::npos) {
+        return {};
+    }
+    std::string b64(jwt.substr(0, dot));
+    for (char& c : b64) {
+        if (c == '-') {
+            c = '+';
+        } else if (c == '_') {
+            c = '/';
+        }
+    }
+    while (b64.size() % 4 != 0) {
+        b64.push_back('=');
+    }
+    std::string out(b64.size(), '\0');
+    const int decodedLen = ::EVP_DecodeBlock(reinterpret_cast<unsigned char*>(out.data()),
+                                             reinterpret_cast<const unsigned char*>(b64.data()),
+                                             static_cast<int>(b64.size()));
+    if (decodedLen <= 0) {
+        return {};
+    }
+    std::size_t pad = 0;
+    if (!b64.empty() && b64.back() == '=') {
+        ++pad;
+        if (b64.size() >= 2 && b64[b64.size() - 2] == '=') {
+            ++pad;
+        }
+    }
+    out.resize(static_cast<std::size_t>(decodedLen) - pad);
+    return out;
+}
+
+}  // namespace
+
+TEST(TokenProviderKidRotationTest, Hs256OverlapAndRetirement) {
+    const std::string secretV1 = "hs256-rotation-secret-v1-at-least-32-bytes!";
+    const std::string secretV2 = "hs256-rotation-secret-v2-at-least-32-bytes!";
+
+    AuthConfig cfg;
+    cfg.jwtAlgorithm = JwtAlgorithm::HS256;
+    cfg.signingKey = secretV1;
+    cfg.activeKeyId = "kid-v1";
+    TokenProvider provider(cfg);
+    EXPECT_EQ(provider.activeKeyId(), "kid-v1");
+
+    TokenClaims claims;
+    claims.subject = "42";
+    claims.username = "alice";
+    claims.roles = {"player"};
+
+    const std::string tokenV1 = provider.generateAccessToken(claims, std::chrono::seconds{300});
+    const std::string headerV1 = decodeJwtHeaderJson(tokenV1);
+    EXPECT_NE(headerV1.find("\"kid\":\"kid-v1\""), std::string::npos);
+    ASSERT_TRUE(provider.validateAccessToken(tokenV1).is_ok());
+
+    // Overlap phase: rotate signing key to kid-v2 while keeping kid-v1 in verificationKeys.
+    AuthConfig overlapCfg;
+    overlapCfg.jwtAlgorithm = JwtAlgorithm::HS256;
+    overlapCfg.signingKey = secretV2;
+    overlapCfg.activeKeyId = "kid-v2";
+    overlapCfg.verificationKeys = {{"kid-v1", secretV1}, {"kid-v2", secretV2}};
+    provider.updateKeyRing(overlapCfg);
+    EXPECT_EQ(provider.activeKeyId(), "kid-v2");
+
+    const std::string tokenV2 = provider.generateAccessToken(claims, std::chrono::seconds{300});
+    const std::string headerV2 = decodeJwtHeaderJson(tokenV2);
+    EXPECT_NE(headerV2.find("\"kid\":\"kid-v2\""), std::string::npos);
+
+    // Verify both tokens concurrently across threads during rotation.
+    std::vector<std::future<void>> workers;
+    for (int i = 0; i < 4; ++i) {
+        workers.push_back(std::async(std::launch::async, [&]() {
+            for (int j = 0; j < 20; ++j) {
+                EXPECT_TRUE(provider.validateAccessToken(tokenV1).is_ok());
+                EXPECT_TRUE(provider.validateAccessToken(tokenV2).is_ok());
+            }
+        }));
+    }
+    for (auto& w : workers) {
+        w.get();
+    }
+
+    // Retire kid-v1: tokenV1 must now fail while tokenV2 remains valid.
+    AuthConfig retiredCfg;
+    retiredCfg.jwtAlgorithm = JwtAlgorithm::HS256;
+    retiredCfg.signingKey = secretV2;
+    retiredCfg.activeKeyId = "kid-v2";
+    retiredCfg.verificationKeys = {{"kid-v2", secretV2}};
+    provider.updateKeyRing(retiredCfg);
+
+    auto retiredV1 = provider.validateAccessToken(tokenV1);
+    ASSERT_TRUE(retiredV1.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(retiredV1.error()), ErrorCode::InvalidToken);
+    EXPECT_TRUE(provider.validateAccessToken(tokenV2).is_ok());
+}
+
+TEST(TokenProviderKidRotationTest, Rs256OverlapAndRetirement) {
+    const auto [priv1, pub1] = makeRsaKeypairPem();
+    const auto [priv2, pub2] = makeRsaKeypairPem();
+
+    AuthConfig cfg1;
+    cfg1.jwtAlgorithm = JwtAlgorithm::RS256;
+    cfg1.rsaPrivateKeyPem = priv1;
+    cfg1.rsaPublicKeyPem = pub1;
+    cfg1.activeKeyId = "rsa-v1";
+    TokenProvider provider(cfg1);
+
+    TokenClaims claims;
+    claims.subject = "77";
+    claims.username = "bob";
+    claims.roles = {"player"};
+    const std::string tok1 = provider.generateAccessToken(claims, std::chrono::seconds{300});
+    EXPECT_NE(decodeJwtHeaderJson(tok1).find("\"kid\":\"rsa-v1\""), std::string::npos);
+    ASSERT_TRUE(provider.validateAccessToken(tok1).is_ok());
+
+    AuthConfig overlap;
+    overlap.jwtAlgorithm = JwtAlgorithm::RS256;
+    overlap.rsaPrivateKeyPem = priv2;
+    overlap.rsaPublicKeyPem = pub2;
+    overlap.activeKeyId = "rsa-v2";
+    overlap.verificationKeys = {{"rsa-v1", pub1}, {"rsa-v2", pub2}};
+    provider.updateKeyRing(overlap);
+
+    const std::string tok2 = provider.generateAccessToken(claims, std::chrono::seconds{300});
+    EXPECT_NE(decodeJwtHeaderJson(tok2).find("\"kid\":\"rsa-v2\""), std::string::npos);
+    EXPECT_TRUE(provider.validateAccessToken(tok1).is_ok());
+    EXPECT_TRUE(provider.validateAccessToken(tok2).is_ok());
+
+    AuthConfig retired = overlap;
+    retired.verificationKeys.erase("rsa-v1");
+    provider.updateKeyRing(retired);
+    EXPECT_TRUE(provider.validateAccessToken(tok1).is_err());
+    EXPECT_TRUE(provider.validateAccessToken(tok2).is_ok());
+}
+
+TEST(DatabaseTokenBlacklistTest, RevokePositiveCacheAndCleanup) {
+    auto db = std::make_shared<cgs::foundation::GameDatabase>();
+    cgs::foundation::DatabaseConfig dbCfg;
+    dbCfg.connectionString = ":memory:";
+    dbCfg.dbType = cgs::foundation::DatabaseType::SQLite;
+    dbCfg.minConnections = 1;
+    dbCfg.maxConnections = 2;
+    ASSERT_TRUE(db->connect(dbCfg).is_ok());
+
+    DatabaseTokenBlacklist blacklist(db, std::chrono::seconds{2}, 64);
+    ASSERT_TRUE(blacklist.initializeSchema().is_ok());
+
+    const auto now = std::chrono::system_clock::now();
+    blacklist.revoke("jti-active", now + std::chrono::seconds{300});
+    blacklist.revoke("jti-expired", now - std::chrono::seconds{5});
+
+    EXPECT_TRUE(blacklist.isRevoked("jti-active"));
+    EXPECT_TRUE(blacklist.isRevoked("jti-active"));  // Cache hit
+    EXPECT_FALSE(blacklist.isRevoked("jti-expired"));
+    EXPECT_FALSE(blacklist.isRevoked("jti-unknown"));
+    EXPECT_EQ(blacklist.size(), 1u);
+
+    EXPECT_EQ(blacklist.cleanup(), 1u);
+    EXPECT_EQ(blacklist.size(), 1u);
+    EXPECT_TRUE(blacklist.isRevoked("jti-active"));
+
+    db->disconnect();
 }

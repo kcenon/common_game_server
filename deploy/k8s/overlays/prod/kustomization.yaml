@@ -1,0 +1,30 @@
+# Production Kustomize overlay enforcing strict mutual TLS (mTLS) across all
+# five CGS microservices and stripping development placeholder secrets.
+#
+# Prerequisites in target cluster namespace `cgs-system`:
+#   1. Secret `cgs-secrets` provisioned externally (SealedSecrets / ExternalSecrets)
+#      containing keys: `jwt-signing-key`, `db-password`, `db-connection-string`.
+#   2. Secret `cgs-cluster-ca` containing `ca.crt`.
+#   3. Per-service TLS Secrets (e.g. via cert-manager Certificate resources):
+#      `cgs-auth-tls`, `cgs-gateway-tls`, `cgs-game-tls`, `cgs-lobby-tls`,
+#      `cgs-dbproxy-tls`, each containing `tls.crt` and `tls.key`.
+#
+# Render / verify:
+#   kubectl kustomize deploy/k8s/overlays/prod
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: cgs-system
+
+resources:
+  - ../../base
+
+patches:
+  - path: delete-dev-secrets.yaml
+  - path: configmap-prod.yaml
+  - path: patches/auth-mtls.yaml
+  - path: patches/gateway-mtls.yaml
+  - path: patches/gateway-service-mtls.yaml
+  - path: patches/game-mtls.yaml
+  - path: patches/lobby-mtls.yaml
+  - path: patches/dbproxy-mtls.yaml

@@ -8,6 +8,7 @@
 #include "cgs/foundation/game_database.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/auth_types.hpp"
+#include "cgs/service/token_blacklist.hpp"
 #include "cgs/service/token_store.hpp"
 #include "cgs/service/user_repository.hpp"
 
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -366,4 +368,85 @@ TEST_F(DatabaseAuthPersistenceTest, UsersAndTokensSurviveServerRestart) {
 
         db->disconnect();
     }
+}
+
+TEST_F(DatabaseAuthPersistenceTest, MultiInstanceBlacklistRevocationShared) {
+    auto dbA = std::make_shared<cgs::foundation::GameDatabase>();
+    auto dbB = std::make_shared<cgs::foundation::GameDatabase>();
+    ASSERT_TRUE(dbA->connect(makeDbConfig()).is_ok());
+    ASSERT_TRUE(dbB->connect(makeDbConfig()).is_ok());
+    (void)dbA->execute("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+    (void)dbB->execute("PRAGMA busy_timeout=5000;");
+
+    auto usersA = std::make_shared<DatabaseUserRepository>(dbA);
+    auto tokensA = std::make_shared<DatabaseTokenStore>(dbA);
+    auto blA = std::make_shared<DatabaseTokenBlacklist>(dbA, std::chrono::seconds{2});
+    ASSERT_TRUE(usersA->initializeSchema().is_ok());
+    ASSERT_TRUE(tokensA->initializeSchema().is_ok());
+    ASSERT_TRUE(blA->initializeSchema().is_ok());
+
+    auto usersB = std::make_shared<DatabaseUserRepository>(dbB);
+    auto tokensB = std::make_shared<DatabaseTokenStore>(dbB);
+    auto blB = std::make_shared<DatabaseTokenBlacklist>(dbB, std::chrono::seconds{2});
+
+    AuthServer authA(makeAuthConfig(), usersA, tokensA, blA);
+    AuthServer authB(makeAuthConfig(), usersB, tokensB, blB);
+
+    ASSERT_TRUE(authA.registerUser({"shareduser", "shared@cgs.dev", "SharedPass1!"}).is_ok());
+    auto loginRes = authA.login("shareduser", "SharedPass1!", "127.0.0.1");
+    ASSERT_TRUE(loginRes.is_ok());
+    const std::string accessToken = loginRes.value().accessToken;
+
+    // Pod B validates the token before revocation (ensuring no stale negative cache).
+    ASSERT_TRUE(authB.validateToken(accessToken).is_ok());
+
+    // Pod A revokes the access token into the shared database blacklist.
+    ASSERT_TRUE(authA.revokeAccessToken(accessToken).is_ok());
+
+    // Pod B must immediately observe revocation across shared DB state.
+    auto checkB = authB.validateToken(accessToken);
+    ASSERT_TRUE(checkB.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(checkB.error()), ErrorCode::TokenRevoked);
+
+    dbB->disconnect();
+    dbA->disconnect();
+}
+
+TEST_F(DatabaseAuthPersistenceTest, CleanupSchedulerPurgesExpiredRows) {
+    auto db = std::make_shared<cgs::foundation::GameDatabase>();
+    ASSERT_TRUE(db->connect(makeDbConfig()).is_ok());
+
+    auto userRepo = std::make_shared<DatabaseUserRepository>(db);
+    auto tokenStore = std::make_shared<DatabaseTokenStore>(db);
+    auto blacklist = std::make_shared<DatabaseTokenBlacklist>(db, std::chrono::seconds{1});
+    ASSERT_TRUE(userRepo->initializeSchema().is_ok());
+    ASSERT_TRUE(tokenStore->initializeSchema().is_ok());
+    ASSERT_TRUE(blacklist->initializeSchema().is_ok());
+
+    const auto now = std::chrono::system_clock::now();
+    tokenStore->store({"expired-refresh-token", 101, now - std::chrono::seconds{5}, false});
+    tokenStore->store({"active-refresh-token", 101, now + std::chrono::seconds{300}, false});
+
+    blacklist->revoke("expired-jti", now - std::chrono::seconds{5});
+    blacklist->revoke("active-jti", now + std::chrono::seconds{300});
+
+    AuthServer auth(makeAuthConfig(), userRepo, tokenStore, blacklist);
+    auth.startCleanupScheduler(std::chrono::milliseconds{25});
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (blacklist->size() == 1u && !tokenStore->find("expired-refresh-token").has_value()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+
+    auth.stopCleanupScheduler();
+
+    EXPECT_FALSE(tokenStore->find("expired-refresh-token").has_value());
+    EXPECT_TRUE(tokenStore->find("active-refresh-token").has_value());
+    EXPECT_EQ(blacklist->size(), 1u);
+    EXPECT_TRUE(blacklist->isRevoked("active-jti"));
+
+    db->disconnect();
 }

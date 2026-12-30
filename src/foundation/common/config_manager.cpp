@@ -136,6 +136,17 @@ bool ConfigManager::hasKey(std::string_view key) const {
     return entries_.count(std::string(key)) > 0;
 }
 
+std::vector<std::string> ConfigManager::keysWithPrefix(std::string_view prefix) const {
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> matches;
+    for (const auto& [k, _] : entries_) {
+        if (k.starts_with(prefix)) {
+            matches.push_back(k);
+        }
+    }
+    return matches;
+}
+
 kcenon::common::config::unified_config ConfigManager::unifiedConfig() const {
     std::lock_guard lock(mutex_);
     return unifiedConfig_;
@@ -200,6 +211,14 @@ void ConfigManager::notifyWatchers(std::string_view key) {
         auto it = watchers_.find(std::string(key));
         if (it != watchers_.end()) {
             callbacks = it->second;
+        }
+        for (const auto& [pattern, cbs] : watchers_) {
+            if (pattern.size() > 1 && pattern.back() == '*') {
+                std::string_view prefix(pattern.data(), pattern.size() - 1);
+                if (key.starts_with(prefix)) {
+                    callbacks.insert(callbacks.end(), cbs.begin(), cbs.end());
+                }
+            }
         }
     }
     for (auto& cb : callbacks) {

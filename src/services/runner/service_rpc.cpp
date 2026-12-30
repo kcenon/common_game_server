@@ -798,7 +798,12 @@ GameResult<void> ServiceRpcServer::start() {
     pol.cert_chain_path = impl_->activeCertPath;
     pol.private_key_path = impl_->activeKeyPath;
     // Only set ca_bundle_path on servers when mTLS is explicitly enabled.
-    if (impl_->config.tls.verifyPeer && !impl_->config.tls.caPath.empty()) {
+    if (impl_->config.tls.verifyPeer) {
+        if (impl_->config.tls.caPath.empty()) {
+            return GameResult<void>::err(
+                makeError(ErrorCode::TlsCertificateInvalid,
+                          "gRPC server mutual TLS requires tls.caPath when verifyPeer is true"));
+        }
         pol.ca_bundle_path = impl_->config.tls.caPath;
     }
     cfg.security = kcenon::network::transport_security::tls_strict(pol);
@@ -968,7 +973,15 @@ struct ServiceRpcClient::Impl {
                               : kcenon::network::grpc::grpc_compression::identity;
 
         kcenon::network::tls_policy_config pol{};
-        pol.server_name = config.tls.serverName.empty() ? "localhost" : config.tls.serverName;
+        if (!config.tls.serverName.empty()) {
+            pol.server_name = config.tls.serverName;
+        } else if (!config.endpoints.empty() && !config.endpoints.front().host.empty() &&
+                   config.endpoints.front().host != "127.0.0.1" &&
+                   config.endpoints.front().host != "::1") {
+            pol.server_name = config.endpoints.front().host;
+        } else {
+            pol.server_name = "localhost";
+        }
         if (!config.tls.certPath.empty() && !config.tls.keyPath.empty()) {
             pol.cert_chain_path = config.tls.certPath;
             pol.private_key_path = config.tls.keyPath;

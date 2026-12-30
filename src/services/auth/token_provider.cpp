@@ -22,6 +22,8 @@
 #include "rsa_utils.hpp"
 
 #include <charconv>
+#include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 
@@ -98,12 +100,19 @@ std::vector<std::string> split(std::string_view s, char delim, std::size_t maxPa
 
 /// Extract a JSON string value by key (simple parser for flat objects).
 std::string extractJsonString(std::string_view json, std::string_view key) {
-    std::string needle = "\"" + std::string(key) + "\":\"";
+    std::string needle = "\"" + std::string(key) + "\":";
     auto pos = json.find(needle);
     if (pos == std::string_view::npos) {
         return {};
     }
     pos += needle.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] != '"') {
+        return {};
+    }
+    ++pos;
     auto end = json.find('"', pos);
     if (end == std::string_view::npos) {
         return {};
@@ -168,19 +177,56 @@ std::vector<std::string> extractJsonStringArray(std::string_view json, std::stri
 // TokenProvider
 // ---------------------------------------------------------------------------
 
-TokenProvider::TokenProvider(const AuthConfig& config)
-    : signingKey_(config.signingKey),
-      rsaPrivateKeyPem_(config.rsaPrivateKeyPem),
-      rsaPublicKeyPem_(config.rsaPublicKeyPem),
-      algorithm_(config.jwtAlgorithm) {}
+TokenProvider::TokenProvider(const AuthConfig& config) {
+    updateKeyRing(config);
+}
+
+void TokenProvider::updateKeyRing(const AuthConfig& config) {
+    std::unique_lock lock(keyMutex_);
+    signingKey_ = config.signingKey;
+    rsaPrivateKeyPem_ = config.rsaPrivateKeyPem;
+    rsaPublicKeyPem_ = config.rsaPublicKeyPem;
+    algorithm_ = config.jwtAlgorithm;
+    activeKeyId_ = config.activeKeyId;
+    verificationKeys_ = config.verificationKeys;
+
+    if (!activeKeyId_.empty() && verificationKeys_.find(activeKeyId_) == verificationKeys_.end()) {
+        const std::string& activeVerifyKey =
+            (algorithm_ == JwtAlgorithm::RS256) ? rsaPublicKeyPem_ : signingKey_;
+        if (!activeVerifyKey.empty()) {
+            verificationKeys_.emplace(activeKeyId_, activeVerifyKey);
+        }
+    }
+}
+
+std::string TokenProvider::activeKeyId() const {
+    std::shared_lock lock(keyMutex_);
+    return activeKeyId_;
+}
 
 std::string TokenProvider::generateAccessToken(const TokenClaims& claims,
                                                std::chrono::seconds expiry) const {
-    // Select header based on algorithm.
-    const bool useRs256 = (algorithm_ == JwtAlgorithm::RS256);
-    const std::string header =
-        useRs256 ? R"({"alg":"RS256","typ":"JWT"})" : R"({"alg":"HS256","typ":"JWT"})";
-    auto encodedHeader = detail::base64urlEncode(header);
+    JwtAlgorithm alg = JwtAlgorithm::HS256;
+    std::string signingKey;
+    std::string rsaPrivateKeyPem;
+    std::string activeKid;
+    {
+        std::shared_lock lock(keyMutex_);
+        alg = algorithm_;
+        signingKey = signingKey_;
+        rsaPrivateKeyPem = rsaPrivateKeyPem_;
+        activeKid = activeKeyId_;
+    }
+
+    // Select header based on algorithm and optional key ID.
+    const bool useRs256 = (alg == JwtAlgorithm::RS256);
+    std::ostringstream header;
+    header << "{\"alg\":" << (useRs256 ? "\"RS256\"" : "\"HS256\"") << ",\"typ\":\"JWT\"";
+    if (!activeKid.empty()) {
+        header << ",\"kid\":" << jsonEscape(activeKid);
+    }
+    header << "}";
+    auto encodedHeader = detail::base64urlEncode(header.str());
 
     // Compute timestamps.
     auto now = std::chrono::system_clock::now();
@@ -208,13 +254,13 @@ std::string TokenProvider::generateAccessToken(const TokenClaims& claims,
     std::string signingInput = encodedHeader + "." + encodedPayload;
 
     if (useRs256) {
-        auto sig = detail::rsaSha256Sign(rsaPrivateKeyPem_, signingInput);
+        auto sig = detail::rsaSha256Sign(rsaPrivateKeyPem, signingInput);
         auto encodedSignature = detail::base64urlEncode(sig.data(), sig.size());
         return signingInput + "." + encodedSignature;
     }
 
     // HS256 (default).
-    auto mac = detail::hmacSha256(signingKey_, signingInput);
+    auto mac = detail::hmacSha256(signingKey, signingInput);
     auto encodedSignature = detail::base64urlEncode(mac.data(), mac.size());
     return signingInput + "." + encodedSignature;
 }
@@ -228,35 +274,59 @@ cgs::foundation::GameResult<TokenClaims> TokenProvider::validateAccessToken(
             makeError(ErrorCode::InvalidToken, "malformed JWT: expected 3 parts"));
     }
 
-    // Decode header to determine algorithm.
+    // Decode header to determine algorithm and optional key ID.
     auto headerJson = detail::base64urlDecodeString(parts[0]);
     auto alg = extractJsonString(headerJson, "alg");
+    auto kid = extractJsonString(headerJson, "kid");
 
-    // Verify signature based on claimed algorithm.
+    // Verify signature based on claimed algorithm (and kid when present).
     std::string signingInput = parts[0] + "." + parts[1];
 
-    if (alg == "RS256") {
-        // RS256 verification requires public key.
-        if (rsaPublicKeyPem_.empty()) {
-            return cgs::foundation::GameResult<TokenClaims>::err(makeError(
-                ErrorCode::InvalidToken, "RS256 token received but no public key configured"));
-        }
-        auto sigBytes = detail::base64urlDecode(parts[2]);
-        if (!detail::rsaSha256Verify(rsaPublicKeyPem_, signingInput, sigBytes)) {
+    {
+        std::shared_lock lock(keyMutex_);
+        if (alg == "RS256") {
+            std::string publicKeyPem = rsaPublicKeyPem_;
+            if (!kid.empty()) {
+                auto it = verificationKeys_.find(kid);
+                if (it == verificationKeys_.end() || it->second.empty()) {
+                    return cgs::foundation::GameResult<TokenClaims>::err(
+                        makeError(ErrorCode::InvalidToken, "unknown or retired RS256 key id"));
+                }
+                publicKeyPem = it->second;
+            }
+            if (publicKeyPem.empty()) {
+                return cgs::foundation::GameResult<TokenClaims>::err(makeError(
+                    ErrorCode::InvalidToken, "RS256 token received but no public key configured"));
+            }
+            auto sigBytes = detail::base64urlDecode(parts[2]);
+            if (!detail::rsaSha256Verify(publicKeyPem, signingInput, sigBytes)) {
+                return cgs::foundation::GameResult<TokenClaims>::err(
+                    makeError(ErrorCode::InvalidToken, "invalid RS256 signature"));
+            }
+        } else if (alg == "HS256") {
+            std::string verifySecret = signingKey_;
+            if (!kid.empty()) {
+                auto it = verificationKeys_.find(kid);
+                if (it == verificationKeys_.end() || it->second.empty()) {
+                    return cgs::foundation::GameResult<TokenClaims>::err(
+                        makeError(ErrorCode::InvalidToken, "unknown or retired HS256 key id"));
+                }
+                if (it->second.rfind("-----BEGIN ", 0) == 0) {
+                    return cgs::foundation::GameResult<TokenClaims>::err(
+                        makeError(ErrorCode::InvalidToken, "HS256 cannot use PEM key"));
+                }
+                verifySecret = it->second;
+            }
+            auto expectedMac = detail::hmacSha256(verifySecret, signingInput);
+            auto expectedSig = detail::base64urlEncode(expectedMac.data(), expectedMac.size());
+            if (!detail::constantTimeEqual(expectedSig, parts[2])) {
+                return cgs::foundation::GameResult<TokenClaims>::err(
+                    makeError(ErrorCode::InvalidToken, "invalid HS256 signature"));
+            }
+        } else {
             return cgs::foundation::GameResult<TokenClaims>::err(
-                makeError(ErrorCode::InvalidToken, "invalid RS256 signature"));
+                makeError(ErrorCode::InvalidToken, "unsupported JWT algorithm: " + alg));
         }
-    } else if (alg == "HS256") {
-        // HS256 verification.
-        auto expectedMac = detail::hmacSha256(signingKey_, signingInput);
-        auto expectedSig = detail::base64urlEncode(expectedMac.data(), expectedMac.size());
-        if (!detail::constantTimeEqual(expectedSig, parts[2])) {
-            return cgs::foundation::GameResult<TokenClaims>::err(
-                makeError(ErrorCode::InvalidToken, "invalid HS256 signature"));
-        }
-    } else {
-        return cgs::foundation::GameResult<TokenClaims>::err(
-            makeError(ErrorCode::InvalidToken, "unsupported JWT algorithm: " + alg));
     }
 
     // Decode payload.
@@ -283,7 +353,8 @@ cgs::foundation::GameResult<TokenClaims> TokenProvider::validateAccessToken(
     }
 
     // Check blacklist.
-    if (blacklist_ && !claims.jti.empty() && blacklist_->isRevoked(claims.jti)) {
+    if (auto* bl = blacklist_.load(std::memory_order_acquire);
+        bl && !claims.jti.empty() && bl->isRevoked(claims.jti)) {
         return cgs::foundation::GameResult<TokenClaims>::err(
             makeError(ErrorCode::TokenRevoked, "access token has been revoked"));
     }
@@ -291,8 +362,8 @@ cgs::foundation::GameResult<TokenClaims> TokenProvider::validateAccessToken(
     return cgs::foundation::GameResult<TokenClaims>::ok(std::move(claims));
 }
 
-void TokenProvider::setBlacklist(TokenBlacklist* blacklist) {
-    blacklist_ = blacklist;
+void TokenProvider::setBlacklist(ITokenBlacklist* blacklist) {
+    blacklist_.store(blacklist, std::memory_order_release);
 }
 
 std::string TokenProvider::generateRefreshToken() {

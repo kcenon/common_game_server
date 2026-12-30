@@ -38,6 +38,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <future>
 #include <kcenon/network/facade/http_facade.h>
@@ -48,6 +49,10 @@
 #include <kcenon/network/transport_security.h>
 #include <memory>
 #include <mutex>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <optional>
 #include <span>
 #include <string>
@@ -1369,4 +1374,373 @@ TEST(DistributedMeshIntegrationTest, AuthHttpAdapterJsonFlow) {
     EXPECT_EQ(refRes.value().status_code, 200);
 
     adapter.stop();
+}
+
+namespace {
+
+bool writePemKeyAndCert(EVP_PKEY* key,
+                        X509* cert,
+                        const std::string& keyPath,
+                        const std::string& certPath) {
+    bool ok = false;
+    if (FILE* kf = std::fopen(keyPath.c_str(), "wb")) {
+        ok = (::PEM_write_PrivateKey(kf, key, nullptr, nullptr, 0, nullptr, nullptr) == 1);
+        std::fclose(kf);
+    }
+    if (!ok) {
+        return false;
+    }
+    ok = false;
+    if (FILE* cf = std::fopen(certPath.c_str(), "wb")) {
+        ok = (::PEM_write_X509(cf, cert) == 1);
+        std::fclose(cf);
+    }
+    return ok;
+}
+
+void addX509Ext(X509* issuer, X509* subject, int nid, const char* value) {
+    X509V3_CTX ctx{};
+    X509V3_set_ctx_nodb(&ctx);
+    ::X509V3_set_ctx(&ctx, issuer, subject, nullptr, nullptr, 0);
+    if (X509_EXTENSION* ext = ::X509V3_EXT_conf_nid(nullptr, &ctx, nid, value)) {
+        ::X509_add_ext(subject, ext, -1);
+        ::X509_EXTENSION_free(ext);
+    }
+}
+
+struct StrictMtlsTestBundle {
+    std::string caCertPath;
+    std::string serverCertPath;
+    std::string serverKeyPath;
+    std::string clientCertPath;
+    std::string clientKeyPath;
+    std::string untrustedCertPath;
+    std::string untrustedKeyPath;
+
+    StrictMtlsTestBundle() = default;
+    StrictMtlsTestBundle(const StrictMtlsTestBundle&) = delete;
+    StrictMtlsTestBundle& operator=(const StrictMtlsTestBundle&) = delete;
+
+    StrictMtlsTestBundle(StrictMtlsTestBundle&& other) noexcept
+        : caCertPath(std::move(other.caCertPath)),
+          serverCertPath(std::move(other.serverCertPath)),
+          serverKeyPath(std::move(other.serverKeyPath)),
+          clientCertPath(std::move(other.clientCertPath)),
+          clientKeyPath(std::move(other.clientKeyPath)),
+          untrustedCertPath(std::move(other.untrustedCertPath)),
+          untrustedKeyPath(std::move(other.untrustedKeyPath)) {
+        other.clearPaths();
+    }
+
+    StrictMtlsTestBundle& operator=(StrictMtlsTestBundle&& other) noexcept {
+        if (this != &other) {
+            removeFiles();
+            caCertPath = std::move(other.caCertPath);
+            serverCertPath = std::move(other.serverCertPath);
+            serverKeyPath = std::move(other.serverKeyPath);
+            clientCertPath = std::move(other.clientCertPath);
+            clientKeyPath = std::move(other.clientKeyPath);
+            untrustedCertPath = std::move(other.untrustedCertPath);
+            untrustedKeyPath = std::move(other.untrustedKeyPath);
+            other.clearPaths();
+        }
+        return *this;
+    }
+
+    ~StrictMtlsTestBundle() { removeFiles(); }
+
+    void clearPaths() noexcept {
+        caCertPath.clear();
+        serverCertPath.clear();
+        serverKeyPath.clear();
+        clientCertPath.clear();
+        clientKeyPath.clear();
+        untrustedCertPath.clear();
+        untrustedKeyPath.clear();
+    }
+
+    void removeFiles() noexcept {
+        for (const auto& p : {caCertPath,
+                              serverCertPath,
+                              serverKeyPath,
+                              clientCertPath,
+                              clientKeyPath,
+                              untrustedCertPath,
+                              untrustedKeyPath}) {
+            if (!p.empty()) {
+                std::remove(p.c_str());
+            }
+        }
+        clearPaths();
+    }
+
+    static std::optional<StrictMtlsTestBundle> generate() {
+        const auto dir = std::filesystem::temp_directory_path();
+        const auto tag =
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+
+        StrictMtlsTestBundle bundle;
+        bundle.caCertPath = (dir / ("cgs_mtls_ca_" + tag + ".pem")).string();
+        bundle.serverCertPath = (dir / ("cgs_mtls_srv_cert_" + tag + ".pem")).string();
+        bundle.serverKeyPath = (dir / ("cgs_mtls_srv_key_" + tag + ".pem")).string();
+        bundle.clientCertPath = (dir / ("cgs_mtls_cli_cert_" + tag + ".pem")).string();
+        bundle.clientKeyPath = (dir / ("cgs_mtls_cli_key_" + tag + ".pem")).string();
+        bundle.untrustedCertPath = (dir / ("cgs_mtls_bad_cert_" + tag + ".pem")).string();
+        bundle.untrustedKeyPath = (dir / ("cgs_mtls_bad_key_" + tag + ".pem")).string();
+
+        auto makeCert = [](EVP_PKEY* subjectKey,
+                           EVP_PKEY* issuerKey,
+                           X509* issuerCert,
+                           const char* cn,
+                           long serial,
+                           bool isCa,
+                           const char* san,
+                           const char* eku) -> X509* {
+            X509* x = ::X509_new();
+            if (!x) {
+                return nullptr;
+            }
+            ::X509_set_version(x, 2);
+            ::ASN1_INTEGER_set(::X509_get_serialNumber(x), serial);
+            ::X509_gmtime_adj(::X509_get_notBefore(x), -60);
+            ::X509_gmtime_adj(::X509_get_notAfter(x), 3600);
+            ::X509_set_pubkey(x, subjectKey);
+
+            X509_NAME* subj = ::X509_NAME_new();
+            ::X509_NAME_add_entry_by_txt(
+                subj, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn), -1, -1, 0);
+            ::X509_set_subject_name(x, subj);
+            ::X509_set_issuer_name(x, issuerCert ? ::X509_get_subject_name(issuerCert) : subj);
+            ::X509_NAME_free(subj);
+
+            X509* ctxIssuer = issuerCert ? issuerCert : x;
+            addX509Ext(ctxIssuer,
+                       x,
+                       NID_basic_constraints,
+                       isCa ? "critical,CA:TRUE" : "critical,CA:FALSE");
+            addX509Ext(ctxIssuer,
+                       x,
+                       NID_key_usage,
+                       isCa ? "critical,keyCertSign,cRLSign"
+                            : "critical,digitalSignature,keyEncipherment");
+            addX509Ext(ctxIssuer, x, NID_subject_key_identifier, "hash");
+            if (!isCa && issuerCert) {
+                addX509Ext(ctxIssuer, x, NID_authority_key_identifier, "keyid:always,issuer");
+            }
+            if (san) {
+                addX509Ext(ctxIssuer, x, NID_subject_alt_name, san);
+            }
+            if (eku) {
+                addX509Ext(ctxIssuer, x, NID_ext_key_usage, eku);
+            }
+            if (::X509_sign(x, issuerKey, ::EVP_sha256()) == 0) {
+                ::X509_free(x);
+                return nullptr;
+            }
+            return x;
+        };
+
+        EVP_PKEY* caKey = ::EVP_RSA_gen(2048);
+        EVP_PKEY* srvKey = ::EVP_RSA_gen(2048);
+        EVP_PKEY* cliKey = ::EVP_RSA_gen(2048);
+        EVP_PKEY* badKey = ::EVP_RSA_gen(2048);
+        X509* caCert =
+            caKey ? makeCert(caKey, caKey, nullptr, "cgs-test-ca", 1, true, nullptr, nullptr)
+                  : nullptr;
+        X509* srvCert = (caCert && srvKey) ? makeCert(srvKey,
+                                                      caKey,
+                                                      caCert,
+                                                      "localhost",
+                                                      2,
+                                                      false,
+                                                      "DNS:localhost,IP:127.0.0.1",
+                                                      "serverAuth")
+                                           : nullptr;
+        X509* cliCert = (caCert && cliKey) ? makeCert(cliKey,
+                                                      caKey,
+                                                      caCert,
+                                                      "cgs-test-client",
+                                                      3,
+                                                      false,
+                                                      "DNS:cgs-test-client",
+                                                      "clientAuth")
+                                           : nullptr;
+        X509* badCert = badKey ? makeCert(badKey,
+                                          badKey,
+                                          nullptr,
+                                          "untrusted-client",
+                                          4,
+                                          false,
+                                          "DNS:untrusted-client",
+                                          "clientAuth")
+                               : nullptr;
+
+        bool wrote = caCert && srvCert && cliCert && badCert;
+        if (wrote) {
+            if (FILE* f = std::fopen(bundle.caCertPath.c_str(), "wb")) {
+                wrote = (::PEM_write_X509(f, caCert) == 1);
+                std::fclose(f);
+            } else {
+                wrote = false;
+            }
+        }
+        wrote = wrote &&
+                writePemKeyAndCert(srvKey, srvCert, bundle.serverKeyPath, bundle.serverCertPath);
+        wrote = wrote &&
+                writePemKeyAndCert(cliKey, cliCert, bundle.clientKeyPath, bundle.clientCertPath);
+        wrote = wrote && writePemKeyAndCert(
+                             badKey, badCert, bundle.untrustedKeyPath, bundle.untrustedCertPath);
+
+        if (caCert)
+            ::X509_free(caCert);
+        if (srvCert)
+            ::X509_free(srvCert);
+        if (cliCert)
+            ::X509_free(cliCert);
+        if (badCert)
+            ::X509_free(badCert);
+        if (caKey)
+            ::EVP_PKEY_free(caKey);
+        if (srvKey)
+            ::EVP_PKEY_free(srvKey);
+        if (cliKey)
+            ::EVP_PKEY_free(cliKey);
+        if (badKey)
+            ::EVP_PKEY_free(badKey);
+
+        if (!wrote) {
+            return std::nullopt;
+        }
+        return bundle;
+    }
+};
+
+}  // namespace
+
+TEST(DistributedMeshIntegrationTest, ServiceRpcStrictMtlsAndFailClosedStartup) {
+    auto bundleOpt = StrictMtlsTestBundle::generate();
+    ASSERT_TRUE(bundleOpt.has_value());
+    const auto& bundle = *bundleOpt;
+
+    // 1. Fail-closed startup when autoGenerateSelfSigned == false without cert files.
+    {
+        ServiceRpcServerConfig noCertCfg;
+        noCertCfg.serviceName = "mtls-failclosed-test";
+        noCertCfg.bindAddress = "127.0.0.1";
+        noCertCfg.port = 0;
+        noCertCfg.tls.autoGenerateSelfSigned = false;
+        ServiceRpcServer srv(std::move(noCertCfg));
+        auto res = srv.start();
+        ASSERT_TRUE(res.is_err());
+        EXPECT_EQ(errorCode(res.error()), ErrorCode::TlsCertificateInvalid);
+    }
+
+    // 2. Fail-closed startup when verifyPeer == true without caPath.
+    {
+        ServiceRpcServerConfig noCaCfg;
+        noCaCfg.serviceName = "mtls-missing-ca-test";
+        noCaCfg.bindAddress = "127.0.0.1";
+        noCaCfg.port = 0;
+        noCaCfg.tls.certPath = bundle.serverCertPath;
+        noCaCfg.tls.keyPath = bundle.serverKeyPath;
+        noCaCfg.tls.verifyPeer = true;
+        noCaCfg.tls.autoGenerateSelfSigned = false;
+        ServiceRpcServer srv(std::move(noCaCfg));
+        auto res = srv.start();
+        ASSERT_TRUE(res.is_err());
+        EXPECT_EQ(errorCode(res.error()), ErrorCode::TlsCertificateInvalid);
+    }
+
+    // 3. Strict mTLS server accepting CA-signed clients and rejecting untrusted/anonymous clients.
+    ServiceRpcServerConfig srvCfg;
+    srvCfg.serviceName = "mtls-strict-test";
+    srvCfg.bindAddress = "127.0.0.1";
+    srvCfg.port = 0;
+    srvCfg.tls.caPath = bundle.caCertPath;
+    srvCfg.tls.certPath = bundle.serverCertPath;
+    srvCfg.tls.keyPath = bundle.serverKeyPath;
+    srvCfg.tls.verifyPeer = true;
+    srvCfg.tls.autoGenerateSelfSigned = false;
+
+    ServiceRpcServer server(std::move(srvCfg));
+    server.registerUnary(
+        "/cgs.test.Echo/Ping",
+        [](const RpcCallContext&, const kcenon::container::value_container& req)
+            -> GameResult<kcenon::container::value_container> {
+            kcenon::container::value_container resp;
+            resp.set("msg", std::string("pong"));
+            (void)req;
+            return GameResult<kcenon::container::value_container>::ok(std::move(resp));
+        });
+    auto srvStartRes = server.start();
+    ASSERT_TRUE(srvStartRes.is_ok()) << srvStartRes.error().message;
+    const uint16_t port = server.boundPort();
+    ASSERT_GT(port, 0u);
+
+    // 3a. Trusted client with CA-signed cert succeeds.
+    {
+        ServiceRpcClientConfig okCliCfg;
+        okCliCfg.clientId = "trusted-mtls-client";
+        okCliCfg.endpoints = {RpcEndpoint{"127.0.0.1", port}};
+        okCliCfg.tls.caPath = bundle.caCertPath;
+        okCliCfg.tls.certPath = bundle.clientCertPath;
+        okCliCfg.tls.keyPath = bundle.clientKeyPath;
+        okCliCfg.tls.serverName = "localhost";
+        okCliCfg.timeout = std::chrono::milliseconds(3000);
+        okCliCfg.enableCircuitBreaker = false;
+        ServiceRpcClient okClient(std::move(okCliCfg));
+        ASSERT_TRUE(okClient.connect().is_ok());
+        kcenon::container::value_container req;
+        auto callRes = okClient.callUnary("/cgs.test.Echo/Ping", req);
+        ASSERT_TRUE(callRes.is_ok()) << callRes.error().message;
+        okClient.disconnect();
+    }
+
+    // 3b. Client without client certificate fails mTLS handshake / call.
+    {
+        ServiceRpcClientConfig anonCfg;
+        anonCfg.clientId = "anonymous-tls-client";
+        anonCfg.endpoints = {RpcEndpoint{"127.0.0.1", port}};
+        anonCfg.tls.caPath = bundle.caCertPath;
+        anonCfg.tls.serverName = "localhost";
+        anonCfg.timeout = std::chrono::milliseconds(1500);
+        anonCfg.enableCircuitBreaker = false;
+        anonCfg.autoReconnect = false;
+        ServiceRpcClient anonClient(std::move(anonCfg));
+        auto connRes = anonClient.connect();
+        bool rejected = connRes.is_err();
+        if (!rejected) {
+            kcenon::container::value_container req;
+            auto callRes = anonClient.callUnary("/cgs.test.Echo/Ping", req);
+            rejected = callRes.is_err();
+        }
+        EXPECT_TRUE(rejected);
+        anonClient.disconnect();
+    }
+
+    // 3c. Client presenting self-signed cert not signed by cluster CA fails mTLS handshake / call.
+    {
+        ServiceRpcClientConfig badCfg;
+        badCfg.clientId = "untrusted-mtls-client";
+        badCfg.endpoints = {RpcEndpoint{"127.0.0.1", port}};
+        badCfg.tls.caPath = bundle.caCertPath;
+        badCfg.tls.certPath = bundle.untrustedCertPath;
+        badCfg.tls.keyPath = bundle.untrustedKeyPath;
+        badCfg.tls.serverName = "localhost";
+        badCfg.timeout = std::chrono::milliseconds(1500);
+        badCfg.enableCircuitBreaker = false;
+        badCfg.autoReconnect = false;
+        ServiceRpcClient badClient(std::move(badCfg));
+        auto connRes = badClient.connect();
+        bool rejected = connRes.is_err();
+        if (!rejected) {
+            kcenon::container::value_container req;
+            auto callRes = badClient.callUnary("/cgs.test.Echo/Ping", req);
+            rejected = callRes.is_err();
+        }
+        EXPECT_TRUE(rejected);
+        badClient.disconnect();
+    }
+
+    server.stop();
 }

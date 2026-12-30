@@ -268,6 +268,7 @@ add_executable(cgs_service_auth_server_tests
 )
 target_link_libraries(cgs_service_auth_server_tests PRIVATE
     cgs::service_auth
+    OpenSSL::Crypto
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_service_auth_server_tests)
@@ -450,6 +451,7 @@ target_link_libraries(cgs_service_distributed_mesh_integration_tests PRIVATE
     cgs::service_dbproxy
     cgs::service_runner
     network_system::network_system
+    OpenSSL::Crypto
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_service_distributed_mesh_integration_tests

@@ -14,16 +14,20 @@
 #include "cgs/foundation/game_result.hpp"
 #include "cgs/service/auth_types.hpp"
 
+#include <atomic>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace cgs::service {
 
-class TokenBlacklist;
+class ITokenBlacklist;
 
 /// JWT token provider for access and refresh token management.
 ///
-/// Access tokens are signed JWTs containing user claims.
+/// Access tokens are signed JWTs containing user claims and optional `kid`
+/// headers for zero-downtime signing key rotation.
 /// Refresh tokens are opaque secure-random hex strings.
 ///
 /// Example (HS256, backward-compatible):
@@ -49,32 +53,42 @@ public:
 
     /// Generate a signed JWT access token from the given claims.
     ///
-    /// Includes a unique `jti` (JWT ID) claim for blacklist referencing.
+    /// Includes a unique `jti` (JWT ID) claim for blacklist referencing and
+    /// emits `kid` in the protected header when activeKeyId is configured.
     [[nodiscard]] std::string generateAccessToken(const TokenClaims& claims,
                                                   std::chrono::seconds expiry) const;
 
     /// Validate and decode a JWT access token.
     ///
-    /// Reads the `alg` field from the JWT header to determine the
-    /// verification method. Checks the token blacklist if one is set.
+    /// Reads `alg` and optional `kid` from the JWT header to select the
+    /// verification key. Checks the token blacklist if one is set.
     ///
     /// Returns the decoded claims on success, or a GameError on failure
     /// (expired, malformed, invalid signature, blacklisted).
     [[nodiscard]] cgs::foundation::GameResult<TokenClaims> validateAccessToken(
         std::string_view token) const;
 
+    /// Atomically update the active signing key and verification key-ring.
+    void updateKeyRing(const AuthConfig& config);
+
+    /// Return the active key identifier (`kid`), or empty if unset.
+    [[nodiscard]] std::string activeKeyId() const;
+
     /// Set the token blacklist for access token revocation checking.
-    void setBlacklist(TokenBlacklist* blacklist);
+    void setBlacklist(ITokenBlacklist* blacklist);
 
     /// Generate a cryptographically random refresh token (hex string).
     [[nodiscard]] static std::string generateRefreshToken();
 
 private:
+    mutable std::shared_mutex keyMutex_;
     std::string signingKey_;
     std::string rsaPrivateKeyPem_;
     std::string rsaPublicKeyPem_;
-    JwtAlgorithm algorithm_;
-    TokenBlacklist* blacklist_ = nullptr;
+    JwtAlgorithm algorithm_ = JwtAlgorithm::HS256;
+    std::string activeKeyId_;
+    std::unordered_map<std::string, std::string> verificationKeys_;
+    std::atomic<ITokenBlacklist*> blacklist_{nullptr};
 };
 
 }  // namespace cgs::service

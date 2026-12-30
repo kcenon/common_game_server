@@ -100,6 +100,10 @@ cgs::service::ServiceRpcServerConfig buildLobbyRpcConfig(
     if (verifyPeer.is_ok()) {
         rpc.tls.verifyPeer = verifyPeer.value();
     }
+    auto autoGen = config.get<bool>("lobby.rpc.tls.auto_generate_self_signed");
+    if (autoGen.is_ok()) {
+        rpc.tls.autoGenerateSelfSigned = autoGen.value();
+    }
     return rpc;
 }
 
@@ -117,6 +121,13 @@ cgs::service::RpcTlsConfig buildLobbyClientTls(const cgs::foundation::ConfigMana
     if (auto srvName = config.get<std::string>("lobby.rpc.tls.server_name");
         srvName.is_ok() && !srvName.value().empty()) {
         tls.serverName = std::move(srvName).value();
+    }
+    if (auto verifyPeer = config.get<bool>("lobby.rpc.tls.verify_peer"); verifyPeer.is_ok()) {
+        tls.verifyPeer = verifyPeer.value();
+    }
+    if (auto autoGen = config.get<bool>("lobby.rpc.tls.auto_generate_self_signed");
+        autoGen.is_ok()) {
+        tls.autoGenerateSelfSigned = autoGen.value();
     }
     return tls;
 }

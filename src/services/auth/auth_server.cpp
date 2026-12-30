@@ -18,8 +18,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <kcenon/logger/security/audit_logger.h>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace cgs::service {
 
@@ -28,9 +31,30 @@ using cgs::foundation::makeError;
 
 // -- Construction / destruction -----------------------------------------------
 
+struct AuthServer::CleanupSchedulerState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stopRequested = false;
+    std::thread worker;
+
+    ~CleanupSchedulerState() { stop(); }
+
+    void stop() {
+        {
+            std::lock_guard lock(mu);
+            stopRequested = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
 AuthServer::AuthServer(AuthConfig config,
                        std::shared_ptr<IUserRepository> userRepo,
-                       std::shared_ptr<ITokenStore> tokenStore)
+                       std::shared_ptr<ITokenStore> tokenStore,
+                       std::shared_ptr<ITokenBlacklist> blacklist)
     : config_(std::move(config)),
       userRepo_(std::move(userRepo)),
       tokenStore_(std::move(tokenStore)),
@@ -38,12 +62,16 @@ AuthServer::AuthServer(AuthConfig config,
       passwordHasher_(std::make_unique<PasswordHasher>()),
       rateLimiter_(
           std::make_unique<RateLimiter>(config_.rateLimitMaxAttempts, config_.rateLimitWindow)),
-      blacklist_(std::make_unique<TokenBlacklist>(config_.blacklistCleanupInterval)) {
+      blacklist_(blacklist
+                     ? std::move(blacklist)
+                     : std::make_shared<InMemoryTokenBlacklist>(config_.blacklistCleanupInterval)) {
     // Wire the blacklist into the token provider for validation checks.
     tokenProvider_->setBlacklist(blacklist_.get());
 }
 
-AuthServer::~AuthServer() = default;
+AuthServer::~AuthServer() {
+    stopCleanupScheduler();
+}
 AuthServer::AuthServer(AuthServer&&) noexcept = default;
 AuthServer& AuthServer::operator=(AuthServer&&) noexcept = default;
 
@@ -317,6 +345,57 @@ cgs::foundation::GameResult<void> AuthServer::revokeAccessToken(std::string_view
 
 std::size_t AuthServer::cleanupBlacklist() {
     return blacklist_->cleanup();
+}
+
+void AuthServer::rotateKeys(const AuthConfig& keyConfig) {
+    tokenProvider_->updateKeyRing(keyConfig);
+}
+
+std::string AuthServer::activeKeyId() const {
+    return tokenProvider_->activeKeyId();
+}
+
+void AuthServer::startCleanupScheduler(std::chrono::milliseconds interval) {
+    stopCleanupScheduler();
+
+    const auto waitInterval = (interval > std::chrono::milliseconds{0})
+                                  ? interval
+                                  : std::max(std::chrono::milliseconds{1},
+                                             std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 config_.blacklistCleanupInterval));
+
+    auto state = std::make_unique<CleanupSchedulerState>();
+    auto* rawState = state.get();
+    auto blacklist = blacklist_;
+    auto tokenStore = tokenStore_;
+
+    state->worker = std::thread([rawState, blacklist, tokenStore, waitInterval]() {
+        std::unique_lock lock(rawState->mu);
+        while (!rawState->stopRequested) {
+            rawState->cv.wait_for(
+                lock, waitInterval, [rawState]() { return rawState->stopRequested; });
+            if (rawState->stopRequested) {
+                break;
+            }
+            lock.unlock();
+            if (blacklist) {
+                (void)blacklist->cleanup();
+            }
+            if (tokenStore) {
+                tokenStore->removeExpired();
+            }
+            lock.lock();
+        }
+    });
+
+    cleanupState_ = std::move(state);
+}
+
+void AuthServer::stopCleanupScheduler() {
+    if (cleanupState_) {
+        cleanupState_->stop();
+        cleanupState_.reset();
+    }
 }
 
 // -- Validation helpers -------------------------------------------------------

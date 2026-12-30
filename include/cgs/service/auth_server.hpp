@@ -12,6 +12,7 @@
 #include "cgs/foundation/game_result.hpp"
 #include "cgs/service/auth_types.hpp"
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,10 +21,10 @@ namespace cgs::service {
 
 class IUserRepository;
 class ITokenStore;
+class ITokenBlacklist;
 class TokenProvider;
 class PasswordHasher;
 class RateLimiter;
-class TokenBlacklist;
 
 /// Authentication server implementing user registration, login/logout,
 /// JWT token issuance, refresh token management, access token revocation,
@@ -40,10 +41,11 @@ class TokenBlacklist;
 /// @endcode
 class AuthServer {
 public:
-    /// Construct with configuration and storage backends.
+    /// Construct with configuration and storage backends (optional shared blacklist).
     AuthServer(AuthConfig config,
                std::shared_ptr<IUserRepository> userRepo,
-               std::shared_ptr<ITokenStore> tokenStore);
+               std::shared_ptr<ITokenStore> tokenStore,
+               std::shared_ptr<ITokenBlacklist> blacklist = nullptr);
 
     ~AuthServer();
 
@@ -86,7 +88,22 @@ public:
     /// Returns the number of entries removed.
     std::size_t cleanupBlacklist();
 
+    /// Rotate signing keys and verification key-ring without restarting.
+    void rotateKeys(const AuthConfig& keyConfig);
+
+    /// Active key identifier (`kid`) used for newly issued access tokens.
+    [[nodiscard]] std::string activeKeyId() const;
+
+    /// Start periodic background cleanup of expired blacklist entries and
+    /// expired/revoked refresh tokens (uses blacklistCleanupInterval when <= 0).
+    void startCleanupScheduler(std::chrono::milliseconds interval = std::chrono::milliseconds{0});
+
+    /// Stop the periodic background cleanup scheduler if active.
+    void stopCleanupScheduler();
+
 private:
+    struct CleanupSchedulerState;
+
     [[nodiscard]] bool isValidEmail(std::string_view email) const;
     [[nodiscard]] bool isValidUsername(std::string_view username) const;
     [[nodiscard]] bool isStrongPassword(std::string_view password) const;
@@ -97,7 +114,8 @@ private:
     std::unique_ptr<TokenProvider> tokenProvider_;
     std::unique_ptr<PasswordHasher> passwordHasher_;
     std::unique_ptr<RateLimiter> rateLimiter_;
-    std::unique_ptr<TokenBlacklist> blacklist_;
+    std::shared_ptr<ITokenBlacklist> blacklist_;
+    std::unique_ptr<CleanupSchedulerState> cleanupState_;
 };
 
 }  // namespace cgs::service

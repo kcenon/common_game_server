@@ -91,6 +91,10 @@ cgs::service::ServiceRpcServerConfig buildGameRpcConfig(
     if (verifyPeer.is_ok()) {
         rpc.tls.verifyPeer = verifyPeer.value();
     }
+    auto autoGen = config.get<bool>("game.rpc.tls.auto_generate_self_signed");
+    if (autoGen.is_ok()) {
+        rpc.tls.autoGenerateSelfSigned = autoGen.value();
+    }
     return rpc;
 }
 
@@ -192,6 +196,18 @@ int main(int argc, char* argv[]) {
             }
             if (auto keyPath = config.get<std::string>("game.rpc.tls.key_path"); keyPath.is_ok()) {
                 dbCliCfg.tls.keyPath = std::move(keyPath).value();
+            }
+            if (auto srvName = config.get<std::string>("game.rpc.tls.server_name");
+                srvName.is_ok() && !srvName.value().empty()) {
+                dbCliCfg.tls.serverName = std::move(srvName).value();
+            }
+            if (auto verifyPeer = config.get<bool>("game.rpc.tls.verify_peer");
+                verifyPeer.is_ok()) {
+                dbCliCfg.tls.verifyPeer = verifyPeer.value();
+            }
+            if (auto autoGen = config.get<bool>("game.rpc.tls.auto_generate_self_signed");
+                autoGen.is_ok()) {
+                dbCliCfg.tls.autoGenerateSelfSigned = autoGen.value();
             }
             dbProxyClient = std::make_shared<cgs::service::DBProxyGrpcClient>(dbCliCfg);
             (void)dbProxyClient->connect();

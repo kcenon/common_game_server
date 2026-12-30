@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cgs::service {
@@ -86,6 +87,13 @@ struct AuthConfig {
 
     /// JWT signing algorithm (default HS256 for backward compatibility).
     JwtAlgorithm jwtAlgorithm = JwtAlgorithm::HS256;
+
+    /// Active key identifier ("kid" header) for zero-downtime key rotation.
+    /// When empty, tokens omit "kid" and verify against the primary key.
+    std::string activeKeyId;
+
+    /// Verification key-ring mapping `kid` -> secret (HS256) or PEM public key (RS256).
+    std::unordered_map<std::string, std::string> verificationKeys;
 
     /// Access token lifetime.
     std::chrono::seconds accessTokenExpiry{900};  // 15 minutes

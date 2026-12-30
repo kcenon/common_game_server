@@ -17,7 +17,7 @@ target_include_directories(cgs_service_auth
 )
 target_link_libraries(cgs_service_auth
     PUBLIC cgs_core cgs_foundation_database cgs_service_runner
-    PRIVATE OpenSSL::Crypto logger_system::logger_system
+    PRIVATE OpenSSL::Crypto logger_system::logger_system thread_system::thread_system
 )
 add_library(cgs::service_auth ALIAS cgs_service_auth)
 

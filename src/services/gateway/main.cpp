@@ -320,6 +320,13 @@ int main(int argc, char* argv[]) {
     (void)bootstrap.registerShutdownHook(
         "health_unready", [&](std::chrono::milliseconds) { health.setReady(false); });
 
+    auto onGatewayConfigChange = [&metrics](std::string_view /*key*/) {
+        metrics.incrementCounter("cgs_config_reloads_total", 1);
+    };
+    config.watch("gateway.idle_timeout_seconds", onGatewayConfigChange);
+    config.watch("gateway.rate_limit_refill_rate", onGatewayConfigChange);
+    (void)cgs::service::enableLiveConfigWatch(config, bootstrap);
+
     health.setReady(true);
 
     std::cout << "Gateway server started (tcp:" << gwConfig.tcpPort

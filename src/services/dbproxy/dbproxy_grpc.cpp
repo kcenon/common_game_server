@@ -225,7 +225,10 @@ uint64_t DBProxyGrpcServer::tracedRequestCount() const noexcept {
 // ── DBProxyGrpcClient ───────────────────────────────────────────────────────
 
 DBProxyGrpcClient::DBProxyGrpcClient(ServiceRpcClientConfig rpcConfig)
-    : rpcClient_(std::move(rpcConfig)) {}
+    : rpcClient_([&] {
+          rpcConfig.enableGzipCompression = true;
+          return std::move(rpcConfig);
+      }()) {}
 
 DBProxyGrpcClient::~DBProxyGrpcClient() {
     disconnect();
@@ -245,6 +248,14 @@ bool DBProxyGrpcClient::isConnected() const noexcept {
 
 GameResult<bool> DBProxyGrpcClient::checkHealth() const {
     return rpcClient_.checkHealth(DBProxyGrpcServer::kServiceName);
+}
+
+std::size_t DBProxyGrpcClient::refreshEndpointHealth() {
+    return rpcClient_.refreshEndpointHealth(DBProxyGrpcServer::kServiceName);
+}
+
+RpcCircuitState DBProxyGrpcClient::circuitState() const noexcept {
+    return rpcClient_.circuitState();
 }
 
 GameResult<QueryResult> DBProxyGrpcClient::query(std::string_view sql) {

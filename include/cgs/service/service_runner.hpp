@@ -13,6 +13,7 @@
 #include <kcenon/common/config/cli_config_parser.h>
 #include <kcenon/common/di/unified_bootstrapper.h>
 #include <string>
+#include <string_view>
 
 namespace cgs::service {
 
@@ -66,5 +67,13 @@ private:
 
 /// Parse `--config <path>` or `--config=<path>` using kcenon::common::config::cli_config_parser.
 [[nodiscard]] std::filesystem::path parseConfigArg(int argc, char* argv[]);
+
+/// Apply the log level under `key` (default `"logging.level"`) to all GameLogger categories.
+void applyLogLevelFromConfig(const cgs::foundation::ConfigManager& config,
+                             std::string_view key = "logging.level");
+
+/// Watch `logging.level` / `logger.level`, start OS file watching on `config`,
+/// and register a LIFO shutdown hook on `bootstrap` to stop watching cleanly.
+bool enableLiveConfigWatch(cgs::foundation::ConfigManager& config, ServiceBootstrap& bootstrap);
 
 }  // namespace cgs::service

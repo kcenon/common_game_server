@@ -64,6 +64,8 @@ public:
     void disconnect();
     [[nodiscard]] bool isConnected() const noexcept;
     [[nodiscard]] cgs::foundation::GameResult<bool> checkHealth() const;
+    [[nodiscard]] std::size_t refreshEndpointHealth();
+    [[nodiscard]] RpcCircuitState circuitState() const noexcept;
 
     [[nodiscard]] cgs::foundation::GameResult<cgs::foundation::QueryResult> query(
         std::string_view sql);

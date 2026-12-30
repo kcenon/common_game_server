@@ -188,6 +188,13 @@ int main(int argc, char* argv[]) {
         health.setReady(false);
     });
 
+    auto onDbProxyConfigChange = [&metrics](std::string_view /*key*/) {
+        metrics.incrementCounter("cgs_config_reloads_total", 1);
+    };
+    config.watch("dbproxy.cache.default_ttl_seconds", onDbProxyConfigChange);
+    config.watch("dbproxy.health_check_interval_seconds", onDbProxyConfigChange);
+    (void)cgs::service::enableLiveConfigWatch(config, bootstrap);
+
     health.setReady(true);
 
     std::cout << "DBProxy server started (primary: " << dbCfg.primary.connectionString

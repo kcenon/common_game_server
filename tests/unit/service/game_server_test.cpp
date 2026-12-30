@@ -440,3 +440,44 @@ TEST_F(GameServerTest, StopUnblocksInFlightWorldCommands) {
     EXPECT_FALSE(runningServer.isRunning());
     EXPECT_GE(stoppedFailures.load(), 0);
 }
+
+TEST_F(GameServerTest, ParallelExecutionMatchesSerialSimulation) {
+    GameServerConfig serialCfg;
+    serialCfg.tickRate = 20;
+    serialCfg.parallelEcs = false;
+
+    GameServerConfig parallelCfg;
+    parallelCfg.tickRate = 20;
+    parallelCfg.parallelEcs = true;
+    parallelCfg.ecsWorkerThreads = 2;
+
+    GameServer serial(serialCfg);
+    GameServer parallel(parallelCfg);
+
+    ASSERT_TRUE(serial.tick().is_ok());
+    ASSERT_TRUE(parallel.tick().is_ok());
+    EXPECT_FALSE(serial.isParallelEcsEnabled());
+    EXPECT_TRUE(parallel.isParallelEcsEnabled());
+
+    auto sInst = serial.createInstance(1, 500);
+    auto pInst = parallel.createInstance(1, 500);
+    ASSERT_TRUE(sInst.is_ok());
+    ASSERT_TRUE(pInst.is_ok());
+
+    for (uint64_t i = 1; i <= 100; ++i) {
+        ASSERT_TRUE(serial.addPlayer(pid(i), sInst.value()).is_ok());
+        ASSERT_TRUE(parallel.addPlayer(pid(i), pInst.value()).is_ok());
+    }
+
+    for (int t = 0; t < 10; ++t) {
+        ASSERT_TRUE(serial.tick().is_ok());
+        ASSERT_TRUE(parallel.tick().is_ok());
+    }
+
+    EXPECT_EQ(serial.stats().playerCount, parallel.stats().playerCount);
+    EXPECT_EQ(serial.stats().entityCount, parallel.stats().entityCount);
+    EXPECT_EQ(serial.stats().totalTicks, parallel.stats().totalTicks);
+
+    serial.stop();
+    parallel.stop();
+}

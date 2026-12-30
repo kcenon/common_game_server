@@ -243,6 +243,13 @@ int main(int argc, char* argv[]) {
         health.setReady(false);
     });
 
+    auto onAuthConfigChange = [&metrics](std::string_view /*key*/) {
+        metrics.incrementCounter("cgs_config_reloads_total", 1);
+    };
+    config.watch("auth.rate_limit_max_attempts", onAuthConfigChange);
+    config.watch("auth.rate_limit_window_seconds", onAuthConfigChange);
+    (void)cgs::service::enableLiveConfigWatch(config, bootstrap);
+
     health.setReady(true);
 
     std::cout << "Auth service started (config: " << configPath.string()

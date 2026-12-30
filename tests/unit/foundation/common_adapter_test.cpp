@@ -1,10 +1,13 @@
 #include "cgs/foundation/common_adapter.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include <gtest/gtest.h>
@@ -310,4 +313,44 @@ TEST_F(ConfigManagerTest, WatchNotification) {
     config.set<int>("server.port", 3000);
     EXPECT_TRUE(notified);
     EXPECT_EQ(notifiedKey, "server.port");
+}
+
+TEST_F(ConfigManagerTest, WatchFileHotReload) {
+    auto path = writeYaml("hot_reload.yaml", "game:\n  tick_rate: 20\nlogging:\n  level: info\n");
+    ConfigManager config;
+    ASSERT_TRUE(config.load(path).is_ok());
+
+    std::atomic<int> notifications{0};
+    config.watch("game.tick_rate", [&](std::string_view key) {
+        EXPECT_EQ(key, "game.tick_rate");
+        notifications.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    ASSERT_TRUE(config.startWatching().is_ok());
+    EXPECT_TRUE(config.isWatching());
+
+    // Overwrite file to trigger kqueue/inotify hot reload.
+    {
+        std::ofstream out(path, std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << "game:\n  tick_rate: 60\nlogging:\n  level: debug\n";
+        out.flush();
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (notifications.load(std::memory_order_relaxed) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    config.stopWatching();
+    EXPECT_FALSE(config.isWatching());
+    EXPECT_GE(notifications.load(std::memory_order_relaxed), 1);
+
+    auto tickRate = config.get<int>("game.tick_rate");
+    ASSERT_TRUE(tickRate.is_ok());
+    EXPECT_EQ(tickRate.value(), 60);
+    auto logLevel = config.get<std::string>("logging.level");
+    ASSERT_TRUE(logLevel.is_ok());
+    EXPECT_EQ(logLevel.value(), "debug");
 }

@@ -157,6 +157,13 @@ int main(int argc, char* argv[]) {
         health.setReady(false);
     });
 
+    auto onLobbyConfigChange = [&metrics](std::string_view /*key*/) {
+        metrics.incrementCounter("cgs_config_reloads_total", 1);
+    };
+    config.watch("lobby.queue.expansion_step", onLobbyConfigChange);
+    config.watch("lobby.queue.max_rating_tolerance", onLobbyConfigChange);
+    (void)cgs::service::enableLiveConfigWatch(config, bootstrap);
+
     health.setReady(true);
 
     std::cout << "Lobby server started (max_party: " << lobbyCfg.maxPartySize

@@ -38,6 +38,12 @@ struct GameServerConfig {
 
     /// Default AI tick interval in seconds.
     float aiTickInterval = 0.1f;
+
+    /// Enable multi-core parallel batch execution in SystemScheduler.
+    bool parallelEcs = true;
+
+    /// Worker thread count for parallel ECS (0 = auto-detect up to 4).
+    uint32_t ecsWorkerThreads = 0;
 };
 
 // -- Player session ----------------------------------------------------------
@@ -161,6 +167,9 @@ public:
 
     /// Get the configuration.
     [[nodiscard]] const GameServerConfig& config() const noexcept;
+
+    /// Return whether SystemScheduler parallel execution is currently enabled.
+    [[nodiscard]] bool isParallelEcsEnabled() const noexcept;
 
 private:
     struct Impl;

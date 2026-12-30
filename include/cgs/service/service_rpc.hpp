@@ -94,6 +94,11 @@ struct ServiceRpcServerConfig {
     uint16_t port = 0;
     RpcTlsConfig tls;
     std::size_t maxMessageBytes = 4u * 1024u * 1024u;
+    /// Enable gzip compression for HTTP/2 response bodies (default: true).
+    bool enableGzipCompression = true;
+
+    /// Minimum interval between suppressed network warnings.
+    std::chrono::milliseconds logRateLimitInterval{1000};
 };
 
 /// Client-side load-balancing strategy across multiple gRPC endpoints.
@@ -101,6 +106,17 @@ enum class RpcLoadBalancePolicy : uint8_t {
     RoundRobin = 0,
     PickFirst = 1,
 };
+
+/// Circuit breaker state exposed by ServiceRpcClient.
+enum class RpcCircuitState : uint8_t {
+    Closed = 0,
+    Open = 1,
+    HalfOpen = 2,
+};
+
+/// Custom server-side gRPC interceptor invoked before every RPC dispatch.
+using RpcInterceptor = std::function<cgs::foundation::GameResult<void>(
+    std::string_view fullMethod, const std::vector<std::pair<std::string, std::string>>& metadata)>;
 
 /// Host and port pair identifying a remote gRPC endpoint.
 struct RpcEndpoint {
@@ -120,6 +136,11 @@ struct ServiceRpcClientConfig {
     RpcLoadBalancePolicy lbPolicy = RpcLoadBalancePolicy::RoundRobin;
     bool autoReconnect = true;
     std::size_t maxMessageBytes = 4u * 1024u * 1024u;
+    bool enableGzipCompression = false;
+    bool enableCircuitBreaker = true;
+    std::size_t circuitFailureThreshold = 5;
+    std::size_t circuitSuccessThreshold = 2;
+    std::chrono::milliseconds circuitResetTimeout{5000};
 };
 
 /// Per-call context extracted from incoming gRPC request metadata.
@@ -455,6 +476,15 @@ public:
     [[nodiscard]] std::size_t pendingCount() const;
     [[nodiscard]] uint64_t droppedCount() const noexcept;
 
+    /// Actively probe health of all configured endpoints and update circuit state.
+    [[nodiscard]] std::size_t refreshEndpointHealth(std::string_view serviceName = "");
+
+    /// Inspect current client circuit-breaker state.
+    [[nodiscard]] RpcCircuitState circuitState() const noexcept;
+
+    /// Reset circuit breaker back to Closed state.
+    void resetCircuitBreaker();
+
 private:
     std::size_t maxQueueSize_;
     mutable std::mutex mu_;
@@ -481,6 +511,9 @@ public:
     /// Register a server-streaming RPC method returning multiple MessagePack frames.
     void registerServerStreaming(std::string fullMethod, RpcServerStreamHandler handler);
 
+    /// Register a gRPC interceptor applied before dispatching any RPC.
+    void addInterceptor(RpcInterceptor interceptor);
+
     /// Start listening over HTTP/2 + TLS (ALPN "h2") with gRPC Health and Reflection.
     [[nodiscard]] cgs::foundation::GameResult<void> start();
 
@@ -501,6 +534,9 @@ public:
 
     /// Total unary RPC requests received with a valid W3C `traceparent` header.
     [[nodiscard]] uint64_t tracedRequestCount() const noexcept;
+
+    /// Total RPC calls observed by registered gRPC interceptors.
+    [[nodiscard]] uint64_t interceptorCallCount() const noexcept;
 
 private:
     struct Impl;
@@ -541,6 +577,15 @@ public:
     [[nodiscard]] cgs::foundation::GameResult<std::vector<kcenon::container::value_container>>
     callServerStreaming(const std::string& fullMethod,
                         const kcenon::container::value_container& request);
+
+    /// Actively probe health of all configured endpoints and update circuit state.
+    [[nodiscard]] std::size_t refreshEndpointHealth(std::string_view serviceName = "");
+
+    /// Inspect current client circuit-breaker state.
+    [[nodiscard]] RpcCircuitState circuitState() const noexcept;
+
+    /// Reset circuit breaker back to Closed state.
+    void resetCircuitBreaker();
 
 private:
     struct Impl;
@@ -601,6 +646,15 @@ public:
     [[nodiscard]] cgs::foundation::GameResult<bool> checkHealth() const;
 
     [[nodiscard]] cgs::foundation::GameResult<uint64_t> pushFrames(const ServerPushBatch& batch);
+
+    /// Actively probe health of all configured endpoints and update circuit state.
+    [[nodiscard]] std::size_t refreshEndpointHealth(std::string_view serviceName = "");
+
+    /// Inspect current client circuit-breaker state.
+    [[nodiscard]] RpcCircuitState circuitState() const noexcept;
+
+    /// Reset circuit breaker back to Closed state.
+    void resetCircuitBreaker();
 
 private:
     ServiceRpcClient rpcClient_;

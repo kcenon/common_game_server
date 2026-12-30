@@ -11,6 +11,7 @@
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/game_metrics.hpp"
 #include "cgs/foundation/game_result.hpp"
+#include "cgs/foundation/job_scheduler.hpp"
 #include "cgs/game/ai_components.hpp"
 #include "cgs/game/ai_system.hpp"
 #include "cgs/game/combat_components.hpp"
@@ -26,6 +27,7 @@
 #include "cgs/service/game_loop.hpp"
 #include "cgs/service/map_instance_manager.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <future>
@@ -90,6 +92,8 @@ struct GameServer::Impl {
     // Service-level components
     GameLoop gameLoop;
     MapInstanceManager instanceManager;
+    std::unique_ptr<cgs::foundation::GameJobScheduler> ecsJobScheduler;
+    std::atomic<bool> parallelEcsActive{false};
 
     // Tick-boundary command queue isolating ECS mutations to the tick thread.
     kcenon::thread::detail::concurrent_queue<WorldCommand> commandQueue;
@@ -144,6 +148,51 @@ struct GameServer::Impl {
         entities.RegisterStorage(&durabilityEvents);
     }
 
+    void configureParallelExecutor() {
+        const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
+        const uint32_t workers =
+            config.ecsWorkerThreads > 0 ? config.ecsWorkerThreads : std::min(4u, std::max(2u, hw));
+        if (!config.parallelEcs || workers <= 1u) {
+            scheduler.EnableParallelExecution(false);
+            scheduler.SetParallelExecutor({});
+            parallelEcsActive.store(false, std::memory_order_release);
+            return;
+        }
+
+        if (!ecsJobScheduler) {
+            ecsJobScheduler = std::make_unique<cgs::foundation::GameJobScheduler>(workers);
+        }
+
+        auto* jobSched = ecsJobScheduler.get();
+        scheduler.SetParallelExecutor([jobSched](const std::vector<std::function<void()>>& tasks) {
+            if (tasks.empty()) {
+                return;
+            }
+            if (tasks.size() == 1) {
+                tasks[0]();
+                return;
+            }
+
+            std::vector<cgs::foundation::GameJobScheduler::JobId> jobIds;
+            jobIds.reserve(tasks.size() - 1);
+            for (std::size_t i = 1; i < tasks.size(); ++i) {
+                auto res = jobSched->schedule(tasks[i], cgs::foundation::JobPriority::Critical);
+                if (res.is_ok()) {
+                    jobIds.push_back(res.value());
+                } else {
+                    tasks[i]();
+                }
+            }
+
+            tasks[0]();
+            for (const auto id : jobIds) {
+                (void)jobSched->wait(id);
+            }
+        });
+        scheduler.EnableParallelExecution(true);
+        parallelEcsActive.store(true, std::memory_order_release);
+    }
+
     /// Register all 6 game systems with the scheduler.
     [[nodiscard]] bool registerSystems() {
         // PreUpdate stage
@@ -164,7 +213,23 @@ struct GameServer::Impl {
 
         scheduler.Register<cgs::game::InventorySystem>(inventories, equipment, durabilityEvents);
 
+        configureParallelExecutor();
         return scheduler.Build();
+    }
+
+    GameResult<void> ensureEcsInitialized() {
+        if (!ecsInitialized) {
+            registerStorages();
+            if (!registerSystems()) {
+                return GameResult<void>::err(
+                    makeError(ErrorCode::SystemSchedulerBuildFailed,
+                              "failed to build system scheduler: " + scheduler.GetLastError()));
+            }
+            ecsInitialized = true;
+        } else if (config.parallelEcs && !ecsJobScheduler) {
+            configureParallelExecutor();
+        }
+        return GameResult<void>::ok(std::monostate{});
     }
 
     void drainCommands() {
@@ -445,14 +510,8 @@ GameResult<void> GameServer::start() {
             makeError(ErrorCode::GameLoopAlreadyRunning, "game server is already running"));
     }
 
-    if (!impl_->ecsInitialized) {
-        impl_->registerStorages();
-        if (!impl_->registerSystems()) {
-            return GameResult<void>::err(
-                makeError(ErrorCode::SystemSchedulerBuildFailed,
-                          "failed to build system scheduler: " + impl_->scheduler.GetLastError()));
-        }
-        impl_->ecsInitialized = true;
+    if (auto initRes = impl_->ensureEcsInitialized(); initRes.is_err()) {
+        return initRes;
     }
 
     impl_->stopping.store(false, std::memory_order_release);
@@ -496,6 +555,10 @@ void GameServer::stop() {
 
     std::unique_lock lock(impl_->commandLifecycleMutex);
     impl_->failPendingCommands();
+    impl_->scheduler.EnableParallelExecution(false);
+    impl_->scheduler.SetParallelExecutor({});
+    impl_->ecsJobScheduler.reset();
+    impl_->parallelEcsActive.store(false, std::memory_order_release);
     impl_->cachedEntityCount.store(impl_->entities.Count(), std::memory_order_release);
     impl_->stopping.store(false, std::memory_order_release);
 }
@@ -515,14 +578,8 @@ GameResult<void> GameServer::tick() {
     std::lock_guard inlineLock(impl_->inlineWorldMutex);
 
     // Ensure systems are wired on first manual tick.
-    if (!impl_->ecsInitialized) {
-        impl_->registerStorages();
-        if (!impl_->registerSystems()) {
-            return GameResult<void>::err(
-                makeError(ErrorCode::SystemSchedulerBuildFailed,
-                          "failed to build system scheduler: " + impl_->scheduler.GetLastError()));
-        }
-        impl_->ecsInitialized = true;
+    if (auto initRes = impl_->ensureEcsInitialized(); initRes.is_err()) {
+        return initRes;
     }
 
     impl_->gameLoop.setTickCallback([this](float dt) {
@@ -611,6 +668,11 @@ GameServerStats GameServer::stats() const {
 
 const GameServerConfig& GameServer::config() const noexcept {
     return impl_->config;
+}
+
+bool GameServer::isParallelEcsEnabled() const noexcept {
+    return impl_->parallelEcsActive.load(std::memory_order_acquire) &&
+           impl_->scheduler.IsParallelExecutionEnabled();
 }
 
 }  // namespace cgs::service

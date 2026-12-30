@@ -531,6 +531,33 @@ TEST(RateLimiterTest, IndependentKeys) {
     EXPECT_TRUE(limiter.allow("key2"));
 }
 
+TEST(RateLimiterTest, EvictsExpiredAndCapsSpoofedIps200K) {
+    constexpr std::size_t kCap = 4096;
+    RateLimiter limiter(5, std::chrono::seconds{60}, kCap);
+
+    for (std::size_t i = 0; i < 200'000; ++i) {
+        const auto a = (i >> 16) & 0xFFu;
+        const auto b = (i >> 8) & 0xFFu;
+        const auto c = i & 0xFFu;
+        const std::string ip =
+            "10." + std::to_string(a) + "." + std::to_string(b) + "." + std::to_string(c);
+        (void)limiter.allow(ip);
+    }
+
+    EXPECT_LE(limiter.trackedKeyCount(), kCap);
+    EXPECT_GT(limiter.trackedKeyCount(), 0u);
+
+    // Expired entries are reclaimed by explicit evictExpired().
+    RateLimiter shortTtl(2, std::chrono::seconds{1}, 128);
+    EXPECT_TRUE(shortTtl.allow("192.0.2.1"));
+    EXPECT_TRUE(shortTtl.allow("192.0.2.2"));
+    EXPECT_EQ(shortTtl.trackedKeyCount(), 2u);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    EXPECT_EQ(shortTtl.evictExpired(), 2u);
+    EXPECT_EQ(shortTtl.trackedKeyCount(), 0u);
+}
+
 // =============================================================================
 // Full auth flow integration test
 // =============================================================================

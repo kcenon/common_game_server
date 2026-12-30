@@ -51,7 +51,8 @@
             "inherits": "debug",
             "binaryDir": "${sourceDir}/build-asan",
             "cacheVariables": {
-                "CGS_ENABLE_SANITIZERS": "ON"
+                "CGS_ENABLE_SANITIZERS": "ON",
+                "CGS_ENABLE_COVERAGE": "OFF"
             }
         },
         {
@@ -61,8 +62,8 @@
             "inherits": "debug",
             "binaryDir": "${sourceDir}/build-tsan",
             "cacheVariables": {
-                "CMAKE_CXX_FLAGS": "-fsanitize=thread",
-                "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
+                "CGS_ENABLE_TSAN": "ON",
+                "CGS_ENABLE_COVERAGE": "OFF"
             }
         },
         {

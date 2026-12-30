@@ -11,27 +11,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.set.outputs.code }}
+    steps:
+      - name: Checkout workflow filters
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      - name: Classify changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            code:
+              - 'include/**'
+              - 'src/**'
+              - 'tests/**'
+              - 'examples/**'
+              - 'cmake/**'
+              - 'CMakeLists.txt'
+              - 'CMakePresets.json'
+              - 'deploy/**'
+              - 'scripts/**'
+              - '.github/**'
+              - 'VERSION'
+
+      - name: Set code change output
+        id: set
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" || "${{ steps.filter.outputs.code }}" == "true" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: Lint (clang-format)
+    needs: changes
     runs-on: ubuntu-24.04
     steps:
+      - name: Skip lint on docs-only PR
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs-only PR -- skipping clang-format check."
+
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.code == 'true'
 
       - name: Set up Python
+        if: needs.changes.outputs.code == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install clang-format
+        if: needs.changes.outputs.code == 'true'
         run: pip install clang-format==21.1.8
 
       - name: Check formatting
+        if: needs.changes.outputs.code == 'true'
         run: |
           find include/cgs src -name '*.hpp' -o -name '*.cpp' \
             | xargs clang-format --dry-run --Werror
 
   build-and-test:
-    needs: lint
+    needs: [changes, lint]
     name: Build & Test (${{ matrix.os }}, ${{ matrix.build_type }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -44,18 +93,38 @@ jobs:
         include:
           - os: ubuntu-24.04
             build_type: Debug
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: cgs
+          POSTGRES_USER: cgs
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cgs -d cgs"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
 
     steps:
+      - name: Skip build on docs-only PR
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs-only PR -- skipping C++ build and tests."
+
       - name: Checkout common_game_server
+        if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@v4
         with:
           path: common_game_server
 
       - name: Checkout 7 stable kcenon 2.0.0 dependencies
+        if: needs.changes.outputs.code == 'true'
         uses: ./common_game_server/.github/actions/checkout-kcenon-deps
 
       - name: Install system dependencies (Ubuntu)
-        if: runner.os == 'Linux'
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -70,7 +139,7 @@ jobs:
             libgtest-dev
 
       - name: Cache OpenSSL 3.5.0 and C++20 libpqxx 7.9.2 (Ubuntu)
-        if: runner.os == 'Linux'
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Linux'
         id: cache-deps
         uses: actions/cache@v4
         with:
@@ -78,7 +147,7 @@ jobs:
           key: cgs-deps-openssl3.5.0-pqxx7.9.2-linux-x64-v1
 
       - name: Build OpenSSL 3.5.0 and C++20 libpqxx 7.9.2 (Ubuntu)
-        if: runner.os == 'Linux' && steps.cache-deps.outputs.cache-hit != 'true'
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Linux' && steps.cache-deps.outputs.cache-hit != 'true'
         run: |
           curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz
           echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c -
@@ -104,7 +173,7 @@ jobs:
           rm -rf /tmp/libpqxx
 
       - name: Configure CMake (Ubuntu)
-        if: runner.os == 'Linux'
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Linux'
         run: |
           cmake -S common_game_server -B common_game_server/build \
             -G Ninja \
@@ -116,35 +185,257 @@ jobs:
             -DCGS_BUILD_SERVICES=ON \
             -DCGS_BUILD_BENCHMARKS=ON
 
-      - name: Configure CMake (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
-          cmake -S common_game_server -B common_game_server/build \
-            -G Ninja \
-            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DCMAKE_C_COMPILER=/usr/bin/clang \
-            -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-            -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
-            -DCMAKE_PREFIX_PATH="$OPENSSL_PREFIX" \
-            -DCGS_BUILD_TESTS=ON \
-            -DCGS_BUILD_EXAMPLES=ON \
-            -DCGS_BUILD_SERVICES=ON \
-            -DCGS_BUILD_BENCHMARKS=ON
-
       - name: Build
+        if: needs.changes.outputs.code == 'true'
         run: |
           cmake --build common_game_server/build \
             -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 
       - name: Run unit tests and loopback example
+        if: needs.changes.outputs.code == 'true'
         env:
           LD_LIBRARY_PATH: /opt/cgs-deps/lib
         run: |
           ctest --test-dir common_game_server/build \
             --output-on-failure \
             --no-tests=error \
+            --timeout 120 \
             -LE "benchmark|integration" \
-            -E "PerformanceTest|^common_|^network_|^database_|^thread_|GameServerTest\.PlayerSlotReused" \
+            -E "PerformanceTest|^common_|^network_|^database_|^thread_" \
             -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           ./common_game_server/build/examples/cgs_example_11_client
+
+      - name: Run integration tests
+        if: needs.changes.outputs.code == 'true'
+        env:
+          LD_LIBRARY_PATH: /opt/cgs-deps/lib
+          CGS_TEST_DB_CONN: "host=127.0.0.1 port=5432 dbname=cgs user=cgs"
+          PGHOST: "127.0.0.1"
+          PGPORT: "5432"
+          PGUSER: cgs
+          PGDATABASE: cgs
+        run: |
+          ctest --test-dir common_game_server/build \
+            --output-on-failure \
+            --no-tests=error \
+            --timeout 120 \
+            -L integration \
+            -j2
+
+  sanitizers-asan:
+    name: Sanitizers (ASan+UBSan)
+    needs: [changes, lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: cgs
+          POSTGRES_USER: cgs
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cgs -d cgs"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    steps:
+      - name: Skip ASan+UBSan on docs-only PR
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs-only PR -- skipping ASan+UBSan."
+
+      - name: Checkout common_game_server
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: common_game_server
+
+      - name: Checkout 7 stable kcenon 2.0.0 dependencies
+        if: needs.changes.outputs.code == 'true'
+        uses: ./common_game_server/.github/actions/checkout-kcenon-deps
+
+      - name: Install system dependencies
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config python3 \
+            libpq-dev libsqlite3-dev libyaml-cpp-dev libgtest-dev
+
+      - name: Cache OpenSSL 3.5.0 and C++20 libpqxx 7.9.2
+        if: needs.changes.outputs.code == 'true'
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: /opt/cgs-deps
+          key: cgs-deps-openssl3.5.0-pqxx7.9.2-linux-x64-v1
+
+      - name: Build OpenSSL 3.5.0 and C++20 libpqxx 7.9.2
+        if: needs.changes.outputs.code == 'true' && steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz
+          echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openssl.tar.gz -C /tmp
+          cd /tmp/openssl-3.5.0
+          ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests
+          make -j"$(nproc)"
+          sudo make install_sw
+          cd /tmp
+          rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0
+
+          git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx
+          cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSKIP_BUILD_TEST=ON \
+            -DBUILD_DOC=OFF \
+            -DCMAKE_INSTALL_PREFIX=/opt/cgs-deps
+          cmake --build /tmp/libpqxx/build -j"$(nproc)"
+          sudo cmake --install /tmp/libpqxx/build
+          rm -rf /tmp/libpqxx
+
+      - name: Configure and build (ASan+UBSan)
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          cmake -S common_game_server -B common_game_server/build-asan \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+            -DCMAKE_PREFIX_PATH=/opt/cgs-deps \
+            -DCGS_ENABLE_SANITIZERS=ON \
+            -DCGS_BUILD_TESTS=ON \
+            -DCGS_BUILD_SERVICES=OFF \
+            -DCGS_BUILD_BENCHMARKS=OFF \
+            -DCGS_BUILD_EXAMPLES=OFF
+          cmake --build common_game_server/build-asan -j"$(nproc)"
+
+      - name: Run unit and integration suites under ASan+UBSan
+        if: needs.changes.outputs.code == 'true'
+        env:
+          LD_LIBRARY_PATH: /opt/cgs-deps/lib
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          CGS_TEST_DB_CONN: "host=127.0.0.1 port=5432 dbname=cgs user=cgs"
+          PGHOST: "127.0.0.1"
+          PGPORT: "5432"
+          PGUSER: cgs
+          PGDATABASE: cgs
+        run: |
+          ctest --test-dir common_game_server/build-asan \
+            --output-on-failure \
+            --no-tests=error \
+            --timeout 120 \
+            -LE "benchmark|integration" \
+            -E "PerformanceTest|^common_|^network_|^database_|^thread_" \
+            -j"$(nproc)"
+          ctest --test-dir common_game_server/build-asan \
+            --output-on-failure \
+            --no-tests=error \
+            --timeout 120 \
+            -L integration \
+            -j2
+
+  sanitizers-tsan:
+    name: Sanitizers (TSan)
+    needs: [changes, lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Skip TSan on docs-only PR
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs-only PR -- skipping TSan."
+
+      - name: Checkout common_game_server
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: common_game_server
+
+      - name: Checkout 7 stable kcenon 2.0.0 dependencies
+        if: needs.changes.outputs.code == 'true'
+        uses: ./common_game_server/.github/actions/checkout-kcenon-deps
+
+      - name: Install system dependencies
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config python3 \
+            libpq-dev libsqlite3-dev libyaml-cpp-dev libgtest-dev
+
+      - name: Cache OpenSSL 3.5.0 and C++20 libpqxx 7.9.2
+        if: needs.changes.outputs.code == 'true'
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: /opt/cgs-deps
+          key: cgs-deps-openssl3.5.0-pqxx7.9.2-linux-x64-v1
+
+      - name: Build OpenSSL 3.5.0 and C++20 libpqxx 7.9.2
+        if: needs.changes.outputs.code == 'true' && steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          curl -sSL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz -o /tmp/openssl.tar.gz
+          echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  /tmp/openssl.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openssl.tar.gz -C /tmp
+          cd /tmp/openssl-3.5.0
+          ./Configure --prefix=/opt/cgs-deps --libdir=lib no-tests
+          make -j"$(nproc)"
+          sudo make install_sw
+          cd /tmp
+          rm -rf /tmp/openssl.tar.gz /tmp/openssl-3.5.0
+
+          git clone --depth 1 --branch 7.9.2 https://github.com/jtv/libpqxx.git /tmp/libpqxx
+          cmake -S /tmp/libpqxx -B /tmp/libpqxx/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSKIP_BUILD_TEST=ON \
+            -DBUILD_DOC=OFF \
+            -DCMAKE_INSTALL_PREFIX=/opt/cgs-deps
+          cmake --build /tmp/libpqxx/build -j"$(nproc)"
+          sudo cmake --install /tmp/libpqxx/build
+          rm -rf /tmp/libpqxx
+
+      - name: Configure and build (TSan)
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          cmake -S common_game_server -B common_game_server/build-tsan \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DOPENSSL_ROOT_DIR=/opt/cgs-deps \
+            -DCMAKE_PREFIX_PATH=/opt/cgs-deps \
+            -DCGS_ENABLE_TSAN=ON \
+            -DCGS_BUILD_TESTS=ON \
+            -DCGS_BUILD_SERVICES=OFF \
+            -DCGS_BUILD_BENCHMARKS=OFF \
+            -DCGS_BUILD_EXAMPLES=OFF
+          cmake --build common_game_server/build-tsan \
+            --target \
+              cgs_ecs_parallel_execution_tests \
+              cgs_service_game_server_tests \
+              cgs_service_game_server_integration_tests \
+              cgs_foundation_thread_tests \
+              cgs_foundation_network_tests \
+            -j"$(nproc)"
+
+      - name: Run concurrency tests under TSan
+        if: needs.changes.outputs.code == 'true'
+        env:
+          LD_LIBRARY_PATH: /opt/cgs-deps/lib
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          setarch "$(uname -m)" -R \
+            ctest --test-dir common_game_server/build-tsan \
+              --output-on-failure \
+              --no-tests=error \
+              --timeout 120 \
+              -LE benchmark \
+              -R "ParallelExecutionTest|GameServer|GameJobScheduler|ThreadErrorCode|NetworkErrorCode|SignalTest|GameNetworkManager|NetworkMessage|TlsErrorCode|NetworkAdapter" \
+              -j2

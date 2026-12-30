@@ -48,7 +48,14 @@ jobs:
           ctest --test-dir build \
             --output-on-failure \
             --no-tests=error \
+            --timeout 120 \
             -LE "benchmark|integration" \
-            -E "PerformanceTest|^common_|^network_|^database_|^thread_|GameServerTest\.PlayerSlotReused" \
+            -E "PerformanceTest|^common_|^network_|^database_|^thread_" \
             -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build \
+            --output-on-failure \
+            --no-tests=error \
+            --timeout 120 \
+            -L integration \
+            -j2
           ./build/examples/cgs_example_11_client

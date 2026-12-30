@@ -323,6 +323,17 @@ NetworkMessage makeMessage(uint16_t opcode, const std::string& text) {
     return msg;
 }
 
+/// Ensures GameNetworkManager stops all server loops before test stack-local
+/// synchronization primitives (mutex/condvar) and TestClient instances unwind.
+struct ManagerStopGuard {
+    GameNetworkManager* mgr;
+    ~ManagerStopGuard() {
+        if (mgr) {
+            mgr->stopAll();
+        }
+    }
+};
+
 }  // anonymous namespace
 
 // ===========================================================================
@@ -443,10 +454,8 @@ TEST_F(NetworkIntegrationTest, UDPSessionTracking) {
     std::condition_variable connCV;
 
     mgr_->onConnected.connect([&](SessionId sid) {
-        {
-            std::lock_guard<std::mutex> lock(connMutex);
-            trackedSid = sid;
-        }
+        std::lock_guard<std::mutex> lock(connMutex);
+        trackedSid = sid;
         connectCount.fetch_add(1);
         connCV.notify_all();
     });
@@ -459,6 +468,7 @@ TEST_F(NetworkIntegrationTest, UDPSessionTracking) {
     std::this_thread::sleep_for(kStartupDelay);
 
     TestClient client;
+    ManagerStopGuard stopGuard{mgr_.get()};
     ASSERT_TRUE(client.connectUDP(kUDPTrackPort)) << "Client failed to connect via UDP";
 
     // UDP is connectionless — the server-side session is created when the
@@ -514,6 +524,7 @@ TEST_F(NetworkIntegrationTest, TCPMultiSession) {
     std::condition_variable connCV;
 
     mgr_->onConnected.connect([&](SessionId /*sid*/) {
+        std::lock_guard<std::mutex> lock(connMutex);
         connectedCount.fetch_add(1);
         connCV.notify_all();
     });
@@ -530,6 +541,7 @@ TEST_F(NetworkIntegrationTest, TCPMultiSession) {
 
     // Connect multiple clients
     std::vector<std::unique_ptr<TestClient>> clients;
+    ManagerStopGuard stopGuard{mgr_.get()};
     for (int i = 0; i < kClientCount; ++i) {
         auto c = std::make_unique<TestClient>();
         ASSERT_TRUE(c->connectTCP(kBroadcastPort)) << "Client " << i << " failed to connect";
@@ -578,14 +590,13 @@ TEST_F(NetworkIntegrationTest, TCPSessionLifecycle) {
     std::condition_variable dcCV;
 
     mgr_->onConnected.connect([&](SessionId sid) {
-        {
-            std::lock_guard<std::mutex> lock(connMutex);
-            sessionIds.push_back(sid);
-        }
+        std::lock_guard<std::mutex> lock(connMutex);
+        sessionIds.push_back(sid);
         connectCount.fetch_add(1);
         connCV.notify_all();
     });
     mgr_->onDisconnected.connect([&](SessionId sid) {
+        std::lock_guard<std::mutex> lock(dcMutex);
         closedSid = sid;
         disconnectCount.fetch_add(1);
         dcCV.notify_all();
@@ -598,6 +609,7 @@ TEST_F(NetworkIntegrationTest, TCPSessionLifecycle) {
 
     // Create 3 clients
     std::vector<std::unique_ptr<TestClient>> clients;
+    ManagerStopGuard stopGuard{mgr_.get()};
     for (int i = 0; i < kClientCount; ++i) {
         auto c = std::make_unique<TestClient>();
         ASSERT_TRUE(c->connectTCP(kLifecyclePort));
@@ -625,15 +637,17 @@ TEST_F(NetworkIntegrationTest, TCPSessionLifecycle) {
     auto targetSid = sessionIds[0];
     mgr_->close(targetSid);
 
+    SessionId observedClosedSid;
     {
         std::unique_lock lock(dcMutex);
         ASSERT_TRUE(dcCV.wait_for(lock, kConnectTimeout, [&] {
             return disconnectCount.load() >= 1;
         })) << "Disconnect signal not received";
+        observedClosedSid = closedSid;
     }
 
     EXPECT_EQ(disconnectCount.load(), 1);
-    EXPECT_EQ(closedSid, targetSid);
+    EXPECT_EQ(observedClosedSid, targetSid);
     EXPECT_EQ(mgr_->sessionCount(), static_cast<std::size_t>(kClientCount - 1));
 
     // Closed session should no longer have session info
@@ -855,6 +869,7 @@ TEST_F(NetworkIntegrationTest, TCPSessionRemoteAddressIsNormalizedIp) {
     ASSERT_GT(port, 0u);
 
     TestClient client;
+    ManagerStopGuard stopGuard{mgr_.get()};
     ASSERT_TRUE(client.connectTCP(port));
 
     {

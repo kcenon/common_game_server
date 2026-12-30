@@ -56,8 +56,22 @@ public:
     [[nodiscard]] bool beginMigration(cgs::foundation::SessionId sessionId,
                                       std::string targetService);
 
-    /// Complete migration: update the session's current service.
+    /// Transition a session to migrating state for a live GameServer node transfer.
+    [[nodiscard]] bool beginMigration(cgs::foundation::SessionId sessionId,
+                                      std::string targetService,
+                                      std::string targetGameNode,
+                                      uint32_t targetInstanceId = 0);
+
+    /// Complete migration: update state to Authenticated and commit pending game node.
     [[nodiscard]] bool completeMigration(cgs::foundation::SessionId sessionId);
+
+    /// Assign (or clear) the sticky GameServer node and optional instance ID.
+    [[nodiscard]] bool assignGameNode(cgs::foundation::SessionId sessionId,
+                                      std::string nodeId,
+                                      uint32_t instanceId = 0);
+
+    /// Find an active session snapshot by authenticated user ID.
+    [[nodiscard]] std::optional<ClientSession> findSessionByUserId(uint64_t userId) const;
 
     /// Remove a session (disconnect).
     void removeSession(cgs::foundation::SessionId sessionId);
@@ -96,6 +110,7 @@ private:
     uint32_t maxSessions_;
     mutable std::mutex mutex_;
     std::unordered_map<cgs::foundation::SessionId, ClientSession> sessions_;
+    std::unordered_map<uint64_t, cgs::foundation::SessionId> userSessions_;
 };
 
 }  // namespace cgs::service

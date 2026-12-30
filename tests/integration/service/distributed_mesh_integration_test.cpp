@@ -5,10 +5,11 @@
 /// Spins up:
 ///   1. DBProxyServer (SQLite :memory:) + DBProxyGrpcServer
 ///   2. AuthServer (SQLite DatabaseUserRepository/DatabaseTokenStore) + AuthGrpcServer
-///   3. LobbyServer + LobbyGrpcServer
-///   4. Two GameServer instances + two GameGrpcServer instances (RoundRobin LB)
+///   3. LobbyServer + LobbyGrpcServer (with server-push streaming)
+///   4. Two GameServer instances + two GameGrpcServer instances (`game-0`, `game-1`)
 ///   5. GatewayServer (backed by remote AuthGrpcClient) + GatewayNetworkRuntime
-///      accepting live TCP and QUIC client sessions.
+///      with sticky GameNodeRouter, live ServerTransfer migration, reverse push RPCs,
+///      W3C traceparent propagation, and backpressure enforcement.
 
 #include "cgs/foundation/error_code.hpp"
 #include "cgs/foundation/game_database.hpp"
@@ -149,6 +150,27 @@ public:
         }
         return std::nullopt;
     }
+
+    std::optional<NetworkMessage> waitForOpcode(uint16_t opcode,
+                                                std::chrono::milliseconds timeout = kTimeout) {
+        std::unique_lock<std::mutex> lock(rxMu_);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (true) {
+            for (auto it = frames_.begin(); it != frames_.end(); ++it) {
+                if (it->opcode == opcode) {
+                    auto msg = std::move(*it);
+                    frames_.erase(it);
+                    return msg;
+                }
+            }
+            if (rxCv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                break;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool isConnected() const noexcept { return connected_.load(); }
 
     void close() {
         if (client_) {
@@ -369,7 +391,7 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
     ASSERT_TRUE(matchesRes.is_ok());
     EXPECT_EQ(matchesRes.value().size(), 1u);
 
-    // ── 4. Two GameServers + two GameGrpcServers (RoundRobin LB) ───────────
+    // ── 4. Two named GameServers (`game-0`, `game-1`) + GameGrpcServers ────
     GameServerConfig gameCfg;
     gameCfg.tickRate = 20;
     auto gameServer1 = std::make_shared<GameServer>(gameCfg);
@@ -384,31 +406,28 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
     ASSERT_GT(gameRpc1.boundPort(), 0u);
     ASSERT_GT(gameRpc2.boundPort(), 0u);
 
-    auto gameClient = std::make_shared<GameGrpcClient>(
-        makeClientRpcCfg("mesh-game-cli",
-                         {{"127.0.0.1", gameRpc1.boundPort()}, {"127.0.0.1", gameRpc2.boundPort()}},
-                         certs,
-                         RpcLoadBalancePolicy::RoundRobin));
-    ASSERT_TRUE(gameClient->connect().is_ok());
-    auto gameHealth = gameClient->checkHealth();
-    ASSERT_TRUE(gameHealth.is_ok());
-    EXPECT_TRUE(gameHealth.value());
+    auto gameClient1 = std::make_shared<GameGrpcClient>(
+        makeClientRpcCfg("mesh-game0-cli", {{"127.0.0.1", gameRpc1.boundPort()}}, certs));
+    auto gameClient2 = std::make_shared<GameGrpcClient>(
+        makeClientRpcCfg("mesh-game1-cli", {{"127.0.0.1", gameRpc2.boundPort()}}, certs));
+    ASSERT_TRUE(gameClient1->connect().is_ok());
+    ASSERT_TRUE(gameClient2->connect().is_ok());
+    auto gameHealth1 = gameClient1->checkHealth();
+    auto gameHealth2 = gameClient2->checkHealth();
+    ASSERT_TRUE(gameHealth1.is_ok() && gameHealth1.value());
+    ASSERT_TRUE(gameHealth2.is_ok() && gameHealth2.value());
 
-    // Exercise direct GameService RPC on node 1 via single-endpoint client.
-    GameGrpcClient game1Direct(
-        makeClientRpcCfg("mesh-game1-cli", {{"127.0.0.1", gameRpc1.boundPort()}}, certs));
-    ASSERT_TRUE(game1Direct.connect().is_ok());
-    auto instRes = game1Direct.createInstance(42, 50);
+    // Exercise direct GameService RPC on node 1 (`game-0`).
+    auto instRes = gameClient1->createInstance(42, 50);
     ASSERT_TRUE(instRes.is_ok());
-    auto entRes = game1Direct.addPlayer(PlayerId(heroUserId), instRes.value());
+    auto entRes = gameClient1->addPlayer(PlayerId(heroUserId), instRes.value());
     ASSERT_TRUE(entRes.is_ok());
     EXPECT_TRUE(entRes.value().isValid());
-    auto gameStatsRes = game1Direct.getStats();
+    auto gameStatsRes = gameClient1->getStats();
     ASSERT_TRUE(gameStatsRes.is_ok());
     EXPECT_EQ(gameStatsRes.value().playerCount, 1u);
-    ASSERT_TRUE(game1Direct.removePlayer(PlayerId(heroUserId)).is_ok());
-    ASSERT_TRUE(game1Direct.destroyInstance(instRes.value()).is_ok());
-    game1Direct.disconnect();
+    ASSERT_TRUE(gameClient1->removePlayer(PlayerId(heroUserId)).is_ok());
+    ASSERT_TRUE(gameClient1->destroyInstance(instRes.value()).is_ok());
 
     // ── 5. GatewayServer (remote AuthGrpcClient) + GatewayNetworkRuntime ───
     GatewayConfig gwCfg;
@@ -425,16 +444,28 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
     netCfg.enableWebSocket = false;
     netCfg.enableQuic = true;
     netCfg.quicPort = 0;
+    netCfg.enablePushStreaming = true;
+    netCfg.pushPollInterval = std::chrono::milliseconds(10);
+    netCfg.enablePushServer = true;
+    netCfg.pushBindAddress = "127.0.0.1";
+    netCfg.pushPort = 0;
+    netCfg.pushRpcTls.certPath = certs.certPath;
+    netCfg.pushRpcTls.keyPath = certs.keyPath;
+    netCfg.pushRpcTls.autoGenerateSelfSigned = false;
     netCfg.tls.certPath = certs.certPath;
     netCfg.tls.keyPath = certs.keyPath;
     netCfg.tls.bindAddress = "127.0.0.1";
 
-    GatewayNetworkRuntime runtime(gateway, netCfg, gameClient, lobbyClient);
+    GatewayNetworkRuntime runtime(gateway, netCfg, nullptr, lobbyClient);
+    runtime.registerGameNode("game-0", gameClient1);
+    runtime.registerGameNode("game-1", gameClient2);
     ASSERT_TRUE(runtime.start().is_ok());
     const uint16_t gwTcpPort = runtime.boundPort(Protocol::TCP);
     const uint16_t gwQuicPort = runtime.boundPort(Protocol::QUIC);
+    const uint16_t gwPushPort = runtime.boundPushRpcPort();
     ASSERT_GT(gwTcpPort, 0u);
     ASSERT_GT(gwQuicPort, 0u);
+    ASSERT_GT(gwPushPort, 0u);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -450,7 +481,8 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
         EXPECT_EQ(authReply->payload[0], 0x01);
     }
 
-    // 5b. Authenticated TCP client -> Lobby + Game RoundRobin forwarding.
+    // 5b. Authenticated TCP client -> Sticky GameNodeRouter + live ServerTransfer
+    //     + 20Hz Game push stream + Lobby push stream + GatewayPushClient.
     {
         MeshClient tcpClient;
         ASSERT_TRUE(tcpClient.connectTcp(gwTcpPort));
@@ -470,10 +502,18 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
                   "queue_hero");
         EXPECT_TRUE(lobbyServer->isPlayerQueued(heroUserId));
 
-        // Forwarded to GameGrpcServer pool with RoundRobin load balancing.
-        const uint64_t g1Before = gameRpc1.requestCount();
-        const uint64_t g2Before = gameRpc2.requestCount();
-        for (int i = 0; i < 4; ++i) {
+        // Sticky routing: 100% of sequential frames arrive exclusively at assigned node.
+        const auto expectedNodeOpt = runtime.gameNodeRouter().selectNode(heroUserId);
+        ASSERT_TRUE(expectedNodeOpt.has_value());
+        const std::string initialNode = *expectedNodeOpt;
+        const std::string targetNode = (initialNode == "game-0") ? "game-1" : "game-0";
+        auto& initialServerRpc = (initialNode == "game-0") ? gameRpc1 : gameRpc2;
+        auto& otherServerRpc = (initialNode == "game-0") ? gameRpc2 : gameRpc1;
+
+        const uint64_t initBefore = initialServerRpc.forwardedFrameCount();
+        const uint64_t otherBefore = otherServerRpc.forwardedFrameCount();
+        constexpr int kStickyFrames = 6;
+        for (int i = 0; i < kStickyFrames; ++i) {
             const std::string cmd = "move_" + std::to_string(i);
             ASSERT_TRUE(tcpClient.sendString(0x0101, cmd));
             auto gameReply = tcpClient.waitForMessage();
@@ -481,8 +521,108 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
             EXPECT_EQ(gameReply->opcode, 0x0102u);
             EXPECT_EQ(std::string(gameReply->payload.begin(), gameReply->payload.end()), cmd);
         }
-        EXPECT_GT(gameRpc1.requestCount(), g1Before);
-        EXPECT_GT(gameRpc2.requestCount(), g2Before);
+        EXPECT_EQ(initialServerRpc.forwardedFrameCount(), initBefore + kStickyFrames);
+        EXPECT_EQ(otherServerRpc.forwardedFrameCount(), otherBefore);
+
+        auto heroSess = gateway->findSessionByUserId(heroUserId);
+        ASSERT_TRUE(heroSess.has_value());
+        EXPECT_EQ(heroSess->assignedGameNode, initialNode);
+
+        // Live server transfer (`ServerTransfer` -> `MigrationAck`) without dropping socket.
+        ASSERT_TRUE(runtime.initiateClientTransfer(heroSess->sessionId, targetNode, 77).is_ok());
+        auto transferMsg = tcpClient.waitForOpcode(GatewayOpcode::ServerTransfer);
+        ASSERT_TRUE(transferMsg.has_value());
+        EXPECT_EQ(std::string(transferMsg->payload.begin(), transferMsg->payload.end()),
+                  targetNode + ":77");
+
+        EXPECT_TRUE(tcpClient.isConnected());
+        ASSERT_TRUE(tcpClient.sendString(GatewayOpcode::MigrationAck, "ack"));
+
+        // Poll briefly until MigrationAck has flipped the session back to Authenticated.
+        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto updated = gateway->getSession(heroSess->sessionId);
+            if (updated.has_value() && updated->state == ClientState::Authenticated &&
+                updated->assignedGameNode == targetNode) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        auto migratedSess = gateway->getSession(heroSess->sessionId);
+        ASSERT_TRUE(migratedSess.has_value());
+        EXPECT_EQ(migratedSess->state, ClientState::Authenticated);
+        EXPECT_EQ(migratedSess->assignedGameNode, targetNode);
+        EXPECT_EQ(migratedSess->assignedInstanceId, 77u);
+
+        // Post-migration frames route 100% exclusively to `targetNode` on same socket.
+        const uint64_t initMid = initialServerRpc.forwardedFrameCount();
+        const uint64_t otherMid = otherServerRpc.forwardedFrameCount();
+        constexpr int kPostMigrateFrames = 4;
+        for (int i = 0; i < kPostMigrateFrames; ++i) {
+            const std::string cmd = "post_migrate_" + std::to_string(i);
+            ASSERT_TRUE(tcpClient.sendString(0x0101, cmd));
+            auto gameReply = tcpClient.waitForMessage();
+            ASSERT_TRUE(gameReply.has_value());
+            EXPECT_EQ(gameReply->opcode, 0x0102u);
+            EXPECT_EQ(std::string(gameReply->payload.begin(), gameReply->payload.end()), cmd);
+        }
+        EXPECT_EQ(otherServerRpc.forwardedFrameCount(), otherMid + kPostMigrateFrames);
+        EXPECT_EQ(initialServerRpc.forwardedFrameCount(), initMid);
+        EXPECT_TRUE(tcpClient.isConnected());
+
+        // Reverse server-push: 20 Hz AOI broadcasts from GameGrpcServer + Lobby match ready.
+        const std::string traceHeader = "00-abcdef0123456789abcdef0123456789-0123456789abcdef-01";
+        for (int tick = 0; tick < 4; ++tick) {
+            ServerPushFrame worldDelta;
+            worldDelta.targetUserIds = {heroUserId};
+            worldDelta.opcode = 0x0150;
+            const std::string body = "aoi_tick_" + std::to_string(tick);
+            worldDelta.payload.assign(body.begin(), body.end());
+            worldDelta.traceparent = traceHeader;
+            EXPECT_TRUE(otherServerRpc.enqueuePushFrame(std::move(worldDelta)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // 20 Hz cadence
+        }
+
+        ServerPushFrame matchReady;
+        matchReady.targetUserIds = {heroUserId};
+        matchReady.opcode = 0x0210;
+        const std::string matchBody = "match_ready_arena_1";
+        matchReady.payload.assign(matchBody.begin(), matchBody.end());
+        matchReady.traceparent = traceHeader;
+        EXPECT_TRUE(lobbyRpc.enqueuePushFrame(std::move(matchReady)));
+
+        for (int tick = 0; tick < 4; ++tick) {
+            auto pushed = tcpClient.waitForOpcode(0x0150);
+            ASSERT_TRUE(pushed.has_value()) << "Missing 20 Hz pushed frame " << tick;
+        }
+        auto lobbyPushed = tcpClient.waitForOpcode(0x0210);
+        ASSERT_TRUE(lobbyPushed.has_value());
+        EXPECT_EQ(std::string(lobbyPushed->payload.begin(), lobbyPushed->payload.end()),
+                  "match_ready_arena_1");
+
+        // Direct GatewayPushClient unary push verification with traceparent propagation.
+        GatewayPushClient pushClient(
+            makeClientRpcCfg("mesh-push-cli", {{"127.0.0.1", gwPushPort}}, certs));
+        ASSERT_TRUE(pushClient.connect().is_ok());
+        ServerPushBatch directBatch;
+        directBatch.sourceNodeId = targetNode;
+        ServerPushFrame directFrame;
+        directFrame.targetUserIds = {heroUserId};
+        directFrame.opcode = 0x0155;
+        const std::string directBody = "direct_gateway_push";
+        directFrame.payload.assign(directBody.begin(), directBody.end());
+        directBatch.frames.push_back(std::move(directFrame));
+        auto pushRes = pushClient.pushFrames(directBatch);
+        ASSERT_TRUE(pushRes.is_ok()) << pushRes.error().message;
+        EXPECT_EQ(pushRes.value(), 1u);
+        pushClient.disconnect();
+
+        auto directMsg = tcpClient.waitForOpcode(0x0155);
+        ASSERT_TRUE(directMsg.has_value());
+        EXPECT_EQ(std::string(directMsg->payload.begin(), directMsg->payload.end()),
+                  "direct_gateway_push");
+        EXPECT_GE(runtime.pushedFrames(), 6u);
+        EXPECT_GE(GameMetrics::instance().counterValue("cgs_gateway_push_traced_frames_total"), 5u);
     }
 
     // 5c. Authenticated QUIC client (TLS 1.3 strict) -> Gateway -> Game gRPC.
@@ -513,15 +653,15 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
     EXPECT_GT(dbRpc.tracedRequestCount(), 0u);
     EXPECT_GT(authRpc.tracedRequestCount(), 0u);
     EXPECT_GT(lobbyRpc.tracedRequestCount(), 0u);
-    EXPECT_GT(gameRpc1.tracedRequestCount(), 0u);
-    EXPECT_GT(gameRpc2.tracedRequestCount(), 0u);
+    EXPECT_GT(gameRpc1.tracedRequestCount() + gameRpc2.tracedRequestCount(), 0u);
     EXPECT_GT(GameMetrics::instance().counterValue("cgs_rpc_traced_requests_total"), 0u);
-    EXPECT_GE(runtime.forwardedFrames(), 6u);
+    EXPECT_GE(runtime.forwardedFrames(), 12u);
 
     // Clean shutdown in dependency order.
     runtime.stop();
     gateway->stop();
-    gameClient->disconnect();
+    gameClient2->disconnect();
+    gameClient1->disconnect();
     lobbyClient->disconnect();
     authClient->disconnect();
     dbClient.disconnect();
@@ -535,6 +675,81 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
     authDb->disconnect();
     dbRpc.stop();
     dbProxyServer->stop();
+}
+
+TEST(DistributedMeshIntegrationTest, PushDeliveryBackpressureAndTraceparent) {
+    GameMetrics::instance().reset();
+
+    AuthConfig authCfg;
+    authCfg.signingKey = std::string(32, 'b');
+    auto userRepo = std::make_shared<InMemoryUserRepository>();
+    auto tokenStore = std::make_shared<InMemoryTokenStore>();
+    auto authServer = std::make_shared<AuthServer>(authCfg, userRepo, tokenStore);
+
+    GatewayConfig gwCfg;
+    gwCfg.tcpPort = 0;
+    gwCfg.rateLimitCapacity = 10000;
+    gwCfg.rateLimitRefillRate = 10000;
+    auto gateway = std::make_shared<GatewayServer>(gwCfg, authServer);
+    ASSERT_TRUE(gateway->start().is_ok());
+
+    GatewayNetworkConfig netCfg;
+    netCfg.enableTcp = true;
+    netCfg.tcpPort = 0;
+    netCfg.enablePushStreaming = false;
+    netCfg.maxPendingOutboundMessages = 1;
+
+    GatewayNetworkRuntime runtime(gateway, netCfg);
+    ASSERT_TRUE(runtime.start().is_ok());
+
+    std::atomic<uint64_t> backpressureErrors{0};
+    runtime.networkManager().onError.connect([&](SessionId /*sid*/, ErrorCode ec) {
+        if (ec == ErrorCode::BackpressureSaturated) {
+            backpressureErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    // Inject an opcode handler running on the network loop thread so that
+    // burst sends synchronously observe tcp stream_conn backpressure (>1 MiB).
+    constexpr uint16_t kFloodTriggerOpcode = 0x0080;
+    runtime.networkManager().registerHandler(
+        kFloodTriggerOpcode, [&](SessionId sid, const NetworkMessage& /*msg*/) {
+            NetworkMessage bigPush;
+            bigPush.opcode = 0x0160;
+            bigPush.payload.assign(32u * 1024u, 0xAB);
+            for (int i = 0; i < 64; ++i) {
+                if (auto r = runtime.networkManager().send(sid, bigPush); r.is_err()) {
+                    break;
+                }
+            }
+        });
+
+    MeshClient client;
+    ASSERT_TRUE(client.connectTcp(runtime.boundPort(Protocol::TCP)));
+    ASSERT_TRUE(client.sendString(kFloodTriggerOpcode, "flood"));
+
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (std::chrono::steady_clock::now() < deadline && backpressureErrors.load() == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_GT(backpressureErrors.load(), 0u);
+    EXPECT_GT(GameMetrics::instance().counterValue("cgs_gateway_push_backpressure_drops_total"),
+              0u);
+
+    // Also verify deliverPushBatch traceparent propagation directly.
+    ServerPushBatch tracedBatch;
+    ServerPushFrame tf;
+    tf.targetSessionIds = {1};
+    tf.opcode = 0x0161;
+    tf.payload = {'o', 'k'};
+    tf.traceparent = "00-11111111222222223333333344444444-5555555566666666-01";
+    tracedBatch.frames.push_back(std::move(tf));
+    (void)runtime.deliverPushBatch(tracedBatch);
+    EXPECT_GE(GameMetrics::instance().counterValue("cgs_gateway_push_traced_frames_total"), 1u);
+
+    client.close();
+    runtime.stop();
+    gateway->stop();
 }
 
 TEST(DistributedMeshRateLimitTest, TwoTCPSessionsSharePerIpGatewayBucket) {
@@ -587,8 +802,7 @@ TEST(DistributedMeshRateLimitTest, TwoTCPSessionsSharePerIpGatewayBucket) {
 
     // Wait briefly for both sessions to register on GatewayServer.
     const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-    while (gateway->stats().totalConnections < 2u &&
-           std::chrono::steady_clock::now() < deadline) {
+    while (gateway->stats().totalConnections < 2u && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     ASSERT_EQ(gateway->stats().totalConnections, 2u);

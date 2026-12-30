@@ -9,6 +9,8 @@
 #include "cgs/service/game_server.hpp"
 #include "cgs/service/service_rpc.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -28,6 +30,7 @@ namespace cgs::service {
 /// - `/cgs.game.v1.GameService/TransferPlayer`
 /// - `/cgs.game.v1.GameService/GetStats`
 /// - `/cgs.game.v1.GameService/ForwardClientFrame`
+/// - `/cgs.game.v1.GameService/StreamPushFrames`
 class GameGrpcServer {
 public:
     static constexpr std::string_view kServiceName = "cgs.game.v1.GameService";
@@ -44,17 +47,29 @@ public:
     /// Override default client-frame forwarding handler (default handles 0x0101 -> 0x0102).
     void setClientFrameHandler(ClientFrameHandler handler);
 
+    /// Enqueue a server-initiated frame onto the outbound push stream.
+    bool enqueuePushFrame(ServerPushFrame frame);
+
+    /// Enqueue a batch of server-initiated frames onto the outbound push stream.
+    std::size_t enqueuePushBatch(const ServerPushBatch& batch);
+
+    [[nodiscard]] std::size_t pendingPushCount() const;
+    [[nodiscard]] uint64_t droppedPushCount() const noexcept;
+
     [[nodiscard]] bool isRunning() const noexcept;
     [[nodiscard]] uint16_t boundPort() const noexcept;
     [[nodiscard]] const std::string& activeCertPath() const noexcept;
     void setServing(bool serving);
     [[nodiscard]] uint64_t requestCount() const noexcept;
     [[nodiscard]] uint64_t tracedRequestCount() const noexcept;
+    [[nodiscard]] uint64_t forwardedFrameCount() const noexcept;
 
 private:
     std::shared_ptr<GameServer> gameServer_;
     mutable std::mutex frameHandlerMu_;
     ClientFrameHandler frameHandler_;
+    std::atomic<uint64_t> forwardedFrameCount_{0};
+    PushStreamQueue pushQueue_;
     ServiceRpcServer rpcServer_;
 };
 
@@ -90,6 +105,11 @@ public:
 
     [[nodiscard]] cgs::foundation::GameResult<ForwardedFrameReply> forwardClientFrame(
         uint64_t sessionId, uint64_t userId, uint16_t opcode, const std::vector<uint8_t>& payload);
+
+    /// Pull queued outbound push frames from the server-streaming push RPC.
+    [[nodiscard]] cgs::foundation::GameResult<std::vector<ServerPushFrame>> pullPushStream(
+        uint32_t maxFrames = 64,
+        std::chrono::milliseconds waitTimeout = std::chrono::milliseconds(50));
 
 private:
     ServiceRpcClient rpcClient_;

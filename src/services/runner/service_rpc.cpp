@@ -43,6 +43,17 @@ using cgs::foundation::makeError;
 
 constexpr std::string_view kErrorCodeTrailer = "cgs-error-code";
 constexpr std::string_view kTraceparentHeader = "traceparent";
+constexpr const char* kMethodGatewayPushFrames = "/cgs.gateway.v1.GatewayPushService/PushFrames";
+
+template <typename RespT>
+void setGrpcErrorResponse(RespT& resp,
+                          kcenon::network::grpc::grpc_status_code code,
+                          std::string message,
+                          ErrorCode cgsCode) {
+    resp.status = kcenon::network::grpc::grpc_status{code, std::move(message)};
+    resp.trailers.emplace_back(std::string(kErrorCodeTrailer),
+                               std::to_string(static_cast<int>(cgsCode)));
+}
 
 std::atomic<uint64_t> gCertSeq{1};
 
@@ -417,10 +428,53 @@ struct ServiceRpcServer::Impl {
 
     mutable std::mutex mu;
     std::unordered_map<std::string, RpcUnaryHandler> handlers;
+    std::unordered_map<std::string, RpcServerStreamHandler> streamHandlers;
     std::unique_ptr<kcenon::network::core::grpc_server> server;
 
     std::atomic<uint64_t> requestCount{0};
     std::atomic<uint64_t> tracedRequestCount{0};
+
+    template <typename RespT>
+    bool beginServerCall(const std::string& method,
+                         const kcenon::network::grpc::grpc_request& req,
+                         kcenon::container::value_container& reqVc,
+                         RpcCallContext& ctx,
+                         cgs::foundation::TraceSpan& spanOut,
+                         RespT& errorResp) {
+        using kcenon::network::grpc::grpc_status_code;
+
+        requestCount.fetch_add(1, std::memory_order_relaxed);
+        GameMetrics::instance().incrementCounter("cgs_rpc_server_requests_total");
+
+        const std::string incomingTp = findHeaderCaseInsensitive(req.metadata, kTraceparentHeader);
+        if (looksLikeW3cTraceparent(incomingTp)) {
+            tracedRequestCount.fetch_add(1, std::memory_order_relaxed);
+            GameMetrics::instance().incrementCounter("cgs_rpc_traced_requests_total");
+            spanOut = GameMetrics::instance().startSpanFromTraceparent(incomingTp,
+                                                                       "rpc.server:" + method);
+        } else {
+            spanOut = GameMetrics::instance().startSpan("rpc.server:" + method);
+        }
+
+        if (!req.payload.empty()) {
+            auto dec = reqVc.deserialize(
+                std::span<const uint8_t>(req.payload.data(), req.payload.size()),
+                kcenon::container::value_container::serialization_format::msgpack);
+            if (dec.is_err()) {
+                setGrpcErrorResponse(errorResp,
+                                     grpc_status_code::invalid_argument,
+                                     "failed to decode MessagePack RPC payload",
+                                     ErrorCode::InvalidBinaryData);
+                return false;
+            }
+        }
+
+        ctx.fullMethod = method;
+        ctx.traceparent = spanOut.traceparent();
+        ctx.traceId = spanOut.traceId;
+        ctx.spanId = spanOut.spanId;
+        return true;
+    }
 
     kcenon::network::grpc::unary_handler_t wrapHandler(std::string method,
                                                        RpcUnaryHandler handler) {
@@ -431,78 +485,109 @@ struct ServiceRpcServer::Impl {
             using kcenon::network::grpc::grpc_status;
             using kcenon::network::grpc::grpc_status_code;
 
-            requestCount.fetch_add(1, std::memory_order_relaxed);
-            GameMetrics::instance().incrementCounter("cgs_rpc_server_requests_total");
-
-            const std::string incomingTp =
-                findHeaderCaseInsensitive(req.metadata, kTraceparentHeader);
+            grpc_response resp{};
+            kcenon::container::value_container reqVc;
+            RpcCallContext ctx;
             cgs::foundation::TraceSpan span;
-            if (looksLikeW3cTraceparent(incomingTp)) {
-                tracedRequestCount.fetch_add(1, std::memory_order_relaxed);
-                GameMetrics::instance().incrementCounter("cgs_rpc_traced_requests_total");
-                span = GameMetrics::instance().startSpanFromTraceparent(incomingTp,
-                                                                        "rpc.server:" + method);
-            } else {
-                span = GameMetrics::instance().startSpan("rpc.server:" + method);
+            struct SpanFinisher {
+                cgs::foundation::TraceSpan& ref;
+                ~SpanFinisher() {
+                    if (!ref.traceId.empty()) {
+                        GameMetrics::instance().endSpan(ref);
+                    }
+                }
+            } spanGuard{span};
+
+            if (!beginServerCall(method, req, reqVc, ctx, span, resp)) {
+                return resp;
             }
 
             CorrelationScope corrScope(span.traceId, span.spanId);
-
-            struct SpanFinisher {
-                cgs::foundation::TraceSpan& ref;
-                ~SpanFinisher() { GameMetrics::instance().endSpan(ref); }
-            } spanGuard{span};
-
-            kcenon::container::value_container reqVc;
-            if (!req.payload.empty()) {
-                auto dec = reqVc.deserialize(
-                    std::span<const uint8_t>(req.payload.data(), req.payload.size()),
-                    kcenon::container::value_container::serialization_format::msgpack);
-                if (dec.is_err()) {
-                    grpc_response resp{};
-                    resp.status = grpc_status{grpc_status_code::invalid_argument,
-                                              "failed to decode MessagePack RPC payload"};
-                    resp.trailers.emplace_back(
-                        std::string(kErrorCodeTrailer),
-                        std::to_string(static_cast<int>(ErrorCode::InvalidBinaryData)));
-                    return resp;
-                }
-            }
-
-            RpcCallContext ctx;
-            ctx.fullMethod = method;
-            ctx.traceparent = span.traceparent();
-            ctx.traceId = span.traceId;
-            ctx.spanId = span.spanId;
-
             auto result = fn(ctx, reqVc);
 
-            grpc_response resp{};
             if (!ctx.traceparent.empty()) {
                 resp.metadata.emplace_back(std::string(kTraceparentHeader), ctx.traceparent);
             }
 
             if (result.is_err()) {
                 const auto ec = cgs::foundation::errorCode(result.error());
-                resp.status = grpc_status{mapErrorCodeToGrpcStatus(ec), result.error().message};
-                resp.trailers.emplace_back(std::string(kErrorCodeTrailer),
-                                           std::to_string(static_cast<int>(ec)));
+                setGrpcErrorResponse(
+                    resp, mapErrorCodeToGrpcStatus(ec), result.error().message, ec);
                 return resp;
             }
 
             auto enc = result.value().serialize(
                 kcenon::container::value_container::serialization_format::msgpack);
             if (enc.is_err()) {
-                resp.status = grpc_status{grpc_status_code::internal,
-                                          "failed to serialize MessagePack RPC response"};
-                resp.trailers.emplace_back(
-                    std::string(kErrorCodeTrailer),
-                    std::to_string(static_cast<int>(ErrorCode::SerializationError)));
+                setGrpcErrorResponse(resp,
+                                     grpc_status_code::internal,
+                                     "failed to serialize MessagePack RPC response",
+                                     ErrorCode::SerializationError);
                 return resp;
             }
 
             resp.status = grpc_status{grpc_status_code::ok, ""};
             resp.payload = std::move(enc).value();
+            return resp;
+        };
+    }
+
+    kcenon::network::grpc::server_streaming_handler_t wrapStreamHandler(
+        std::string method, RpcServerStreamHandler handler) {
+        return [this, method = std::move(method), fn = std::move(handler)](
+                   const kcenon::network::grpc::grpc_request& req)
+                   -> kcenon::network::grpc::grpc_stream_response {
+            using kcenon::network::grpc::grpc_status;
+            using kcenon::network::grpc::grpc_status_code;
+            using kcenon::network::grpc::grpc_stream_response;
+
+            grpc_stream_response resp{};
+            kcenon::container::value_container reqVc;
+            RpcCallContext ctx;
+            cgs::foundation::TraceSpan span;
+            struct SpanFinisher {
+                cgs::foundation::TraceSpan& ref;
+                ~SpanFinisher() {
+                    if (!ref.traceId.empty()) {
+                        GameMetrics::instance().endSpan(ref);
+                    }
+                }
+            } spanGuard{span};
+
+            if (!beginServerCall(method, req, reqVc, ctx, span, resp)) {
+                return resp;
+            }
+
+            CorrelationScope corrScope(span.traceId, span.spanId);
+            auto result = fn(ctx, reqVc);
+
+            if (!ctx.traceparent.empty()) {
+                resp.metadata.emplace_back(std::string(kTraceparentHeader), ctx.traceparent);
+            }
+
+            if (result.is_err()) {
+                const auto ec = cgs::foundation::errorCode(result.error());
+                setGrpcErrorResponse(
+                    resp, mapErrorCodeToGrpcStatus(ec), result.error().message, ec);
+                return resp;
+            }
+
+            resp.messages.reserve(result.value().size());
+            for (const auto& frameVc : result.value()) {
+                auto enc = frameVc.serialize(
+                    kcenon::container::value_container::serialization_format::msgpack);
+                if (enc.is_err()) {
+                    setGrpcErrorResponse(resp,
+                                         grpc_status_code::internal,
+                                         "failed to serialize MessagePack stream frame",
+                                         ErrorCode::SerializationError);
+                    resp.messages.clear();
+                    return resp;
+                }
+                resp.messages.push_back(std::move(enc).value());
+            }
+
+            resp.status = grpc_status{grpc_status_code::ok, ""};
             return resp;
         };
     }
@@ -523,6 +608,16 @@ void ServiceRpcServer::registerUnary(std::string fullMethod, RpcUnaryHandler han
     if (impl_->server) {
         impl_->server->register_unary(fullMethod,
                                       impl_->wrapHandler(fullMethod, std::move(handler)));
+    }
+}
+
+void ServiceRpcServer::registerServerStreaming(std::string fullMethod,
+                                               RpcServerStreamHandler handler) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->streamHandlers[fullMethod] = handler;
+    if (impl_->server) {
+        impl_->server->register_server_streaming(
+            fullMethod, impl_->wrapStreamHandler(fullMethod, std::move(handler)));
     }
 }
 
@@ -573,6 +668,9 @@ GameResult<void> ServiceRpcServer::start() {
     auto server = std::make_unique<kcenon::network::core::grpc_server>(std::move(cfg));
     for (const auto& [method, handler] : impl_->handlers) {
         server->register_unary(method, impl_->wrapHandler(method, handler));
+    }
+    for (const auto& [method, handler] : impl_->streamHandlers) {
+        server->register_server_streaming(method, impl_->wrapStreamHandler(method, handler));
     }
 
     server->enable_health_service();
@@ -714,6 +812,21 @@ struct ServiceRpcClient::Impl {
         }
         return GameResult<void>::ok(std::monostate{});
     }
+
+    GameResult<kcenon::network::core::grpc_client*> ensureConnectedClient() {
+        std::lock_guard<std::mutex> lock(connectMu);
+        if (!client || !client->is_connected()) {
+            if (!config.autoReconnect) {
+                return GameResult<kcenon::network::core::grpc_client*>::err(
+                    makeError(ErrorCode::RpcUnavailable, "gRPC client is not connected"));
+            }
+            auto connRes = connectLocked();
+            if (connRes.is_err()) {
+                return GameResult<kcenon::network::core::grpc_client*>::err(connRes.error());
+            }
+        }
+        return GameResult<kcenon::network::core::grpc_client*>::ok(client.get());
+    }
 };
 
 ServiceRpcClient::ServiceRpcClient(ServiceRpcClientConfig config)
@@ -763,20 +876,9 @@ GameResult<bool> ServiceRpcClient::checkHealth(std::string_view serviceName) con
 
 GameResult<kcenon::container::value_container> ServiceRpcClient::callUnary(
     const std::string& fullMethod, const kcenon::container::value_container& request) {
-    kcenon::network::core::grpc_client* rawClient = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(impl_->connectMu);
-        if (!impl_->client || !impl_->client->is_connected()) {
-            if (!impl_->config.autoReconnect) {
-                return GameResult<kcenon::container::value_container>::err(
-                    makeError(ErrorCode::RpcUnavailable, "gRPC client is not connected"));
-            }
-            auto connRes = impl_->connectLocked();
-            if (connRes.is_err()) {
-                return GameResult<kcenon::container::value_container>::err(connRes.error());
-            }
-        }
-        rawClient = impl_->client.get();
+    auto clientRes = impl_->ensureConnectedClient();
+    if (clientRes.is_err()) {
+        return GameResult<kcenon::container::value_container>::err(clientRes.error());
     }
 
     auto encoded =
@@ -798,7 +900,7 @@ GameResult<kcenon::container::value_container> ServiceRpcClient::callUnary(
     }
 
     GameMetrics::instance().incrementCounter("cgs_rpc_client_requests_total");
-    auto rpcRes = rawClient->call_unary(fullMethod, encoded.value(), metadata);
+    auto rpcRes = clientRes.value()->call_unary(fullMethod, encoded.value(), metadata);
     if (rpcRes.is_err()) {
         return GameResult<kcenon::container::value_container>::err(
             makeError(mapNetworkTransportError(rpcRes.error().code),
@@ -826,6 +928,303 @@ GameResult<kcenon::container::value_container> ServiceRpcClient::callUnary(
     }
 
     return GameResult<kcenon::container::value_container>::ok(std::move(outVc));
+}
+
+GameResult<std::vector<kcenon::container::value_container>> ServiceRpcClient::callServerStreaming(
+    const std::string& fullMethod, const kcenon::container::value_container& request) {
+    auto clientRes = impl_->ensureConnectedClient();
+    if (clientRes.is_err()) {
+        return GameResult<std::vector<kcenon::container::value_container>>::err(clientRes.error());
+    }
+
+    auto encoded =
+        request.serialize(kcenon::container::value_container::serialization_format::msgpack);
+    if (encoded.is_err()) {
+        return GameResult<std::vector<kcenon::container::value_container>>::err(
+            makeError(ErrorCode::SerializationError, "failed to serialize gRPC request"));
+    }
+
+    auto span = GameMetrics::instance().startSpan("rpc.stream:" + fullMethod);
+    struct SpanFinisher {
+        cgs::foundation::TraceSpan& ref;
+        ~SpanFinisher() { GameMetrics::instance().endSpan(ref); }
+    } spanGuard{span};
+
+    std::vector<std::pair<std::string, std::string>> metadata;
+    if (auto tp = span.traceparent(); !tp.empty()) {
+        metadata.emplace_back(std::string(kTraceparentHeader), std::move(tp));
+    }
+
+    GameMetrics::instance().incrementCounter("cgs_rpc_client_requests_total");
+    auto rpcRes = clientRes.value()->call_server_streaming(fullMethod, encoded.value(), metadata);
+    if (rpcRes.is_err()) {
+        return GameResult<std::vector<kcenon::container::value_container>>::err(
+            makeError(mapNetworkTransportError(rpcRes.error().code),
+                      fullMethod + ": " + rpcRes.error().message));
+    }
+
+    const auto& resp = rpcRes.value();
+    if (!resp.status.ok()) {
+        const auto exactCode = parseErrorCodeTrailer(resp.trailers, resp.metadata);
+        const ErrorCode ec = exactCode.value_or(mapGrpcStatusToErrorCode(resp.status.code));
+        return GameResult<std::vector<kcenon::container::value_container>>::err(makeError(
+            ec, resp.status.message.empty() ? fullMethod + " failed" : resp.status.message));
+    }
+
+    std::vector<kcenon::container::value_container> frames;
+    frames.reserve(resp.messages.size());
+    for (const auto& bytes : resp.messages) {
+        kcenon::container::value_container vc;
+        if (!bytes.empty()) {
+            auto dec =
+                vc.deserialize(std::span<const uint8_t>(bytes.data(), bytes.size()),
+                               kcenon::container::value_container::serialization_format::msgpack);
+            if (dec.is_err()) {
+                return GameResult<std::vector<kcenon::container::value_container>>::err(
+                    makeError(ErrorCode::InvalidBinaryData,
+                              "failed to decode MessagePack stream frame for " + fullMethod));
+            }
+        }
+        frames.push_back(std::move(vc));
+    }
+
+    return GameResult<std::vector<kcenon::container::value_container>>::ok(std::move(frames));
+}
+
+// ── PushStreamQueue ─────────────────────────────────────────────────────────
+
+PushStreamQueue::PushStreamQueue(std::size_t maxQueueSize)
+    : maxQueueSize_(maxQueueSize == 0 ? 1 : maxQueueSize) {}
+
+bool PushStreamQueue::enqueue(ServerPushFrame frame) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_) {
+            return false;
+        }
+        if (queue_.size() >= maxQueueSize_) {
+            dropped_.fetch_add(1, std::memory_order_relaxed);
+            GameMetrics::instance().incrementCounter("cgs_push_queue_dropped_total");
+            return false;
+        }
+        queue_.push_back(std::move(frame));
+    }
+    cv_.notify_one();
+    return true;
+}
+
+std::size_t PushStreamQueue::enqueueBatch(const ServerPushBatch& batch) {
+    std::size_t accepted = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_) {
+            return 0;
+        }
+        for (const auto& frame : batch.frames) {
+            if (queue_.size() >= maxQueueSize_) {
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+                GameMetrics::instance().incrementCounter("cgs_push_queue_dropped_total");
+                continue;
+            }
+            queue_.push_back(frame);
+            ++accepted;
+        }
+    }
+    if (accepted > 0) {
+        cv_.notify_all();
+    }
+    return accepted;
+}
+
+std::vector<ServerPushFrame> PushStreamQueue::drain(uint32_t maxFrames,
+                                                    std::chrono::milliseconds waitTimeout) {
+    const std::size_t limit = maxFrames == 0 ? 64u : static_cast<std::size_t>(maxFrames);
+    std::unique_lock<std::mutex> lock(mu_);
+    if (queue_.empty() && !stopped_ && waitTimeout.count() > 0) {
+        cv_.wait_for(lock, waitTimeout, [this] { return stopped_ || !queue_.empty(); });
+    }
+
+    std::vector<ServerPushFrame> out;
+    const std::size_t count = std::min(limit, queue_.size());
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        out.push_back(std::move(queue_.front()));
+        queue_.pop_front();
+    }
+    return out;
+}
+
+void PushStreamQueue::stop() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stopped_ = true;
+    }
+    cv_.notify_all();
+}
+
+void PushStreamQueue::reset() {
+    std::lock_guard<std::mutex> lock(mu_);
+    stopped_ = false;
+}
+
+std::size_t PushStreamQueue::pendingCount() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return queue_.size();
+}
+
+uint64_t PushStreamQueue::droppedCount() const noexcept {
+    return dropped_.load(std::memory_order_relaxed);
+}
+
+// ── Shared Push-Stream RPC Helpers & GatewayPushService ─────────────────────
+
+void registerPushStreamMethod(ServiceRpcServer& rpcServer,
+                              std::string fullMethod,
+                              PushStreamQueue& queue) {
+    rpcServer.registerServerStreaming(
+        std::move(fullMethod),
+        [&queue](const RpcCallContext& ctx, const kcenon::container::value_container& req)
+            -> GameResult<std::vector<kcenon::container::value_container>> {
+            const uint32_t maxFrames = rpc_codec::getU32(req, "max_frames", 64);
+            const uint32_t waitMs = std::min<uint32_t>(rpc_codec::getU32(req, "wait_ms", 50), 500);
+            auto drained = queue.drain(maxFrames, std::chrono::milliseconds(waitMs));
+
+            std::vector<kcenon::container::value_container> out;
+            out.reserve(drained.size());
+            for (auto& frame : drained) {
+                if (frame.traceparent.empty() && !ctx.traceparent.empty()) {
+                    frame.traceparent = ctx.traceparent;
+                }
+                kcenon::container::value_container vc;
+                rpc_codec::encodePushFrame(vc, "", frame);
+                out.push_back(std::move(vc));
+            }
+            return GameResult<std::vector<kcenon::container::value_container>>::ok(std::move(out));
+        });
+}
+
+GameResult<std::vector<ServerPushFrame>> pullPushStreamMethod(
+    ServiceRpcClient& rpcClient,
+    const std::string& fullMethod,
+    uint32_t maxFrames,
+    std::chrono::milliseconds waitTimeout) {
+    kcenon::container::value_container req;
+    rpc_codec::setU32(req, "max_frames", maxFrames);
+    const auto clampedWait = std::clamp<uint32_t>(
+        static_cast<uint32_t>(std::max<int64_t>(0, waitTimeout.count())), 0, 500);
+    rpc_codec::setU32(req, "wait_ms", clampedWait);
+
+    auto res = rpcClient.callServerStreaming(fullMethod, req);
+    if (res.is_err()) {
+        return GameResult<std::vector<ServerPushFrame>>::err(res.error());
+    }
+
+    std::vector<ServerPushFrame> frames;
+    frames.reserve(res.value().size());
+    for (const auto& vc : res.value()) {
+        frames.push_back(rpc_codec::decodePushFrame(vc));
+    }
+    return GameResult<std::vector<ServerPushFrame>>::ok(std::move(frames));
+}
+
+GatewayPushServer::GatewayPushServer(PushBatchHandler handler, ServiceRpcServerConfig rpcConfig)
+    : handler_(std::move(handler)), rpcServer_([&] {
+          if (rpcConfig.serviceName.empty() || rpcConfig.serviceName == "cgs.service") {
+              rpcConfig.serviceName = std::string(kServiceName);
+          }
+          return std::move(rpcConfig);
+      }()) {
+    rpcServer_.registerUnary(
+        kMethodGatewayPushFrames,
+        [this](const RpcCallContext& ctx, const kcenon::container::value_container& req)
+            -> GameResult<kcenon::container::value_container> {
+            if (!handler_) {
+                return GameResult<kcenon::container::value_container>::err(
+                    makeError(ErrorCode::RpcUnavailable, "gateway push handler unavailable"));
+            }
+            auto batch = rpc_codec::decodePushBatch(req);
+            for (auto& frame : batch.frames) {
+                if (frame.traceparent.empty() && !ctx.traceparent.empty()) {
+                    frame.traceparent = ctx.traceparent;
+                }
+            }
+            auto delivered = handler_(ctx, batch);
+            if (delivered.is_err()) {
+                return GameResult<kcenon::container::value_container>::err(delivered.error());
+            }
+            kcenon::container::value_container resp;
+            rpc_codec::setU64(resp, "delivered_count", delivered.value());
+            return GameResult<kcenon::container::value_container>::ok(std::move(resp));
+        });
+}
+
+GatewayPushServer::~GatewayPushServer() {
+    stop();
+}
+
+GameResult<void> GatewayPushServer::start() {
+    return rpcServer_.start();
+}
+
+void GatewayPushServer::stop() {
+    rpcServer_.stop();
+}
+
+bool GatewayPushServer::isRunning() const noexcept {
+    return rpcServer_.isRunning();
+}
+
+uint16_t GatewayPushServer::boundPort() const noexcept {
+    return rpcServer_.boundPort();
+}
+
+const std::string& GatewayPushServer::activeCertPath() const noexcept {
+    return rpcServer_.activeCertPath();
+}
+
+void GatewayPushServer::setServing(bool serving) {
+    rpcServer_.setServing(serving);
+}
+
+uint64_t GatewayPushServer::requestCount() const noexcept {
+    return rpcServer_.requestCount();
+}
+
+uint64_t GatewayPushServer::tracedRequestCount() const noexcept {
+    return rpcServer_.tracedRequestCount();
+}
+
+GatewayPushClient::GatewayPushClient(ServiceRpcClientConfig rpcConfig)
+    : rpcClient_(std::move(rpcConfig)) {}
+
+GatewayPushClient::~GatewayPushClient() {
+    disconnect();
+}
+
+GameResult<void> GatewayPushClient::connect() {
+    return rpcClient_.connect();
+}
+
+void GatewayPushClient::disconnect() {
+    rpcClient_.disconnect();
+}
+
+bool GatewayPushClient::isConnected() const noexcept {
+    return rpcClient_.isConnected();
+}
+
+GameResult<bool> GatewayPushClient::checkHealth() const {
+    return rpcClient_.checkHealth(GatewayPushServer::kServiceName);
+}
+
+GameResult<uint64_t> GatewayPushClient::pushFrames(const ServerPushBatch& batch) {
+    kcenon::container::value_container req;
+    rpc_codec::encodePushBatch(req, batch);
+    auto res = rpcClient_.callUnary(kMethodGatewayPushFrames, req);
+    if (res.is_err()) {
+        return GameResult<uint64_t>::err(res.error());
+    }
+    return GameResult<uint64_t>::ok(rpc_codec::getU64(res.value(), "delivered_count"));
 }
 
 }  // namespace cgs::service

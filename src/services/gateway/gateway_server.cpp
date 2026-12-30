@@ -297,6 +297,37 @@ GameResult<void> GatewayServer::initiateServerTransfer(SessionId sessionId,
     return GameResult<void>::ok(std::monostate{});
 }
 
+GameResult<void> GatewayServer::initiateGameNodeTransfer(SessionId sessionId,
+                                                         std::string targetGameNode,
+                                                         uint32_t targetInstanceId) {
+    if (!impl_->running.load()) {
+        return GameResult<void>::err(
+            makeError(ErrorCode::GatewayNotStarted, "gateway server is not running"));
+    }
+
+    if (targetGameNode.empty()) {
+        return GameResult<void>::err(
+            makeError(ErrorCode::InvalidArgument, "target game node cannot be empty"));
+    }
+
+    if (!impl_->sessions.beginMigration(
+            sessionId, "game", std::move(targetGameNode), targetInstanceId)) {
+        return GameResult<void>::err(makeError(ErrorCode::MigrationFailed,
+                                               "cannot begin migration (session not authenticated "
+                                               "or not found)"));
+    }
+
+    return GameResult<void>::ok(std::monostate{});
+}
+
+bool GatewayServer::assignGameNode(SessionId sessionId, std::string nodeId, uint32_t instanceId) {
+    return impl_->sessions.assignGameNode(sessionId, std::move(nodeId), instanceId);
+}
+
+std::optional<ClientSession> GatewayServer::findSessionByUserId(uint64_t userId) const {
+    return impl_->sessions.findSessionByUserId(userId);
+}
+
 // -- Maintenance --------------------------------------------------------------
 
 std::vector<SessionId> GatewayServer::cleanupIdleSessions() {

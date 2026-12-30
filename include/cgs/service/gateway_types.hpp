@@ -70,6 +70,16 @@ struct ClientSession {
     /// Identifier of the downstream service currently handling this client.
     std::string currentService;
 
+    /// Sticky GameServer node ID (e.g. "game-0") assigned to this session.
+    std::string assignedGameNode;
+
+    /// Game world/map instance ID on `assignedGameNode` (0 if unassigned).
+    uint32_t assignedInstanceId = 0;
+
+    /// Target node/instance stashed while an in-flight server transfer completes.
+    std::string pendingGameNode;
+    uint32_t pendingInstanceId = 0;
+
     /// When the connection was established.
     std::chrono::steady_clock::time_point connectedAt{};
 

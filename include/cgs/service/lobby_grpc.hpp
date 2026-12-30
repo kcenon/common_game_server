@@ -7,6 +7,7 @@
 #include "cgs/service/lobby_types.hpp"
 #include "cgs/service/service_rpc.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -29,6 +30,7 @@ class LobbyServer;
 /// - `/cgs.lobby.v1.LobbyService/ProcessMatchmaking`
 /// - `/cgs.lobby.v1.LobbyService/GetStats`
 /// - `/cgs.lobby.v1.LobbyService/ForwardClientFrame`
+/// - `/cgs.lobby.v1.LobbyService/StreamPushFrames`
 class LobbyGrpcServer {
 public:
     static constexpr std::string_view kServiceName = "cgs.lobby.v1.LobbyService";
@@ -46,6 +48,15 @@ public:
     /// Override default client-frame forwarding handler (default handles 0x0201 -> 0x0202).
     void setClientFrameHandler(ClientFrameHandler handler);
 
+    /// Enqueue a server-initiated frame onto the outbound push stream.
+    bool enqueuePushFrame(ServerPushFrame frame);
+
+    /// Enqueue a batch of server-initiated frames onto the outbound push stream.
+    std::size_t enqueuePushBatch(const ServerPushBatch& batch);
+
+    [[nodiscard]] std::size_t pendingPushCount() const;
+    [[nodiscard]] uint64_t droppedPushCount() const noexcept;
+
     [[nodiscard]] bool isRunning() const noexcept;
     [[nodiscard]] uint16_t boundPort() const noexcept;
     [[nodiscard]] const std::string& activeCertPath() const noexcept;
@@ -57,6 +68,7 @@ private:
     std::shared_ptr<LobbyServer> lobbyServer_;
     mutable std::mutex frameHandlerMu_;
     ClientFrameHandler frameHandler_;
+    PushStreamQueue pushQueue_;
     ServiceRpcServer rpcServer_;
 };
 
@@ -98,6 +110,11 @@ public:
 
     [[nodiscard]] cgs::foundation::GameResult<ForwardedFrameReply> forwardClientFrame(
         uint64_t sessionId, uint64_t userId, uint16_t opcode, const std::vector<uint8_t>& payload);
+
+    /// Pull queued outbound push frames from the server-streaming push RPC.
+    [[nodiscard]] cgs::foundation::GameResult<std::vector<ServerPushFrame>> pullPushStream(
+        uint32_t maxFrames = 64,
+        std::chrono::milliseconds waitTimeout = std::chrono::milliseconds(50));
 
 private:
     ServiceRpcClient rpcClient_;

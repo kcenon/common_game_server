@@ -13,8 +13,10 @@
 #include "cgs/foundation/game_result.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <kcenon/container/container.h>
 #include <memory>
@@ -143,6 +145,36 @@ struct ForwardedFrameReply {
 /// Custom handler for client frames forwarded by the Gateway over gRPC.
 using ClientFrameHandler = std::function<cgs::foundation::GameResult<ForwardedFrameReply>(
     uint64_t sessionId, uint64_t userId, uint16_t opcode, const std::vector<uint8_t>& payload)>;
+
+/// Server-initiated push frame sent from Game/Lobby through Gateway to clients.
+struct ServerPushFrame {
+    std::vector<uint64_t> targetSessionIds;
+    std::vector<uint64_t> targetUserIds;
+    uint16_t opcode = 0;
+    std::vector<uint8_t> payload;
+    std::string traceparent;
+
+    // Optional control directives for stateful routing and live migration.
+    std::string assignGameNode;
+    uint32_t assignInstanceId = 0;
+    bool initiateTransfer = false;
+    bool disconnectAfter = false;
+};
+
+/// Batch of server-initiated push frames tagged with the originating node ID.
+struct ServerPushBatch {
+    std::string sourceNodeId;
+    std::vector<ServerPushFrame> frames;
+};
+
+/// Server-streaming RPC handler returning 0 or more MessagePack frames.
+using RpcServerStreamHandler =
+    std::function<cgs::foundation::GameResult<std::vector<kcenon::container::value_container>>(
+        const RpcCallContext&, const kcenon::container::value_container&)>;
+
+/// Unary push-batch handler invoked by GatewayPushServer.
+using PushBatchHandler = std::function<cgs::foundation::GameResult<uint64_t>(
+    const RpcCallContext&, const ServerPushBatch&)>;
 
 // ── ValueContainer codec helpers (MessagePack-safe) ─────────────────────────
 
@@ -323,7 +355,114 @@ inline void setStringList(kcenon::container::value_container& vc,
     return out;
 }
 
+inline void setU64List(kcenon::container::value_container& vc,
+                       std::string_view prefix,
+                       const std::vector<uint64_t>& items) {
+    const std::string p(prefix);
+    setU32(vc, p + ".count", static_cast<uint32_t>(items.size()));
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        setU64(vc, p + "." + std::to_string(i), items[i]);
+    }
+}
+
+[[nodiscard]] inline std::vector<uint64_t> getU64List(const kcenon::container::value_container& vc,
+                                                      std::string_view prefix) {
+    const std::string p(prefix);
+    const auto count = getU32(vc, p + ".count", 0);
+    std::vector<uint64_t> out;
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        out.push_back(getU64(vc, p + "." + std::to_string(i)));
+    }
+    return out;
+}
+
+inline void encodePushFrame(kcenon::container::value_container& vc,
+                            std::string_view prefix,
+                            const ServerPushFrame& frame) {
+    const std::string p(prefix);
+    setU64List(vc, p + "session_ids", frame.targetSessionIds);
+    setU64List(vc, p + "user_ids", frame.targetUserIds);
+    setU16(vc, p + "opcode", frame.opcode);
+    setBytes(vc, p + "payload", frame.payload);
+    setString(vc, p + "traceparent", frame.traceparent);
+    setString(vc, p + "assign_game_node", frame.assignGameNode);
+    setU32(vc, p + "assign_instance_id", frame.assignInstanceId);
+    setBool(vc, p + "initiate_transfer", frame.initiateTransfer);
+    setBool(vc, p + "disconnect_after", frame.disconnectAfter);
+}
+
+[[nodiscard]] inline ServerPushFrame decodePushFrame(const kcenon::container::value_container& vc,
+                                                     std::string_view prefix = "") {
+    const std::string p(prefix);
+    ServerPushFrame frame;
+    frame.targetSessionIds = getU64List(vc, p + "session_ids");
+    frame.targetUserIds = getU64List(vc, p + "user_ids");
+    frame.opcode = getU16(vc, p + "opcode");
+    frame.payload = getBytes(vc, p + "payload");
+    frame.traceparent = getString(vc, p + "traceparent");
+    frame.assignGameNode = getString(vc, p + "assign_game_node");
+    frame.assignInstanceId = getU32(vc, p + "assign_instance_id");
+    frame.initiateTransfer = getBool(vc, p + "initiate_transfer");
+    frame.disconnectAfter = getBool(vc, p + "disconnect_after");
+    return frame;
+}
+
+inline void encodePushBatch(kcenon::container::value_container& vc, const ServerPushBatch& batch) {
+    setString(vc, "source_node_id", batch.sourceNodeId);
+    setU32(vc, "frame_count", static_cast<uint32_t>(batch.frames.size()));
+    for (std::size_t i = 0; i < batch.frames.size(); ++i) {
+        encodePushFrame(vc, "f." + std::to_string(i) + ".", batch.frames[i]);
+    }
+}
+
+[[nodiscard]] inline ServerPushBatch decodePushBatch(const kcenon::container::value_container& vc) {
+    ServerPushBatch batch;
+    batch.sourceNodeId = getString(vc, "source_node_id");
+    const auto count = getU32(vc, "frame_count", 0);
+    batch.frames.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        batch.frames.push_back(decodePushFrame(vc, "f." + std::to_string(i) + "."));
+    }
+    return batch;
+}
+
 }  // namespace rpc_codec
+
+// ── PushStreamQueue ─────────────────────────────────────────────────────────
+
+/// Thread-safe bounded outbound queue backing server-streaming push RPCs.
+class PushStreamQueue {
+public:
+    explicit PushStreamQueue(std::size_t maxQueueSize = 4096);
+
+    /// Enqueue a push frame. Drops and counts overflow when full.
+    bool enqueue(ServerPushFrame frame);
+
+    /// Enqueue every frame in a batch, returning the number accepted.
+    std::size_t enqueueBatch(const ServerPushBatch& batch);
+
+    /// Block up to `waitTimeout` until frames arrive or stopped, then drain up to `maxFrames`.
+    [[nodiscard]] std::vector<ServerPushFrame> drain(uint32_t maxFrames,
+                                                     std::chrono::milliseconds waitTimeout);
+
+    /// Wake all waiters cleanly so streams flush and exit on shutdown.
+    void stop();
+
+    /// Clear stopped flag so the queue can be reused after restart.
+    void reset();
+
+    [[nodiscard]] std::size_t pendingCount() const;
+    [[nodiscard]] uint64_t droppedCount() const noexcept;
+
+private:
+    std::size_t maxQueueSize_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<ServerPushFrame> queue_;
+    bool stopped_ = false;
+    std::atomic<uint64_t> dropped_{0};
+};
 
 // ── ServiceRpcServer ────────────────────────────────────────────────────────
 
@@ -338,6 +477,9 @@ public:
 
     /// Register a unary RPC method (e.g. "/cgs.auth.v1.AuthService/Login").
     void registerUnary(std::string fullMethod, RpcUnaryHandler handler);
+
+    /// Register a server-streaming RPC method returning multiple MessagePack frames.
+    void registerServerStreaming(std::string fullMethod, RpcServerStreamHandler handler);
 
     /// Start listening over HTTP/2 + TLS (ALPN "h2") with gRPC Health and Reflection.
     [[nodiscard]] cgs::foundation::GameResult<void> start();
@@ -395,9 +537,73 @@ public:
     [[nodiscard]] cgs::foundation::GameResult<kcenon::container::value_container> callUnary(
         const std::string& fullMethod, const kcenon::container::value_container& request);
 
+    /// Execute a server-streaming RPC receiving zero or more MessagePack frames.
+    [[nodiscard]] cgs::foundation::GameResult<std::vector<kcenon::container::value_container>>
+    callServerStreaming(const std::string& fullMethod,
+                        const kcenon::container::value_container& request);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+// ── Shared Push-Stream RPC Helpers & GatewayPushService ─────────────────────
+
+/// Register a standard `StreamPushFrames` server-streaming handler backed by `queue`.
+void registerPushStreamMethod(ServiceRpcServer& rpcServer,
+                              std::string fullMethod,
+                              PushStreamQueue& queue);
+
+/// Pull pending `ServerPushFrame` items from a downstream `StreamPushFrames` RPC.
+[[nodiscard]] cgs::foundation::GameResult<std::vector<ServerPushFrame>> pullPushStreamMethod(
+    ServiceRpcClient& rpcClient,
+    const std::string& fullMethod,
+    uint32_t maxFrames = 64,
+    std::chrono::milliseconds waitTimeout = std::chrono::milliseconds(50));
+
+/// Exposes `/cgs.gateway.v1.GatewayPushService/PushFrames` for reverse batch pushes.
+class GatewayPushServer {
+public:
+    static constexpr std::string_view kServiceName = "cgs.gateway.v1.GatewayPushService";
+
+    GatewayPushServer(PushBatchHandler handler, ServiceRpcServerConfig rpcConfig = {});
+    ~GatewayPushServer();
+
+    GatewayPushServer(const GatewayPushServer&) = delete;
+    GatewayPushServer& operator=(const GatewayPushServer&) = delete;
+
+    [[nodiscard]] cgs::foundation::GameResult<void> start();
+    void stop();
+    [[nodiscard]] bool isRunning() const noexcept;
+    [[nodiscard]] uint16_t boundPort() const noexcept;
+    [[nodiscard]] const std::string& activeCertPath() const noexcept;
+    void setServing(bool serving);
+    [[nodiscard]] uint64_t requestCount() const noexcept;
+    [[nodiscard]] uint64_t tracedRequestCount() const noexcept;
+
+private:
+    PushBatchHandler handler_;
+    ServiceRpcServer rpcServer_;
+};
+
+/// Persistent client for pushing frame batches directly into a GatewayPushServer.
+class GatewayPushClient {
+public:
+    explicit GatewayPushClient(ServiceRpcClientConfig rpcConfig);
+    ~GatewayPushClient();
+
+    GatewayPushClient(const GatewayPushClient&) = delete;
+    GatewayPushClient& operator=(const GatewayPushClient&) = delete;
+
+    [[nodiscard]] cgs::foundation::GameResult<void> connect();
+    void disconnect();
+    [[nodiscard]] bool isConnected() const noexcept;
+    [[nodiscard]] cgs::foundation::GameResult<bool> checkHealth() const;
+
+    [[nodiscard]] cgs::foundation::GameResult<uint64_t> pushFrames(const ServerPushBatch& batch);
+
+private:
+    ServiceRpcClient rpcClient_;
 };
 
 }  // namespace cgs::service

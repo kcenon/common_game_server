@@ -18,6 +18,7 @@
 #include "cgs/service/service_rpc.hpp"
 #include "cgs/service/service_runner.hpp"
 
+#include <cctype>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -26,6 +27,21 @@
 #include <vector>
 
 namespace {
+
+struct NamedGameEndpoint {
+    std::string nodeId;
+    cgs::service::RpcEndpoint endpoint;
+};
+
+std::string trimWhitespace(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
+    return std::string(sv);
+}
 
 std::vector<cgs::service::RpcEndpoint> parseEndpointList(const std::string& csv,
                                                          const std::string& fallback) {
@@ -40,6 +56,39 @@ std::vector<cgs::service::RpcEndpoint> parseEndpointList(const std::string& csv,
     if (out.empty()) {
         if (auto ep = cgs::service::parseRpcEndpoint(fallback); ep.has_value()) {
             out.push_back(std::move(*ep));
+        }
+    }
+    return out;
+}
+
+std::vector<NamedGameEndpoint> parseNamedGameEndpoints(const std::string& csv,
+                                                       const std::string& fallback) {
+    std::vector<NamedGameEndpoint> out;
+    std::stringstream ss(csv.empty() ? fallback : csv);
+    std::string token;
+    std::size_t idx = 0;
+    while (std::getline(ss, token, ',')) {
+        auto trimmed = trimWhitespace(token);
+        if (trimmed.empty()) {
+            continue;
+        }
+        std::string nodeId;
+        std::string epRaw = trimmed;
+        if (auto eq = trimmed.find('='); eq != std::string::npos) {
+            nodeId = trimWhitespace(std::string_view(trimmed).substr(0, eq));
+            epRaw = trimWhitespace(std::string_view(trimmed).substr(eq + 1));
+        }
+        if (auto ep = cgs::service::parseRpcEndpoint(epRaw); ep.has_value()) {
+            if (nodeId.empty()) {
+                nodeId = "game-" + std::to_string(idx);
+            }
+            out.push_back(NamedGameEndpoint{std::move(nodeId), std::move(*ep)});
+            ++idx;
+        }
+    }
+    if (out.empty()) {
+        if (auto ep = cgs::service::parseRpcEndpoint(fallback); ep.has_value()) {
+            out.push_back(NamedGameEndpoint{"game-0", std::move(*ep)});
         }
     }
     return out;
@@ -196,19 +245,24 @@ int main(int argc, char* argv[]) {
     auto lobbyClient = std::make_shared<cgs::service::LobbyGrpcClient>(lobbyRpcCfg);
 
     auto gameEpsStr = config.get<std::string>("gateway.rpc.game_endpoints");
-    cgs::service::ServiceRpcClientConfig gameRpcCfg;
-    gameRpcCfg.clientId = "gateway-game-client";
-    gameRpcCfg.endpoints =
-        parseEndpointList(gameEpsStr.is_ok() ? gameEpsStr.value() : "", "127.0.0.1:9010");
-    gameRpcCfg.lbPolicy = cgs::service::RpcLoadBalancePolicy::RoundRobin;
-    gameRpcCfg.tls = rpcTls;
-    auto gameClient = std::make_shared<cgs::service::GameGrpcClient>(gameRpcCfg);
+    const auto namedGameEps =
+        parseNamedGameEndpoints(gameEpsStr.is_ok() ? gameEpsStr.value() : "", "127.0.0.1:9010");
+    std::vector<std::pair<std::string, std::shared_ptr<cgs::service::GameGrpcClient>>> gameNodes;
+    gameNodes.reserve(namedGameEps.size());
+    for (const auto& entry : namedGameEps) {
+        cgs::service::ServiceRpcClientConfig nodeRpcCfg;
+        nodeRpcCfg.clientId = "gateway-" + entry.nodeId + "-client";
+        nodeRpcCfg.endpoints = {entry.endpoint};
+        nodeRpcCfg.tls = rpcTls;
+        auto nodeClient = std::make_shared<cgs::service::GameGrpcClient>(nodeRpcCfg);
+        (void)nodeClient->connect();
+        gameNodes.emplace_back(entry.nodeId, std::move(nodeClient));
+    }
 
     // Best-effort initial connect; autoReconnect handles lazy connection if
     // downstream pods finish starting after the gateway.
     (void)authClient->connect();
     (void)lobbyClient->connect();
-    (void)gameClient->connect();
 
     auto gwConfig = buildGatewayConfig(config);
     auto gateway = std::make_shared<cgs::service::GatewayServer>(gwConfig, authClient);
@@ -233,7 +287,10 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    cgs::service::GatewayNetworkRuntime runtime(gateway, netCfg, gameClient, lobbyClient);
+    cgs::service::GatewayNetworkRuntime runtime(gateway, netCfg, nullptr, lobbyClient);
+    for (const auto& [nodeId, nodeClient] : gameNodes) {
+        runtime.registerGameNode(nodeId, nodeClient);
+    }
     auto runtimeRes = runtime.start();
     if (runtimeRes.is_err()) {
         std::cerr << "Failed to start gateway network runtime: " << runtimeRes.error().message
@@ -247,7 +304,12 @@ int main(int argc, char* argv[]) {
     (void)bootstrap.registerShutdownHook("health_stop",
                                          [&](std::chrono::milliseconds) { health.stop(); });
     (void)bootstrap.registerShutdownHook("rpc_clients_disconnect", [&](std::chrono::milliseconds) {
-        gameClient->disconnect();
+        for (const auto& [nodeId, nodeClient] : gameNodes) {
+            (void)nodeId;
+            if (nodeClient) {
+                nodeClient->disconnect();
+            }
+        }
         lobbyClient->disconnect();
         authClient->disconnect();
     });

@@ -3,6 +3,7 @@
 add_library(cgs_service_gateway
     token_bucket.cpp
     route_table.cpp
+    game_node_router.cpp
     gateway_session_manager.cpp
     gateway_server.cpp
     gateway_network_runtime.cpp

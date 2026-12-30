@@ -22,6 +22,7 @@
 #include <kcenon/network/facade/tcp_facade.h>
 #include <kcenon/network/interfaces/connection_observer.h>
 #include <kcenon/network/interfaces/i_protocol_client.h>
+#include <kcenon/network/result.h>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -42,9 +43,120 @@ constexpr auto kStartupDelay = std::chrono::milliseconds(200);
 // Number of messages for benchmark
 constexpr std::size_t kWarmupCount = 1000;
 constexpr std::size_t kBenchmarkCount = 100000;
+// Keep unacknowledged bytes well under kcenon::network's 1 MiB per-connection
+// send_queue ceiling while preserving deep pipelining.
+constexpr std::size_t kMaxInFlightFrames = 8192;
 
 // Minimum acceptable throughput (msg/sec)
 constexpr double kMinThroughput = 305000.0;
+
+struct ClientSendState {
+    std::atomic<std::size_t> backpressureDrops{0};
+    std::atomic<int> unexpectedError{0};
+};
+
+bool sendSingleWithBackpressureRetry(
+    const std::shared_ptr<interfaces::i_protocol_client>& client,
+    const std::vector<uint8_t>& wireData,
+    ClientSendState& state,
+    std::chrono::steady_clock::time_point deadline) {
+    uint32_t retries = 0;
+    for (;;) {
+        const int asyncErr = state.unexpectedError.load(std::memory_order_relaxed);
+        if (asyncErr != 0) {
+            ADD_FAILURE() << "Unexpected async TCP client error: " << asyncErr;
+            return false;
+        }
+
+        auto copy = wireData;
+        auto res = client->send(std::move(copy));
+        if (res.is_ok()) {
+            return true;
+        }
+
+        if (res.error().code != kcenon::network::error_code::backpressure_saturated) {
+            ADD_FAILURE() << "Unexpected TCP send error (" << res.error().code
+                          << "): " << res.error().message;
+            return false;
+        }
+
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ADD_FAILURE() << "Timed out waiting for TCP backpressure to clear";
+            return false;
+        }
+
+        ++retries;
+        if ((retries & 63u) == 0u) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        } else {
+            std::this_thread::yield();
+        }
+    }
+}
+
+bool sendBatchAndAwait(const std::shared_ptr<interfaces::i_protocol_client>& client,
+                       const std::vector<uint8_t>& wireData,
+                       std::size_t batchCount,
+                       std::size_t baseReceivedCount,
+                       const std::atomic<std::size_t>& serverRecvCount,
+                       std::mutex& countMutex,
+                       std::condition_variable& countCV,
+                       ClientSendState& state,
+                       std::chrono::steady_clock::duration timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const std::size_t targetCount = baseReceivedCount + batchCount;
+    std::size_t sentCount = 0;
+
+    auto drainDropped = [&]() {
+        const auto dropped = state.backpressureDrops.exchange(0, std::memory_order_relaxed);
+        if (dropped > 0) {
+            sentCount = (sentCount > dropped) ? (sentCount - dropped) : 0;
+        }
+        return dropped > 0;
+    };
+
+    while (serverRecvCount.load(std::memory_order_relaxed) < targetCount) {
+        drainDropped();
+
+        if (sentCount < batchCount) {
+            const auto currentTotal = serverRecvCount.load(std::memory_order_relaxed);
+            const auto recvInBatch =
+                (currentTotal > baseReceivedCount) ? (currentTotal - baseReceivedCount) : 0;
+            if (sentCount > recvInBatch && (sentCount - recvInBatch) >= kMaxInFlightFrames) {
+                std::this_thread::yield();
+            } else {
+                if (!sendSingleWithBackpressureRetry(client, wireData, state, deadline)) {
+                    return false;
+                }
+                ++sentCount;
+                continue;
+            }
+        } else {
+            std::unique_lock<std::mutex> lock(countMutex);
+            (void)countCV.wait_for(lock, std::chrono::milliseconds(5), [&] {
+                return serverRecvCount.load(std::memory_order_relaxed) >= targetCount ||
+                       state.backpressureDrops.load(std::memory_order_relaxed) > 0 ||
+                       state.unexpectedError.load(std::memory_order_relaxed) != 0;
+            });
+        }
+
+        if (const int asyncErr = state.unexpectedError.load(std::memory_order_relaxed);
+            asyncErr != 0) {
+            ADD_FAILURE() << "Unexpected async TCP client error: " << asyncErr;
+            return false;
+        }
+
+        if (std::chrono::steady_clock::now() >= deadline) {
+            const auto currentTotal = serverRecvCount.load(std::memory_order_relaxed);
+            const auto recvInBatch =
+                (currentTotal > baseReceivedCount) ? (currentTotal - baseReceivedCount) : 0;
+            ADD_FAILURE() << "Timed out. Server received " << recvInBatch << "/" << batchCount;
+            return false;
+        }
+    }
+
+    return true;
+}
 
 }  // anonymous namespace
 
@@ -106,6 +218,7 @@ TEST_F(NetworkThroughputTest, TCPMessageThroughput) {
     std::promise<void> connectedPromise;
     auto connectedFuture = connectedPromise.get_future();
     std::once_flag connectedOnce;
+    ClientSendState sendState;
 
     auto adapter = std::make_shared<interfaces::callback_adapter>();
     adapter
@@ -113,7 +226,13 @@ TEST_F(NetworkThroughputTest, TCPMessageThroughput) {
             [&]() { std::call_once(connectedOnce, [&] { connectedPromise.set_value(); }); })
         .on_receive([](std::span<const uint8_t> /*data*/) {})
         .on_disconnected([](std::optional<std::string_view> /*reason*/) {})
-        .on_error([](std::error_code /*ec*/) {});
+        .on_error([&](std::error_code ec) {
+            if (ec.value() == kcenon::network::error_code::backpressure_saturated) {
+                sendState.backpressureDrops.fetch_add(1, std::memory_order_relaxed);
+            } else if (ec) {
+                sendState.unexpectedError.store(ec.value(), std::memory_order_relaxed);
+            }
+        });
 
     client->set_observer(adapter);
     auto startRes = client->start("127.0.0.1", kBenchmarkPort);
@@ -132,42 +251,31 @@ TEST_F(NetworkThroughputTest, TCPMessageThroughput) {
     auto wireData = msg.serialize();
 
     // ── Warmup phase ─────────────────────────────────────────────────────────
-    for (std::size_t i = 0; i < kWarmupCount; ++i) {
-        auto copy = wireData;
-        (void)client->send(std::move(copy));
-    }
-
-    // Wait for server to process all warmup messages
-    {
-        std::unique_lock<std::mutex> lock(countMutex);
-        auto ok = countCV.wait_for(lock, std::chrono::seconds(10), [&] {
-            return serverRecvCount.load(std::memory_order_relaxed) >= kWarmupCount;
-        });
-        ASSERT_TRUE(ok) << "Warmup timed out. Server received " << serverRecvCount.load() << "/"
-                        << kWarmupCount;
-    }
+    ASSERT_TRUE(sendBatchAndAwait(client,
+                                  wireData,
+                                  kWarmupCount,
+                                  0,
+                                  serverRecvCount,
+                                  countMutex,
+                                  countCV,
+                                  sendState,
+                                  std::chrono::seconds(10)));
 
     // ── Benchmark phase ──────────────────────────────────────────────────────
-    // Reset the counter for accurate measurement
     serverRecvCount.store(kWarmupCount, std::memory_order_relaxed);
-    const std::size_t targetCount = kWarmupCount + kBenchmarkCount;
+    sendState.backpressureDrops.store(0, std::memory_order_relaxed);
 
     auto start = std::chrono::high_resolution_clock::now();
 
-    for (std::size_t i = 0; i < kBenchmarkCount; ++i) {
-        auto copy = wireData;
-        (void)client->send(std::move(copy));
-    }
-
-    // Wait for server to process all benchmark messages
-    {
-        std::unique_lock<std::mutex> lock(countMutex);
-        auto ok = countCV.wait_for(lock, std::chrono::seconds(60), [&] {
-            return serverRecvCount.load(std::memory_order_relaxed) >= targetCount;
-        });
-        ASSERT_TRUE(ok) << "Benchmark timed out. Server received "
-                        << serverRecvCount.load() - kWarmupCount << "/" << kBenchmarkCount;
-    }
+    ASSERT_TRUE(sendBatchAndAwait(client,
+                                  wireData,
+                                  kBenchmarkCount,
+                                  kWarmupCount,
+                                  serverRecvCount,
+                                  countMutex,
+                                  countCV,
+                                  sendState,
+                                  std::chrono::seconds(30)));
 
     auto end = std::chrono::high_resolution_clock::now();
     auto elapsed = std::chrono::duration<double>(end - start);

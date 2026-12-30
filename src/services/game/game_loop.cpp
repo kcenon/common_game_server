@@ -18,9 +18,22 @@ void GameLoop::setTickCallback(TickCallback callback) {
     tickCallback_ = std::move(callback);
 }
 
+void GameLoop::setIdleCallback(IdleCallback callback) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    idleCallback_ = std::move(callback);
+}
+
 void GameLoop::setMetricsCallback(MetricsCallback callback) {
     std::lock_guard<std::mutex> lock(callbackMutex_);
     metricsCallback_ = std::move(callback);
+}
+
+void GameLoop::wake() {
+    {
+        std::lock_guard<std::mutex> lock(sleepMutex_);
+        wakeRequested_.store(true, std::memory_order_release);
+    }
+    sleepCV_.notify_one();
 }
 
 bool GameLoop::start() {
@@ -34,7 +47,11 @@ bool GameLoop::start() {
 }
 
 void GameLoop::stop() {
-    running_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(sleepMutex_);
+        running_.store(false, std::memory_order_release);
+    }
+    sleepCV_.notify_all();
     if (thread_.joinable()) {
         thread_.join();
     }
@@ -87,13 +104,48 @@ void GameLoop::run() {
             }
         }
 
-        // Sleep until next tick, but skip if we already overran.
-        auto now = std::chrono::steady_clock::now();
-        if (now < nextTick) {
-            std::this_thread::sleep_until(nextTick);
-        } else {
-            // Overrun: reset the target to avoid cascading catch-up.
-            nextTick = now;
+        // Sleep until next tick, waking early if wake() requests idle processing.
+        for (;;) {
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= nextTick) {
+                break;
+            }
+
+            bool woken = false;
+            {
+                std::unique_lock<std::mutex> lock(sleepMutex_);
+                woken = sleepCV_.wait_until(lock, nextTick, [this] {
+                    return !running_.load(std::memory_order_acquire) ||
+                           wakeRequested_.load(std::memory_order_acquire);
+                });
+                if (woken) {
+                    wakeRequested_.store(false, std::memory_order_release);
+                }
+            }
+
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            if (woken) {
+                IdleCallback idleCb;
+                {
+                    std::lock_guard<std::mutex> lock(callbackMutex_);
+                    idleCb = idleCallback_;
+                }
+                if (idleCb) {
+                    idleCb();
+                }
+            }
+        }
+
+        // Overrun: reset the target if behind by a full frame to avoid cascading catch-up.
+        const auto afterSleep = std::chrono::steady_clock::now();
+        if (afterSleep - nextTick > targetFrameTime_) {
+            nextTick = afterSleep;
         }
     }
 }

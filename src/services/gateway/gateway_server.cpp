@@ -225,10 +225,10 @@ GameResult<void> GatewayServer::handleConnect(SessionId sessionId, std::string r
 
 void GatewayServer::handleDisconnect(SessionId sessionId) {
     auto session = impl_->sessions.getSession(sessionId);
-    if (session.has_value()) {
+    impl_->sessions.removeSession(sessionId);
+    if (session.has_value() && !impl_->sessions.hasSessionsFromAddress(session->remoteAddress)) {
         impl_->rateLimiter.remove(session->remoteAddress);
     }
-    impl_->sessions.removeSession(sessionId);
 }
 
 GameResult<GatewayAction> GatewayServer::handleMessage(SessionId sessionId,

@@ -418,3 +418,64 @@ TEST(GameJobSchedulerTest, ScheduleAfterReturnsCorrectErrorCode) {
     EXPECT_EQ(cgs::foundation::errorCode(result.error()), ErrorCode::JobNotFound);
     EXPECT_EQ(result.error().module, "Thread");
 }
+
+// ---------------------------------------------------------------------------
+// Bounded completed-job metadata lifecycle
+// ---------------------------------------------------------------------------
+
+TEST(GameJobSchedulerTest, WaitEvictsCompletedJobMetadata) {
+    GameJobScheduler scheduler(2);
+    auto job = scheduler.schedule([] {});
+    ASSERT_TRUE(job.is_ok());
+    ASSERT_TRUE(scheduler.wait(job.value()).is_ok());
+
+    EXPECT_EQ(scheduler.trackedJobCount(), 0u);
+    // Immediate cancel after wait still preserves JobCancelled semantics.
+    auto cancelRes = scheduler.cancel(job.value());
+    ASSERT_TRUE(cancelRes.is_err());
+    EXPECT_EQ(cgs::foundation::errorCode(cancelRes.error()), ErrorCode::JobCancelled);
+}
+
+TEST(GameJobSchedulerTest, BoundedMetadataAcross100kJobs) {
+    constexpr std::size_t kRetentionCap = 4096;
+    constexpr int kFireAndForgetJobs = 90000;
+    constexpr int kAwaitedRounds = 10;
+    constexpr int kAwaitedPerRound = 1000;  // <= kRetentionCap so every ID remains awaitable
+
+    GameJobScheduler scheduler(4, kRetentionCap);
+    EXPECT_EQ(scheduler.maxRetainedCompletedJobs(), kRetentionCap);
+
+    std::atomic<int> executed{0};
+
+    // 1. Awaited rounds verify wait() cleans metadata maps completely.
+    for (int round = 0; round < kAwaitedRounds; ++round) {
+        std::vector<GameJobScheduler::JobId> awaitedIds;
+        awaitedIds.reserve(kAwaitedPerRound);
+        for (int i = 0; i < kAwaitedPerRound; ++i) {
+            auto res = scheduler.schedule([&] { executed.fetch_add(1, std::memory_order_relaxed); });
+            ASSERT_TRUE(res.is_ok());
+            awaitedIds.push_back(res.value());
+        }
+        for (auto id : awaitedIds) {
+            ASSERT_TRUE(scheduler.wait(id).is_ok());
+        }
+        EXPECT_EQ(scheduler.trackedJobCount(), 0u);
+    }
+
+    // 2. Fire-and-forget jobs that are never awaited stay bounded by kRetentionCap.
+    for (int i = 0; i < kFireAndForgetJobs; ++i) {
+        auto res = scheduler.schedule([&] { executed.fetch_add(1, std::memory_order_relaxed); });
+        ASSERT_TRUE(res.is_ok());
+    }
+
+    // Wait briefly for remaining fire-and-forget jobs to settle.
+    const int totalExpected = kFireAndForgetJobs + (kAwaitedRounds * kAwaitedPerRound);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (executed.load(std::memory_order_relaxed) < totalExpected &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+
+    EXPECT_EQ(executed.load(std::memory_order_relaxed), totalExpected);
+    EXPECT_LE(scheduler.trackedJobCount(), kRetentionCap);
+}

@@ -536,3 +536,78 @@ TEST(DistributedMeshIntegrationTest, FullFiveServiceClusterEndToEnd) {
     dbRpc.stop();
     dbProxyServer->stop();
 }
+
+TEST(DistributedMeshRateLimitTest, TwoTCPSessionsSharePerIpGatewayBucket) {
+    auto userRepo = std::make_shared<InMemoryUserRepository>();
+    auto tokenStore = std::make_shared<InMemoryTokenStore>();
+    AuthConfig authCfg;
+    authCfg.signingKey = "rate-limit-test-key-at-least-32-bytes-long!";
+    auto authServer = std::make_shared<AuthServer>(authCfg, userRepo, tokenStore);
+
+    GatewayConfig gwCfg;
+    gwCfg.maxConnections = 64;
+    gwCfg.rateLimitCapacity = 3;
+    gwCfg.rateLimitRefillRate = 1;
+    gwCfg.authTimeout = std::chrono::seconds{30};
+    gwCfg.idleTimeout = std::chrono::seconds{60};
+
+    auto gateway = std::make_shared<GatewayServer>(gwCfg, authServer);
+    gateway->addRoute(0x0300, 0x03FF, "chat", false);
+    ASSERT_TRUE(gateway->start().is_ok());
+
+    GatewayNetworkConfig netCfg;
+    netCfg.enableTcp = true;
+    netCfg.tcpPort = 0;
+
+    GatewayNetworkRuntime runtime(gateway, netCfg);
+    runtime.networkManager().registerHandler(0x0350, [&](SessionId sid, const NetworkMessage& msg) {
+        auto res = gateway->handleMessage(sid, msg.opcode, msg.payload);
+        if (res.is_err() &&
+            cgs::foundation::errorCode(res.error()) == ErrorCode::GatewayRateLimited) {
+            NetworkMessage reply;
+            reply.opcode = 0x03FF;
+            (void)runtime.networkManager().send(sid, reply);
+            return;
+        }
+        if (res.is_ok()) {
+            NetworkMessage reply;
+            reply.opcode = 0x0351;
+            (void)runtime.networkManager().send(sid, reply);
+        }
+    });
+    ASSERT_TRUE(runtime.start().is_ok());
+
+    const uint16_t port = runtime.boundPort(Protocol::TCP);
+    ASSERT_GT(port, 0u);
+
+    MeshClient c1;
+    MeshClient c2;
+    ASSERT_TRUE(c1.connectTcp(port));
+    ASSERT_TRUE(c2.connectTcp(port));
+
+    // Wait briefly for both sessions to register on GatewayServer.
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (gateway->stats().totalConnections < 2u &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(gateway->stats().totalConnections, 2u);
+
+    // Exhaust the 3-token 127.0.0.1 bucket using c1 (2) + c2 (1).
+    ASSERT_TRUE(c1.sendString(0x0350, "a"));
+    ASSERT_TRUE(c1.waitForMessage().has_value());
+    ASSERT_TRUE(c1.sendString(0x0350, "b"));
+    ASSERT_TRUE(c1.waitForMessage().has_value());
+    ASSERT_TRUE(c2.sendString(0x0350, "c"));
+    ASSERT_TRUE(c2.waitForMessage().has_value());
+
+    // 4th message on c2 hits the shared 127.0.0.1 rate-limit bucket -> 0x03FF.
+    ASSERT_TRUE(c2.sendString(0x0350, "d"));
+    auto throttled = c2.waitForMessage();
+    ASSERT_TRUE(throttled.has_value());
+    EXPECT_EQ(throttled->opcode, 0x03FFu);
+    EXPECT_GE(gateway->stats().rateLimitHits, 1u);
+
+    runtime.stop();
+    gateway->stop();
+}

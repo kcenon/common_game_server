@@ -6,6 +6,7 @@
 // kcenon facade headers (hidden behind PIMPL)
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -400,7 +401,7 @@ struct GameNetworkManager::Impl {
                 internal.txQueue = std::make_shared<SessionTxQueue>();
                 internal.info.id = sid;
                 internal.info.protocol = protocol;
-                internal.info.remoteAddress = kcId;
+                internal.info.remoteAddress = GameNetworkManager::extractPeerHost(kcId);
                 internal.info.connectedAt = now;
                 internal.info.lastActivity = now;
 
@@ -918,6 +919,46 @@ std::optional<SessionInfo> GameNetworkManager::sessionInfo(SessionId id) const {
 std::size_t GameNetworkManager::sessionCount() const {
     std::shared_lock lock(impl_->sessionMutex);
     return impl_->sessions.size();
+}
+
+std::string GameNetworkManager::extractPeerHost(std::string_view sessionId) {
+    if (sessionId.empty()) {
+        return {};
+    }
+
+    std::string_view endpoint = sessionId;
+    if (auto atPos = endpoint.rfind('@'); atPos != std::string_view::npos) {
+        endpoint = endpoint.substr(atPos + 1);
+    }
+
+    if (endpoint.empty()) {
+        return std::string(sessionId);
+    }
+
+    // Bracketed IPv6 endpoint: [::1]:port or [::1]
+    if (endpoint.front() == '[') {
+        auto closeBracket = endpoint.find(']');
+        if (closeBracket != std::string_view::npos && closeBracket > 1) {
+            return std::string(endpoint.substr(1, closeBracket - 1));
+        }
+        return std::string(sessionId);
+    }
+
+    // Strip trailing :<port> only when there is a single colon (IPv4/hostname)
+    // and the suffix is all numeric digits.
+    const auto firstColon = endpoint.find(':');
+    const auto lastColon = endpoint.rfind(':');
+    if (firstColon != std::string_view::npos && firstColon == lastColon && firstColon > 0 &&
+        lastColon + 1 < endpoint.size()) {
+        const auto portPart = endpoint.substr(lastColon + 1);
+        const bool allDigits = std::all_of(
+            portPart.begin(), portPart.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+        if (allDigits) {
+            return std::string(endpoint.substr(0, firstColon));
+        }
+    }
+
+    return std::string(endpoint);
 }
 
 }  // namespace cgs::foundation

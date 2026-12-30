@@ -156,6 +156,17 @@ std::size_t GatewaySessionManager::sessionCount(ClientState state) const {
     return count;
 }
 
+bool GatewaySessionManager::hasSessionsFromAddress(std::string_view remoteAddress) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    for (const auto& [id, session] : sessions_) {
+        if (session.remoteAddress == remoteAddress) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<cgs::foundation::SessionId> GatewaySessionManager::findIdleSessions(
     std::chrono::seconds idleTimeout) const {
     std::lock_guard<std::mutex> lock(mutex_);

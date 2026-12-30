@@ -27,8 +27,14 @@
 #include "cgs/service/map_instance_manager.hpp"
 
 #include <atomic>
+#include <functional>
+#include <future>
+#include <kcenon/thread/concurrent/concurrent_queue.h>
 #include <mutex>
+#include <shared_mutex>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace cgs::service {
 
@@ -40,6 +46,11 @@ using cgs::foundation::PlayerId;
 // -- Impl --------------------------------------------------------------------
 
 struct GameServer::Impl {
+    struct WorldCommand {
+        std::function<void()> execute;
+        std::function<void()> failOnStop;
+    };
+
     GameServerConfig config;
 
     // ECS core
@@ -80,6 +91,16 @@ struct GameServer::Impl {
     GameLoop gameLoop;
     MapInstanceManager instanceManager;
 
+    // Tick-boundary command queue isolating ECS mutations to the tick thread.
+    kcenon::thread::detail::concurrent_queue<WorldCommand> commandQueue;
+    mutable std::shared_mutex commandLifecycleMutex;
+    mutable std::mutex inlineWorldMutex;
+    bool storagesRegistered = false;
+    bool ecsInitialized = false;
+    std::atomic<bool> stopping{false};
+    std::atomic<std::thread::id> tickThreadId{};
+    std::atomic<std::size_t> cachedEntityCount{0};
+
     // Player session tracking
     mutable std::mutex playerMutex;
     std::unordered_map<PlayerId, PlayerSession> playerSessions;
@@ -92,11 +113,17 @@ struct GameServer::Impl {
     std::atomic<uint64_t> playersLeft{0};
 
     explicit Impl(GameServerConfig cfg)
-        : config(std::move(cfg)), gameLoop(config.tickRate), instanceManager(config.maxInstances) {}
+        : config(std::move(cfg)), gameLoop(config.tickRate), instanceManager(config.maxInstances) {
+        registerStorages();
+    }
 
     /// Register all component storages with the EntityManager for
     /// automatic cleanup on entity destruction.
     void registerStorages() {
+        if (storagesRegistered) {
+            return;
+        }
+        storagesRegistered = true;
         entities.RegisterStorage(&transforms);
         entities.RegisterStorage(&identities);
         entities.RegisterStorage(&stats);
@@ -140,13 +167,258 @@ struct GameServer::Impl {
         return scheduler.Build();
     }
 
-    /// Find the map entity for a given instanceId.
+    void drainCommands() {
+        while (auto cmd = commandQueue.try_dequeue()) {
+            if (cmd->execute) {
+                cmd->execute();
+            }
+        }
+    }
+
+    void failPendingCommands() {
+        while (auto cmd = commandQueue.try_dequeue()) {
+            if (cmd->failOnStop) {
+                cmd->failOnStop();
+            }
+        }
+    }
+
+    template <typename T, typename Fn>
+    GameResult<T> executeWorldCommand(Fn&& fn) {
+        if (std::this_thread::get_id() == tickThreadId.load(std::memory_order_acquire)) {
+            auto res = fn();
+            cachedEntityCount.store(entities.Count(), std::memory_order_release);
+            return res;
+        }
+
+        std::shared_lock lock(commandLifecycleMutex);
+        if (stopping.load(std::memory_order_acquire)) {
+            return GameResult<T>::err(
+                makeError(ErrorCode::GameLoopNotRunning, "game server is stopping"));
+        }
+
+        if (!gameLoop.isRunning()) {
+            std::lock_guard inlineLock(inlineWorldMutex);
+            auto res = fn();
+            cachedEntityCount.store(entities.Count(), std::memory_order_release);
+            return res;
+        }
+
+        auto promise = std::make_shared<std::promise<GameResult<T>>>();
+        auto future = promise->get_future();
+
+        WorldCommand cmd;
+        cmd.execute = [promise, func = std::forward<Fn>(fn)]() mutable {
+            try {
+                promise->set_value(func());
+            } catch (...) {
+                promise->set_value(
+                    GameResult<T>::err(makeError(ErrorCode::GameServerError, "command threw")));
+            }
+        };
+        cmd.failOnStop = [promise]() mutable {
+            promise->set_value(GameResult<T>::err(
+                makeError(ErrorCode::GameLoopNotRunning, "game server stopped")));
+        };
+        commandQueue.enqueue(std::move(cmd));
+        lock.unlock();
+        gameLoop.wake();
+
+        return future.get();
+    }
+
+    /// Find the map entity for a given instanceId (tick/inline thread only).
     std::optional<cgs::ecs::Entity> findMapEntity(uint32_t instanceId) const {
         auto it = instanceEntities.find(instanceId);
         if (it == instanceEntities.end()) {
             return std::nullopt;
         }
         return it->second;
+    }
+
+    GameResult<uint32_t> createInstanceDirect(uint32_t mapId, uint32_t maxPlayers) {
+        auto result =
+            instanceManager.createInstance(mapId, cgs::game::MapType::OpenWorld, maxPlayers);
+        if (result.is_err()) {
+            return result;
+        }
+
+        auto mapEntity = entities.Create();
+        cgs::game::MapInstance comp;
+        comp.mapId = mapId;
+        comp.instanceId = result.value();
+        mapInstances.Add(mapEntity, comp);
+
+        instanceEntities.emplace(result.value(), mapEntity);
+        return result;
+    }
+
+    GameResult<void> destroyInstanceDirect(uint32_t instanceId) {
+        auto destroyResult = instanceManager.destroyInstance(instanceId);
+        if (destroyResult.is_err()) {
+            return destroyResult;
+        }
+
+        auto mapEntity = findMapEntity(instanceId);
+        if (mapEntity.has_value()) {
+            entities.Destroy(*mapEntity);
+        }
+        instanceEntities.erase(instanceId);
+        return GameResult<void>::ok(std::monostate{});
+    }
+
+    GameResult<cgs::ecs::Entity> addPlayerDirect(PlayerId playerId, uint32_t instanceId) {
+        {
+            std::lock_guard lock(playerMutex);
+            if (playerSessions.contains(playerId)) {
+                return GameResult<cgs::ecs::Entity>::err(
+                    makeError(ErrorCode::PlayerAlreadyInWorld, "player is already in the world"));
+            }
+        }
+
+        auto instanceInfo = instanceManager.getInstance(instanceId);
+        if (!instanceInfo.has_value()) {
+            return GameResult<cgs::ecs::Entity>::err(
+                makeError(ErrorCode::MapInstanceNotFound, "map instance not found"));
+        }
+
+        if (!instanceManager.addPlayer(instanceId)) {
+            return GameResult<cgs::ecs::Entity>::err(
+                makeError(ErrorCode::InstanceFull, "map instance is full or not active"));
+        }
+
+        auto mapEntity = findMapEntity(instanceId);
+        if (!mapEntity.has_value()) {
+            (void)instanceManager.removePlayer(instanceId);
+            return GameResult<cgs::ecs::Entity>::err(
+                makeError(ErrorCode::MapInstanceNotFound, "map entity not found in ECS"));
+        }
+
+        auto entity = entities.Create();
+
+        cgs::game::Transform transform;
+        transforms.Add(entity, transform);
+
+        cgs::game::Identity identity;
+        identity.guid = cgs::game::GenerateGUID();
+        identity.type = cgs::game::ObjectType::Player;
+        identities.Add(entity, std::move(identity));
+
+        cgs::game::Stats playerStats;
+        playerStats.health = 100;
+        playerStats.maxHealth = 100;
+        playerStats.mana = 100;
+        playerStats.maxMana = 100;
+        stats.Add(entity, playerStats);
+
+        cgs::game::Movement movement;
+        movement.baseSpeed = 7.0f;
+        movement.speed = 7.0f;
+        movements.Add(entity, movement);
+
+        cgs::game::MapMembership membership;
+        membership.mapEntity = *mapEntity;
+        memberships.Add(entity, membership);
+
+        cgs::game::QuestLog questLog;
+        questLogs.Add(entity, std::move(questLog));
+
+        cgs::game::Inventory inventory;
+        inventory.Initialize();
+        inventories.Add(entity, std::move(inventory));
+
+        cgs::game::Equipment equip;
+        equipment.Add(entity, std::move(equip));
+
+        PlayerSession session;
+        session.playerId = playerId;
+        session.entity = entity;
+        session.instanceId = instanceId;
+
+        std::size_t currentCount = 0;
+        {
+            std::lock_guard lock(playerMutex);
+            playerSessions.emplace(playerId, session);
+            currentCount = playerSessions.size();
+        }
+
+        playersJoined.fetch_add(1, std::memory_order_relaxed);
+        cgs::foundation::GameMetrics::instance().setGauge("cgs_ccu",
+                                                          static_cast<double>(currentCount));
+
+        return GameResult<cgs::ecs::Entity>::ok(entity);
+    }
+
+    GameResult<void> removePlayerDirect(PlayerId playerId) {
+        PlayerSession session;
+        std::size_t currentCount = 0;
+        {
+            std::lock_guard lock(playerMutex);
+            auto it = playerSessions.find(playerId);
+            if (it == playerSessions.end()) {
+                return GameResult<void>::err(
+                    makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
+            }
+            session = it->second;
+            playerSessions.erase(it);
+            currentCount = playerSessions.size();
+        }
+
+        (void)instanceManager.removePlayer(session.instanceId);
+        entities.Destroy(session.entity);
+
+        playersLeft.fetch_add(1, std::memory_order_relaxed);
+        cgs::foundation::GameMetrics::instance().setGauge("cgs_ccu",
+                                                          static_cast<double>(currentCount));
+
+        return GameResult<void>::ok(std::monostate{});
+    }
+
+    GameResult<void> transferPlayerDirect(PlayerId playerId, uint32_t targetInstanceId) {
+        PlayerSession session;
+        {
+            std::lock_guard lock(playerMutex);
+            auto it = playerSessions.find(playerId);
+            if (it == playerSessions.end()) {
+                return GameResult<void>::err(
+                    makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
+            }
+            session = it->second;
+        }
+
+        if (session.instanceId == targetInstanceId) {
+            return GameResult<void>::ok(std::monostate{});
+        }
+
+        if (!instanceManager.addPlayer(targetInstanceId)) {
+            return GameResult<void>::err(
+                makeError(ErrorCode::InstanceFull, "target instance is full or not active"));
+        }
+
+        auto targetMapEntity = findMapEntity(targetInstanceId);
+        if (!targetMapEntity.has_value()) {
+            (void)instanceManager.removePlayer(targetInstanceId);
+            return GameResult<void>::err(
+                makeError(ErrorCode::MapInstanceNotFound, "target map entity not found in ECS"));
+        }
+
+        (void)instanceManager.removePlayer(session.instanceId);
+
+        if (memberships.Has(session.entity)) {
+            auto& membership = memberships.Get(session.entity);
+            membership.mapEntity = *targetMapEntity;
+            membership.zoneId = 0;
+        }
+
+        {
+            std::lock_guard lock(playerMutex);
+            auto it = playerSessions.find(playerId);
+            if (it != playerSessions.end()) {
+                it->second.instanceId = targetInstanceId;
+            }
+        }
+
+        return GameResult<void>::ok(std::monostate{});
     }
 };
 
@@ -167,22 +439,36 @@ GameServer& GameServer::operator=(GameServer&&) noexcept = default;
 // -- Lifecycle ----------------------------------------------------------------
 
 GameResult<void> GameServer::start() {
+    std::unique_lock lock(impl_->commandLifecycleMutex);
     if (impl_->gameLoop.isRunning()) {
         return GameResult<void>::err(
             makeError(ErrorCode::GameLoopAlreadyRunning, "game server is already running"));
     }
 
-    impl_->registerStorages();
-
-    if (!impl_->registerSystems()) {
-        return GameResult<void>::err(
-            makeError(ErrorCode::SystemSchedulerBuildFailed,
-                      "failed to build system scheduler: " + impl_->scheduler.GetLastError()));
+    if (!impl_->ecsInitialized) {
+        impl_->registerStorages();
+        if (!impl_->registerSystems()) {
+            return GameResult<void>::err(
+                makeError(ErrorCode::SystemSchedulerBuildFailed,
+                          "failed to build system scheduler: " + impl_->scheduler.GetLastError()));
+        }
+        impl_->ecsInitialized = true;
     }
 
+    impl_->stopping.store(false, std::memory_order_release);
+
     impl_->gameLoop.setTickCallback([this](float dt) {
+        impl_->tickThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+        impl_->drainCommands();
         impl_->scheduler.Execute(dt);
         impl_->entities.FlushDeferred();
+        impl_->cachedEntityCount.store(impl_->entities.Count(), std::memory_order_release);
+    });
+
+    impl_->gameLoop.setIdleCallback([this]() {
+        impl_->tickThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+        impl_->drainCommands();
+        impl_->cachedEntityCount.store(impl_->entities.Count(), std::memory_order_release);
     });
 
     // Register tick metrics with Prometheus-compatible histogram.
@@ -204,7 +490,14 @@ GameResult<void> GameServer::start() {
 }
 
 void GameServer::stop() {
+    impl_->stopping.store(true, std::memory_order_release);
     impl_->gameLoop.stop();
+    impl_->tickThreadId.store(std::thread::id{}, std::memory_order_release);
+
+    std::unique_lock lock(impl_->commandLifecycleMutex);
+    impl_->failPendingCommands();
+    impl_->cachedEntityCount.store(impl_->entities.Count(), std::memory_order_release);
+    impl_->stopping.store(false, std::memory_order_release);
 }
 
 bool GameServer::isRunning() const noexcept {
@@ -219,20 +512,25 @@ GameResult<void> GameServer::tick() {
                                                "cannot tick manually while game loop is running"));
     }
 
+    std::lock_guard inlineLock(impl_->inlineWorldMutex);
+
     // Ensure systems are wired on first manual tick.
-    if (impl_->scheduler.SystemCount() == 0) {
+    if (!impl_->ecsInitialized) {
         impl_->registerStorages();
         if (!impl_->registerSystems()) {
             return GameResult<void>::err(
                 makeError(ErrorCode::SystemSchedulerBuildFailed,
                           "failed to build system scheduler: " + impl_->scheduler.GetLastError()));
         }
-
-        impl_->gameLoop.setTickCallback([this](float dt) {
-            impl_->scheduler.Execute(dt);
-            impl_->entities.FlushDeferred();
-        });
+        impl_->ecsInitialized = true;
     }
+
+    impl_->gameLoop.setTickCallback([this](float dt) {
+        impl_->drainCommands();
+        impl_->scheduler.Execute(dt);
+        impl_->entities.FlushDeferred();
+        impl_->cachedEntityCount.store(impl_->entities.Count(), std::memory_order_release);
+    });
 
     (void)impl_->gameLoop.tick();
     return GameResult<void>::ok(std::monostate{});
@@ -241,40 +539,13 @@ GameResult<void> GameServer::tick() {
 // -- Instance management ------------------------------------------------------
 
 GameResult<uint32_t> GameServer::createInstance(uint32_t mapId, uint32_t maxPlayers) {
-    auto result =
-        impl_->instanceManager.createInstance(mapId, cgs::game::MapType::OpenWorld, maxPlayers);
-
-    if (result.is_err()) {
-        return result;
-    }
-
-    // Create a map entity in the ECS world for spatial indexing.
-    auto mapEntity = impl_->entities.Create();
-    cgs::game::MapInstance comp;
-    comp.mapId = mapId;
-    comp.instanceId = result.value();
-    impl_->mapInstances.Add(mapEntity, comp);
-
-    // Track the mapping for O(1) lookup.
-    impl_->instanceEntities.emplace(result.value(), mapEntity);
-
-    return result;
+    return impl_->executeWorldCommand<uint32_t>(
+        [this, mapId, maxPlayers]() { return impl_->createInstanceDirect(mapId, maxPlayers); });
 }
 
 GameResult<void> GameServer::destroyInstance(uint32_t instanceId) {
-    auto destroyResult = impl_->instanceManager.destroyInstance(instanceId);
-    if (destroyResult.is_err()) {
-        return destroyResult;
-    }
-
-    // Remove the corresponding map entity from ECS.
-    auto mapEntity = impl_->findMapEntity(instanceId);
-    if (mapEntity.has_value()) {
-        impl_->entities.Destroy(*mapEntity);
-    }
-    impl_->instanceEntities.erase(instanceId);
-
-    return GameResult<void>::ok(std::monostate{});
+    return impl_->executeWorldCommand<void>(
+        [this, instanceId]() { return impl_->destroyInstanceDirect(instanceId); });
 }
 
 std::vector<uint32_t> GameServer::availableInstances(uint32_t mapId) const {
@@ -284,111 +555,13 @@ std::vector<uint32_t> GameServer::availableInstances(uint32_t mapId) const {
 // -- Player lifecycle ---------------------------------------------------------
 
 GameResult<cgs::ecs::Entity> GameServer::addPlayer(PlayerId playerId, uint32_t instanceId) {
-    std::lock_guard lock(impl_->playerMutex);
-
-    // Check for duplicate player.
-    if (impl_->playerSessions.contains(playerId)) {
-        return GameResult<cgs::ecs::Entity>::err(
-            makeError(ErrorCode::PlayerAlreadyInWorld, "player is already in the world"));
-    }
-
-    // Verify instance exists and can accept players.
-    auto instanceInfo = impl_->instanceManager.getInstance(instanceId);
-    if (!instanceInfo.has_value()) {
-        return GameResult<cgs::ecs::Entity>::err(
-            makeError(ErrorCode::MapInstanceNotFound, "map instance not found"));
-    }
-
-    if (!impl_->instanceManager.addPlayer(instanceId)) {
-        return GameResult<cgs::ecs::Entity>::err(
-            makeError(ErrorCode::InstanceFull, "map instance is full or not active"));
-    }
-
-    // Find the map entity for this instance.
-    auto mapEntity = impl_->findMapEntity(instanceId);
-    if (!mapEntity.has_value()) {
-        // Rollback the addPlayer counter.
-        (void)impl_->instanceManager.removePlayer(instanceId);
-        return GameResult<cgs::ecs::Entity>::err(
-            makeError(ErrorCode::MapInstanceNotFound, "map entity not found in ECS"));
-    }
-
-    // Create the player entity with default components.
-    auto entity = impl_->entities.Create();
-
-    cgs::game::Transform transform;
-    impl_->transforms.Add(entity, transform);
-
-    cgs::game::Identity identity;
-    identity.guid = cgs::game::GenerateGUID();
-    identity.type = cgs::game::ObjectType::Player;
-    impl_->identities.Add(entity, std::move(identity));
-
-    cgs::game::Stats playerStats;
-    playerStats.health = 100;
-    playerStats.maxHealth = 100;
-    playerStats.mana = 100;
-    playerStats.maxMana = 100;
-    impl_->stats.Add(entity, playerStats);
-
-    cgs::game::Movement movement;
-    movement.baseSpeed = 7.0f;
-    movement.speed = 7.0f;
-    impl_->movements.Add(entity, movement);
-
-    cgs::game::MapMembership membership;
-    membership.mapEntity = *mapEntity;
-    impl_->memberships.Add(entity, membership);
-
-    cgs::game::QuestLog questLog;
-    impl_->questLogs.Add(entity, std::move(questLog));
-
-    cgs::game::Inventory inventory;
-    inventory.Initialize();
-    impl_->inventories.Add(entity, std::move(inventory));
-
-    cgs::game::Equipment equip;
-    impl_->equipment.Add(entity, std::move(equip));
-
-    // Record player session.
-    PlayerSession session;
-    session.playerId = playerId;
-    session.entity = entity;
-    session.instanceId = instanceId;
-    impl_->playerSessions.emplace(playerId, session);
-
-    impl_->playersJoined.fetch_add(1, std::memory_order_relaxed);
-
-    cgs::foundation::GameMetrics::instance().setGauge(
-        "cgs_ccu", static_cast<double>(impl_->playerSessions.size()));
-
-    return GameResult<cgs::ecs::Entity>::ok(entity);
+    return impl_->executeWorldCommand<cgs::ecs::Entity>(
+        [this, playerId, instanceId]() { return impl_->addPlayerDirect(playerId, instanceId); });
 }
 
 GameResult<void> GameServer::removePlayer(PlayerId playerId) {
-    std::lock_guard lock(impl_->playerMutex);
-
-    auto it = impl_->playerSessions.find(playerId);
-    if (it == impl_->playerSessions.end()) {
-        return GameResult<void>::err(
-            makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
-    }
-
-    auto session = it->second;
-    impl_->playerSessions.erase(it);
-
-    // Release the instance slot.
-    (void)impl_->instanceManager.removePlayer(session.instanceId);
-
-    // Destroy the entity (storages auto-cleanup components).
-    impl_->entities.Destroy(session.entity);
-
-    impl_->playersLeft.fetch_add(1, std::memory_order_relaxed);
-
-    cgs::foundation::GameMetrics::instance().setGauge(
-        "cgs_ccu", static_cast<double>(impl_->playerSessions.size()));
-
-    return GameResult<void>::ok(std::monostate{});
+    return impl_->executeWorldCommand<void>(
+        [this, playerId]() { return impl_->removePlayerDirect(playerId); });
 }
 
 std::optional<PlayerSession> GameServer::getPlayerSession(PlayerId playerId) const {
@@ -402,46 +575,9 @@ std::optional<PlayerSession> GameServer::getPlayerSession(PlayerId playerId) con
 }
 
 GameResult<void> GameServer::transferPlayer(PlayerId playerId, uint32_t targetInstanceId) {
-    std::lock_guard lock(impl_->playerMutex);
-
-    auto it = impl_->playerSessions.find(playerId);
-    if (it == impl_->playerSessions.end()) {
-        return GameResult<void>::err(
-            makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
-    }
-
-    auto& session = it->second;
-
-    if (session.instanceId == targetInstanceId) {
-        return GameResult<void>::ok(std::monostate{});  // Already in the target instance.
-    }
-
-    // Verify the target instance exists and can accept players.
-    if (!impl_->instanceManager.addPlayer(targetInstanceId)) {
-        return GameResult<void>::err(
-            makeError(ErrorCode::InstanceFull, "target instance is full or not active"));
-    }
-
-    auto targetMapEntity = impl_->findMapEntity(targetInstanceId);
-    if (!targetMapEntity.has_value()) {
-        (void)impl_->instanceManager.removePlayer(targetInstanceId);
-        return GameResult<void>::err(
-            makeError(ErrorCode::MapInstanceNotFound, "target map entity not found in ECS"));
-    }
-
-    // Release the old instance slot.
-    (void)impl_->instanceManager.removePlayer(session.instanceId);
-
-    // Update the entity's map membership.
-    if (impl_->memberships.Has(session.entity)) {
-        auto& membership = impl_->memberships.Get(session.entity);
-        membership.mapEntity = *targetMapEntity;
-        membership.zoneId = 0;
-    }
-
-    session.instanceId = targetInstanceId;
-
-    return GameResult<void>::ok(std::monostate{});
+    return impl_->executeWorldCommand<void>([this, playerId, targetInstanceId]() {
+        return impl_->transferPlayerDirect(playerId, targetInstanceId);
+    });
 }
 
 // -- Statistics ---------------------------------------------------------------
@@ -457,7 +593,7 @@ GameServerStats GameServer::stats() const {
         1000.0f;
     s.lastBudgetUtilization = loopMetrics.budgetUtilization;
 
-    s.entityCount = impl_->entities.Count();
+    s.entityCount = impl_->cachedEntityCount.load(std::memory_order_acquire);
 
     {
         std::lock_guard lock(impl_->playerMutex);

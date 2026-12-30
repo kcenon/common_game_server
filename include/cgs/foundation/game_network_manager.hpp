@@ -214,6 +214,11 @@ public:
     /// Get the total number of connected sessions across all protocols.
     [[nodiscard]] std::size_t sessionCount() const;
 
+    /// Extract normalized peer IP address from an internal kcenon session ID
+    /// (e.g., "<server_id>-<seq>@127.0.0.1:54321" -> "127.0.0.1",
+    /// "<server_id>-<seq>@[::1]:54321" -> "::1").
+    [[nodiscard]] static std::string extractPeerHost(std::string_view sessionId);
+
     // ── Signals ─────────────────────────────────────────────────────────────
 
     Signal<SessionId> onConnected;

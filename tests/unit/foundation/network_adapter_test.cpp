@@ -538,6 +538,17 @@ TEST(GameNetworkManagerTest, BackpressureAndDefaultHandlerControls) {
     mgr.setDefaultHandler([](SessionId, const NetworkMessage&) {});
 }
 
+TEST(GameNetworkManagerTest, ExtractPeerHostNormalizesFormats) {
+    EXPECT_EQ(GameNetworkManager::extractPeerHost("tcp_srv-42@127.0.0.1:54321"), "127.0.0.1");
+    EXPECT_EQ(GameNetworkManager::extractPeerHost("ws-7@[::1]:8081"), "::1");
+    EXPECT_EQ(GameNetworkManager::extractPeerHost("srv-1@[2001:db8::1]:9000"), "2001:db8::1");
+    EXPECT_EQ(GameNetworkManager::extractPeerHost("192.168.1.50:12345"), "192.168.1.50");
+    EXPECT_EQ(GameNetworkManager::extractPeerHost("[fe80::1]:443"), "fe80::1");
+    EXPECT_EQ(GameNetworkManager::extractPeerHost("::1"), "::1");
+    EXPECT_EQ(GameNetworkManager::extractPeerHost("cgs_quic_server-q1"), "cgs_quic_server-q1");
+    EXPECT_EQ(GameNetworkManager::extractPeerHost(""), "");
+}
+
 // ===========================================================================
 // TLS error codes: subsystem lookup
 // ===========================================================================

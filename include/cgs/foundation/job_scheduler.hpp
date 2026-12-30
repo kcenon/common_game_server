@@ -6,6 +6,7 @@
 #include "cgs/foundation/game_result.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -36,8 +37,14 @@ public:
     using JobId = uint64_t;
     using JobFunc = std::function<void()>;
 
-    /// Construct a scheduler backed by a thread pool with @p numThreads workers.
-    explicit GameJobScheduler(std::size_t numThreads = std::thread::hardware_concurrency());
+    /// Default retention limit for completed job metadata when wait() is not called.
+    static constexpr std::size_t kDefaultMaxRetainedCompletedJobs = 4096;
+
+    /// Construct a scheduler backed by a thread pool with @p numThreads workers
+    /// and a bounded completed-job metadata retention cap.
+    explicit GameJobScheduler(
+        std::size_t numThreads = std::thread::hardware_concurrency(),
+        std::size_t maxRetainedCompletedJobs = kDefaultMaxRetainedCompletedJobs);
 
     ~GameJobScheduler();
 
@@ -71,6 +78,12 @@ public:
     /// Request cancellation of a pending job.
     /// Already-completed jobs return JobCancelled as a no-op error.
     GameResult<void> cancel(JobId id);
+
+    /// Return the number of jobs currently retained in scheduler metadata maps.
+    [[nodiscard]] std::size_t trackedJobCount() const;
+
+    /// Return the configured maximum number of retained completed jobs.
+    [[nodiscard]] std::size_t maxRetainedCompletedJobs() const noexcept;
 
 private:
     struct Impl;

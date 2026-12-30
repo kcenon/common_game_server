@@ -3,8 +3,10 @@
 #include "cgs/foundation/types.hpp"
 #include "cgs/service/game_server.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -184,4 +186,49 @@ TEST_F(GameServerIntegrationTest, TickThroughputBenchmark) {
                   << ms.count() << "ms (" << ticksPerSec << " ticks/sec, " << avgMs
                   << " ms/tick avg)" << std::endl;
     }
+}
+
+// =============================================================================
+// Concurrent RPC-style mutations against live 20 Hz GameLoop
+// =============================================================================
+
+TEST_F(GameServerIntegrationTest, ConcurrentWorldMutationsAt20Hz) {
+    ASSERT_TRUE(server_->start().is_ok());
+
+    auto inst1 = server_->createInstance(1, 500);
+    auto inst2 = server_->createInstance(2, 500);
+    ASSERT_TRUE(inst1.is_ok());
+    ASSERT_TRUE(inst2.is_ok());
+
+    constexpr int kWorkers = 4;
+    constexpr int kOpsPerWorker = 15;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+
+    for (int w = 0; w < kWorkers; ++w) {
+        workers.emplace_back([&, w]() {
+            const uint64_t base = static_cast<uint64_t>(w + 1) * 10000u;
+            for (int i = 0; i < kOpsPerWorker; ++i) {
+                const auto player = pid(base + static_cast<uint64_t>(i));
+                ASSERT_TRUE(server_->addPlayer(player, inst1.value()).is_ok());
+                ASSERT_TRUE(server_->transferPlayer(player, inst2.value()).is_ok());
+                auto instTemp = server_->createInstance(10 + static_cast<uint32_t>(w), 4);
+                ASSERT_TRUE(instTemp.is_ok());
+                ASSERT_TRUE(server_->destroyInstance(instTemp.value()).is_ok());
+                ASSERT_TRUE(server_->removePlayer(player).is_ok());
+            }
+        });
+    }
+
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    const auto st = server_->stats();
+    EXPECT_EQ(st.playerCount, 0u);
+    EXPECT_EQ(st.activeInstances, 2u);
+    EXPECT_EQ(st.playersJoined, static_cast<uint64_t>(kWorkers * kOpsPerWorker));
+    EXPECT_EQ(st.playersLeft, static_cast<uint64_t>(kWorkers * kOpsPerWorker));
+
+    server_->stop();
 }

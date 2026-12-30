@@ -43,6 +43,10 @@ public:
     /// populates unifiedConfig() for ecosystem sections, and flattens game-domain keys.
     GameResult<void> load(const std::filesystem::path& path);
 
+    /// Reload configuration from the last loaded YAML file path and invoke
+    /// registered watch callbacks for every added, removed, or modified key.
+    GameResult<void> reload();
+
     /// Retrieve a typed value by dotted key (e.g., "server.port").
     template <typename T>
     GameResult<T> get(std::string_view key) const;

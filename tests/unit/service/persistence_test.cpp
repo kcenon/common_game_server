@@ -9,6 +9,8 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <kcenon/container/container.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -372,6 +374,120 @@ TEST_F(SnapshotManagerTest, EmptyPlayerList) {
     ASSERT_TRUE(loadResult.is_ok());
     EXPECT_EQ(loadResult.value().walSequence, 1u);
     EXPECT_TRUE(loadResult.value().players.empty());
+
+    mgr.close();
+}
+
+TEST_F(SnapshotManagerTest, SchemaValidationRejectsMalformedV2) {
+    auto writeRawSnapshot = [&](uint64_t ts, const kcenon::container::value_container& vc) {
+        std::filesystem::create_directories(config_.directory);
+        auto ser = vc.serialize(kcenon::container::value_container::serialization_format::msgpack);
+        ASSERT_TRUE(ser.is_ok());
+        std::ofstream out(config_.directory / ("snapshot_" + std::to_string(ts) + ".bin"),
+                          std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(ser.value().data()),
+                  static_cast<std::streamsize>(ser.value().size()));
+        out.close();
+    };
+
+    SnapshotManager mgr(config_);
+    ASSERT_TRUE(mgr.open().is_ok());
+
+    // Wrong schema_version (range constraint [2, 2]).
+    {
+        kcenon::container::value_container badVersion;
+        badVersion.set("schema_version", 99);
+        badVersion.set("wal_sequence", static_cast<long long>(1));
+        badVersion.set("timestamp_us", static_cast<long long>(100));
+        badVersion.set("player_count", 0);
+        badVersion.set("players_blob", std::vector<uint8_t>(24, 0));
+        writeRawSnapshot(100, badVersion);
+
+        auto res = mgr.loadLatest();
+        ASSERT_TRUE(res.is_err());
+        EXPECT_EQ(cgs::foundation::errorCode(res.error()), ErrorCode::SnapshotCorrupted);
+    }
+
+    // Corrupt magic inside players_blob (custom validator).
+    {
+        kcenon::container::value_container badMagic;
+        badMagic.set("schema_version", 2);
+        badMagic.set("wal_sequence", static_cast<long long>(1));
+        badMagic.set("timestamp_us", static_cast<long long>(200));
+        badMagic.set("player_count", 0);
+        badMagic.set("players_blob", std::vector<uint8_t>(24, 0xFF));
+        writeRawSnapshot(200, badMagic);
+
+        auto res = mgr.loadLatest();
+        ASSERT_TRUE(res.is_err());
+        EXPECT_EQ(cgs::foundation::errorCode(res.error()), ErrorCode::SnapshotCorrupted);
+    }
+
+    // Missing required players_blob field.
+    {
+        kcenon::container::value_container missingBlob;
+        missingBlob.set("schema_version", 2);
+        missingBlob.set("wal_sequence", static_cast<long long>(1));
+        missingBlob.set("timestamp_us", static_cast<long long>(300));
+        missingBlob.set("player_count", 0);
+        writeRawSnapshot(300, missingBlob);
+
+        auto res = mgr.loadLatest();
+        ASSERT_TRUE(res.is_err());
+        EXPECT_EQ(cgs::foundation::errorCode(res.error()), ErrorCode::SnapshotCorrupted);
+    }
+
+    mgr.close();
+}
+
+TEST_F(SnapshotManagerTest, CompactBinaryReducesSize1KPlayers) {
+    Snapshot snap;
+    snap.walSequence = 777;
+    snap.timestampUs = 2000000;
+    snap.players.reserve(1000);
+    for (uint64_t i = 1; i <= 1000; ++i) {
+        PlayerSnapshot p;
+        p.playerId = PlayerId(i);
+        p.instanceId = static_cast<uint32_t>(i % 16);
+        p.data = {static_cast<uint8_t>(i & 0xFFu), 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+        snap.players.push_back(std::move(p));
+    }
+
+    SnapshotManager mgr(config_);
+    ASSERT_TRUE(mgr.open().is_ok());
+    ASSERT_TRUE(mgr.save(snap).is_ok());
+
+    const auto v2Size = std::filesystem::file_size(
+        config_.directory / ("snapshot_" + std::to_string(snap.timestampUs) + ".bin"));
+
+    // Construct legacy v1 flattened-key representation for direct size comparison.
+    kcenon::container::value_container legacy;
+    legacy.set_message_type("cgs_snapshot");
+    legacy.set("wal_sequence", static_cast<long long>(snap.walSequence));
+    legacy.set("timestamp_us", static_cast<long long>(snap.timestampUs));
+    legacy.set("player_count", static_cast<unsigned int>(snap.players.size()));
+    for (std::size_t i = 0; i < snap.players.size(); ++i) {
+        const std::string prefix = "p" + std::to_string(i) + "_";
+        legacy.set(prefix + "id", static_cast<long long>(snap.players[i].playerId.value()));
+        legacy.set(prefix + "inst", static_cast<unsigned int>(snap.players[i].instanceId));
+        std::vector<uint8_t> tagged{0x00};
+        tagged.insert(tagged.end(), snap.players[i].data.begin(), snap.players[i].data.end());
+        legacy.set(prefix + "data", std::move(tagged));
+    }
+    auto legacySer =
+        legacy.serialize(kcenon::container::value_container::serialization_format::msgpack);
+    ASSERT_TRUE(legacySer.is_ok());
+    EXPECT_LT(v2Size * 3, legacySer.value().size() * 2);
+
+    auto loaded = mgr.loadLatest();
+    ASSERT_TRUE(loaded.is_ok());
+    EXPECT_EQ(loaded.value().walSequence, snap.walSequence);
+    EXPECT_EQ(loaded.value().timestampUs, snap.timestampUs);
+    ASSERT_EQ(loaded.value().players.size(), 1000u);
+    EXPECT_EQ(loaded.value().players[0].playerId, PlayerId(1));
+    EXPECT_EQ(loaded.value().players[999].playerId, PlayerId(1000));
+    EXPECT_EQ(loaded.value().players[999].data, snap.players[999].data);
 
     mgr.close();
 }

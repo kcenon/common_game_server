@@ -11,10 +11,14 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <kcenon/common/resilience/circuit_breaker.h>
+#include <kcenon/network/clock.h>
 #include <kcenon/network/facade/grpc_facade.h>
 #include <kcenon/network/grpc/grpc_types.h>
+#include <kcenon/network/observability.h>
 #include <kcenon/network/result.h>
 #include <kcenon/network/transport_security.h>
 #include <mutex>
@@ -53,6 +57,80 @@ void setGrpcErrorResponse(RespT& resp,
     resp.status = kcenon::network::grpc::grpc_status{code, std::move(message)};
     resp.trailers.emplace_back(std::string(kErrorCodeTrailer),
                                std::to_string(static_cast<int>(cgsCode)));
+}
+
+class GameLoggerNetworkSink final : public kcenon::network::log_sink {
+public:
+    void write(kcenon::network::log_level level,
+               std::string_view category,
+               std::string_view message) override {
+        using cgs::foundation::GameLogger;
+        using cgs::foundation::LogCategory;
+        using cgs::foundation::LogLevel;
+        LogLevel mapped = LogLevel::Info;
+        switch (level) {
+            case kcenon::network::log_level::trace:
+                mapped = LogLevel::Trace;
+                break;
+            case kcenon::network::log_level::debug:
+                mapped = LogLevel::Debug;
+                break;
+            case kcenon::network::log_level::info:
+                mapped = LogLevel::Info;
+                break;
+            case kcenon::network::log_level::warn:
+                mapped = LogLevel::Warning;
+                break;
+            case kcenon::network::log_level::error:
+                mapped = LogLevel::Error;
+                break;
+        }
+        auto& logger = GameLogger::instance();
+        if (logger.isEnabled(mapped, LogCategory::Network)) {
+            logger.log(
+                mapped, LogCategory::Network, std::string(category) + ": " + std::string(message));
+        }
+    }
+};
+
+struct NetworkObservabilityBridge {
+    kcenon::network::steady_clock_source clock;
+    GameLoggerNetworkSink logSink;
+    kcenon::network::runtime_metrics netMetrics;
+    std::unique_ptr<kcenon::network::rate_limited_logger> netLogger;
+
+    explicit NetworkObservabilityBridge(
+        std::chrono::milliseconds minInterval = std::chrono::milliseconds(1000)) {
+        resetLogRateLimit(minInterval);
+    }
+
+    void resetLogRateLimit(std::chrono::milliseconds minInterval) {
+        netLogger = std::make_unique<kcenon::network::rate_limited_logger>(
+            &logSink, &clock, &netMetrics, minInterval);
+    }
+
+    void exportGauges() const {
+        auto& gm = GameMetrics::instance();
+        gm.setGauge(
+            "cgs_rpc_net_connections_accepted",
+            static_cast<double>(netMetrics.connections_accepted.load(std::memory_order_relaxed)));
+        gm.setGauge("cgs_rpc_net_bytes_sent",
+                    static_cast<double>(netMetrics.bytes_sent.load(std::memory_order_relaxed)));
+        gm.setGauge("cgs_rpc_net_bytes_received",
+                    static_cast<double>(netMetrics.bytes_received.load(std::memory_order_relaxed)));
+        gm.setGauge("cgs_rpc_net_backpressure_rejections",
+                    static_cast<double>(
+                        netMetrics.backpressure_rejections.load(std::memory_order_relaxed)));
+        gm.setGauge(
+            "cgs_rpc_net_warnings_suppressed",
+            static_cast<double>(netMetrics.warnings_suppressed.load(std::memory_order_relaxed)));
+    }
+};
+
+bool isTransportFailureCode(ErrorCode ec) noexcept {
+    return ec == ErrorCode::RpcUnavailable || ec == ErrorCode::Timeout ||
+           ec == ErrorCode::ConnectionLost || ec == ErrorCode::NetworkError ||
+           ec == ErrorCode::ConnectionFailed || ec == ErrorCode::NotConnected;
 }
 
 std::atomic<uint64_t> gCertSeq{1};
@@ -429,10 +507,41 @@ struct ServiceRpcServer::Impl {
     mutable std::mutex mu;
     std::unordered_map<std::string, RpcUnaryHandler> handlers;
     std::unordered_map<std::string, RpcServerStreamHandler> streamHandlers;
+    std::vector<RpcInterceptor> customInterceptors;
+    NetworkObservabilityBridge obs;
     std::unique_ptr<kcenon::network::core::grpc_server> server;
 
     std::atomic<uint64_t> requestCount{0};
     std::atomic<uint64_t> tracedRequestCount{0};
+    std::atomic<uint64_t> interceptorCalls{0};
+
+    kcenon::network::grpc::interceptor_t makeServerInterceptor() {
+        return [this](const std::string& fullMethod,
+                      const std::vector<std::pair<std::string, std::string>>& metadata)
+                   -> kcenon::network::grpc::grpc_status {
+            interceptorCalls.fetch_add(1, std::memory_order_relaxed);
+            GameMetrics::instance().incrementCounter("cgs_rpc_interceptor_calls_total");
+
+            std::vector<RpcInterceptor> custom;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                custom = customInterceptors;
+            }
+            for (const auto& fn : custom) {
+                if (!fn) {
+                    continue;
+                }
+                auto res = fn(fullMethod, metadata);
+                if (res.is_err()) {
+                    const auto ec = cgs::foundation::errorCode(res.error());
+                    return kcenon::network::grpc::grpc_status{mapErrorCodeToGrpcStatus(ec),
+                                                              res.error().message};
+                }
+            }
+            return kcenon::network::grpc::grpc_status{kcenon::network::grpc::grpc_status_code::ok,
+                                                      ""};
+        };
+    }
 
     template <typename RespT>
     bool beginServerCall(const std::string& method,
@@ -489,14 +598,25 @@ struct ServiceRpcServer::Impl {
             kcenon::container::value_container reqVc;
             RpcCallContext ctx;
             cgs::foundation::TraceSpan span;
+            const auto startTp = std::chrono::steady_clock::now();
             struct SpanFinisher {
                 cgs::foundation::TraceSpan& ref;
+                std::chrono::steady_clock::time_point startTp;
+                const NetworkObservabilityBridge* obsPtr;
                 ~SpanFinisher() {
                     if (!ref.traceId.empty()) {
                         GameMetrics::instance().endSpan(ref);
                     }
+                    const double elapsedMs = std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() - startTp)
+                                                 .count();
+                    GameMetrics::instance().recordHistogram("cgs_rpc_server_duration_ms",
+                                                            elapsedMs);
+                    if (obsPtr) {
+                        obsPtr->exportGauges();
+                    }
                 }
-            } spanGuard{span};
+            } spanGuard{span, startTp, &obs};
 
             if (!beginServerCall(method, req, reqVc, ctx, span, resp)) {
                 return resp;
@@ -545,14 +665,25 @@ struct ServiceRpcServer::Impl {
             kcenon::container::value_container reqVc;
             RpcCallContext ctx;
             cgs::foundation::TraceSpan span;
+            const auto startTp = std::chrono::steady_clock::now();
             struct SpanFinisher {
                 cgs::foundation::TraceSpan& ref;
+                std::chrono::steady_clock::time_point startTp;
+                const NetworkObservabilityBridge* obsPtr;
                 ~SpanFinisher() {
                     if (!ref.traceId.empty()) {
                         GameMetrics::instance().endSpan(ref);
                     }
+                    const double elapsedMs = std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() - startTp)
+                                                 .count();
+                    GameMetrics::instance().recordHistogram("cgs_rpc_server_duration_ms",
+                                                            elapsedMs);
+                    if (obsPtr) {
+                        obsPtr->exportGauges();
+                    }
                 }
-            } spanGuard{span};
+            } spanGuard{span, startTp, &obs};
 
             if (!beginServerCall(method, req, reqVc, ctx, span, resp)) {
                 return resp;
@@ -596,6 +727,7 @@ struct ServiceRpcServer::Impl {
 ServiceRpcServer::ServiceRpcServer(ServiceRpcServerConfig config)
     : impl_(std::make_unique<Impl>()) {
     impl_->config = std::move(config);
+    impl_->obs.resetLogRateLimit(impl_->config.logRateLimitInterval);
 }
 
 ServiceRpcServer::~ServiceRpcServer() {
@@ -619,6 +751,11 @@ void ServiceRpcServer::registerServerStreaming(std::string fullMethod,
         impl_->server->register_server_streaming(
             fullMethod, impl_->wrapStreamHandler(fullMethod, std::move(handler)));
     }
+}
+
+void ServiceRpcServer::addInterceptor(RpcInterceptor interceptor) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->customInterceptors.push_back(std::move(interceptor));
 }
 
 GameResult<void> ServiceRpcServer::start() {
@@ -655,6 +792,7 @@ GameResult<void> ServiceRpcServer::start() {
     cfg.bind_address = impl_->config.bindAddress.empty() ? "0.0.0.0" : impl_->config.bindAddress;
     cfg.port = impl_->config.port;
     cfg.max_message_bytes = impl_->config.maxMessageBytes;
+    cfg.enable_gzip_compression = impl_->config.enableGzipCompression;
 
     kcenon::network::tls_policy_config pol{};
     pol.cert_chain_path = impl_->activeCertPath;
@@ -665,7 +803,12 @@ GameResult<void> ServiceRpcServer::start() {
     }
     cfg.security = kcenon::network::transport_security::tls_strict(pol);
 
-    auto server = std::make_unique<kcenon::network::core::grpc_server>(std::move(cfg));
+    GameMetrics::instance().registerHistogram("cgs_rpc_server_duration_ms",
+                                              cgs::foundation::HistogramBuckets::defaultDuration());
+
+    auto server = std::make_unique<kcenon::network::core::grpc_server>(
+        std::move(cfg), nullptr, &impl_->obs.netMetrics, impl_->obs.netLogger.get());
+    server->add_interceptor(impl_->makeServerInterceptor());
     for (const auto& [method, handler] : impl_->handlers) {
         server->register_unary(method, impl_->wrapHandler(method, handler));
     }
@@ -748,12 +891,67 @@ uint64_t ServiceRpcServer::tracedRequestCount() const noexcept {
     return impl_->tracedRequestCount.load(std::memory_order_relaxed);
 }
 
+uint64_t ServiceRpcServer::interceptorCallCount() const noexcept {
+    return impl_->interceptorCalls.load(std::memory_order_relaxed);
+}
+
 // ── ServiceRpcClient ────────────────────────────────────────────────────────
 
 struct ServiceRpcClient::Impl {
     ServiceRpcClientConfig config;
     mutable std::mutex connectMu;
+    NetworkObservabilityBridge obs;
+    std::unique_ptr<kcenon::common::resilience::circuit_breaker> breaker;
     std::unique_ptr<kcenon::network::core::grpc_client> client;
+
+    void initBreakerLocked() {
+        kcenon::common::resilience::circuit_breaker_config cbCfg{};
+        cbCfg.failure_threshold = std::max<std::size_t>(1, config.circuitFailureThreshold);
+        cbCfg.success_threshold = std::max<std::size_t>(1, config.circuitSuccessThreshold);
+        cbCfg.timeout = config.circuitResetTimeout;
+        breaker = std::make_unique<kcenon::common::resilience::circuit_breaker>(cbCfg);
+    }
+
+    [[nodiscard]] bool allowRequest() {
+        if (!config.enableCircuitBreaker || !breaker) {
+            return true;
+        }
+        return breaker->allow_request();
+    }
+
+    void recordTransportFailure() {
+        if (config.enableCircuitBreaker && breaker) {
+            const auto prevState = breaker->get_state();
+            breaker->record_failure();
+            if (prevState != kcenon::common::resilience::circuit_state::OPEN &&
+                breaker->get_state() == kcenon::common::resilience::circuit_state::OPEN) {
+                GameMetrics::instance().incrementCounter("cgs_rpc_circuit_trips_total");
+            }
+        }
+    }
+
+    void tripBreakerOnUnhealthy() {
+        if (!config.enableCircuitBreaker || !breaker) {
+            return;
+        }
+        const auto prevState = breaker->get_state();
+        for (std::size_t i = 0;
+             i < std::max<std::size_t>(1, config.circuitFailureThreshold) &&
+             breaker->get_state() != kcenon::common::resilience::circuit_state::OPEN;
+             ++i) {
+            breaker->record_failure();
+        }
+        if (prevState != kcenon::common::resilience::circuit_state::OPEN &&
+            breaker->get_state() == kcenon::common::resilience::circuit_state::OPEN) {
+            GameMetrics::instance().incrementCounter("cgs_rpc_circuit_trips_total");
+        }
+    }
+
+    void recordSuccess() {
+        if (config.enableCircuitBreaker && breaker) {
+            breaker->record_success();
+        }
+    }
 
     void ensureClientCreatedLocked() {
         if (client) {
@@ -765,6 +963,9 @@ struct ServiceRpcClient::Impl {
         cfg.max_message_bytes = config.maxMessageBytes;
         cfg.auto_reconnect = config.autoReconnect;
         cfg.lb_policy = toNetworkLbPolicy(config.lbPolicy);
+        cfg.compression = config.enableGzipCompression
+                              ? kcenon::network::grpc::grpc_compression::gzip
+                              : kcenon::network::grpc::grpc_compression::identity;
 
         kcenon::network::tls_policy_config pol{};
         pol.server_name = config.tls.serverName.empty() ? "localhost" : config.tls.serverName;
@@ -787,7 +988,8 @@ struct ServiceRpcClient::Impl {
             }
         }
 
-        client = std::make_unique<kcenon::network::core::grpc_client>(std::move(cfg));
+        client = std::make_unique<kcenon::network::core::grpc_client>(
+            std::move(cfg), nullptr, &obs.netMetrics, obs.netLogger.get());
         client->set_lb_policy(toNetworkLbPolicy(config.lbPolicy));
     }
 
@@ -832,6 +1034,7 @@ struct ServiceRpcClient::Impl {
 ServiceRpcClient::ServiceRpcClient(ServiceRpcClientConfig config)
     : impl_(std::make_unique<Impl>()) {
     impl_->config = std::move(config);
+    impl_->initBreakerLocked();
 }
 
 ServiceRpcClient::~ServiceRpcClient() {
@@ -874,10 +1077,60 @@ GameResult<bool> ServiceRpcClient::checkHealth(std::string_view serviceName) con
     return GameResult<bool>::ok(res.value() == kcenon::network::grpc::grpc_health_status::serving);
 }
 
+std::size_t ServiceRpcClient::refreshEndpointHealth(std::string_view serviceName) {
+    kcenon::network::core::grpc_client* rawClient = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(impl_->connectMu);
+        if (!impl_->client || !impl_->client->is_connected()) {
+            impl_->tripBreakerOnUnhealthy();
+            return 0;
+        }
+        rawClient = impl_->client.get();
+    }
+
+    const std::size_t healthy = rawClient->refresh_endpoint_health(std::string(serviceName));
+    if (healthy == 0) {
+        impl_->tripBreakerOnUnhealthy();
+    } else if (impl_->breaker &&
+               impl_->breaker->get_state() != kcenon::common::resilience::circuit_state::CLOSED) {
+        std::lock_guard<std::mutex> lock(impl_->connectMu);
+        impl_->initBreakerLocked();
+    } else {
+        impl_->recordSuccess();
+    }
+    return healthy;
+}
+
+RpcCircuitState ServiceRpcClient::circuitState() const noexcept {
+    if (!impl_->breaker) {
+        return RpcCircuitState::Closed;
+    }
+    switch (impl_->breaker->get_state()) {
+        case kcenon::common::resilience::circuit_state::OPEN:
+            return RpcCircuitState::Open;
+        case kcenon::common::resilience::circuit_state::HALF_OPEN:
+            return RpcCircuitState::HalfOpen;
+        case kcenon::common::resilience::circuit_state::CLOSED:
+        default:
+            return RpcCircuitState::Closed;
+    }
+}
+
+void ServiceRpcClient::resetCircuitBreaker() {
+    std::lock_guard<std::mutex> lock(impl_->connectMu);
+    impl_->initBreakerLocked();
+}
+
 GameResult<kcenon::container::value_container> ServiceRpcClient::callUnary(
     const std::string& fullMethod, const kcenon::container::value_container& request) {
+    if (!impl_->allowRequest()) {
+        return GameResult<kcenon::container::value_container>::err(
+            makeError(ErrorCode::RpcUnavailable, "gRPC circuit breaker open for " + fullMethod));
+    }
+
     auto clientRes = impl_->ensureConnectedClient();
     if (clientRes.is_err()) {
+        impl_->recordTransportFailure();
         return GameResult<kcenon::container::value_container>::err(clientRes.error());
     }
 
@@ -901,20 +1154,30 @@ GameResult<kcenon::container::value_container> ServiceRpcClient::callUnary(
 
     GameMetrics::instance().incrementCounter("cgs_rpc_client_requests_total");
     auto rpcRes = clientRes.value()->call_unary(fullMethod, encoded.value(), metadata);
+    impl_->obs.exportGauges();
     if (rpcRes.is_err()) {
+        const ErrorCode ec = mapNetworkTransportError(rpcRes.error().code);
+        if (isTransportFailureCode(ec)) {
+            impl_->recordTransportFailure();
+        }
         return GameResult<kcenon::container::value_container>::err(
-            makeError(mapNetworkTransportError(rpcRes.error().code),
-                      fullMethod + ": " + rpcRes.error().message));
+            makeError(ec, fullMethod + ": " + rpcRes.error().message));
     }
 
     const auto& resp = rpcRes.value();
     if (!resp.status.ok()) {
         const auto exactCode = parseErrorCodeTrailer(resp.trailers, resp.metadata);
         const ErrorCode ec = exactCode.value_or(mapGrpcStatusToErrorCode(resp.status.code));
+        if (!exactCode.has_value() && isTransportFailureCode(ec)) {
+            impl_->recordTransportFailure();
+        } else {
+            impl_->recordSuccess();
+        }
         return GameResult<kcenon::container::value_container>::err(makeError(
             ec, resp.status.message.empty() ? fullMethod + " failed" : resp.status.message));
     }
 
+    impl_->recordSuccess();
     kcenon::container::value_container outVc;
     if (!resp.payload.empty()) {
         auto dec =
@@ -932,8 +1195,14 @@ GameResult<kcenon::container::value_container> ServiceRpcClient::callUnary(
 
 GameResult<std::vector<kcenon::container::value_container>> ServiceRpcClient::callServerStreaming(
     const std::string& fullMethod, const kcenon::container::value_container& request) {
+    if (!impl_->allowRequest()) {
+        return GameResult<std::vector<kcenon::container::value_container>>::err(
+            makeError(ErrorCode::RpcUnavailable, "gRPC circuit breaker open for " + fullMethod));
+    }
+
     auto clientRes = impl_->ensureConnectedClient();
     if (clientRes.is_err()) {
+        impl_->recordTransportFailure();
         return GameResult<std::vector<kcenon::container::value_container>>::err(clientRes.error());
     }
 
@@ -957,19 +1226,30 @@ GameResult<std::vector<kcenon::container::value_container>> ServiceRpcClient::ca
 
     GameMetrics::instance().incrementCounter("cgs_rpc_client_requests_total");
     auto rpcRes = clientRes.value()->call_server_streaming(fullMethod, encoded.value(), metadata);
+    impl_->obs.exportGauges();
     if (rpcRes.is_err()) {
+        const ErrorCode ec = mapNetworkTransportError(rpcRes.error().code);
+        if (isTransportFailureCode(ec)) {
+            impl_->recordTransportFailure();
+        }
         return GameResult<std::vector<kcenon::container::value_container>>::err(
-            makeError(mapNetworkTransportError(rpcRes.error().code),
-                      fullMethod + ": " + rpcRes.error().message));
+            makeError(ec, fullMethod + ": " + rpcRes.error().message));
     }
 
     const auto& resp = rpcRes.value();
     if (!resp.status.ok()) {
         const auto exactCode = parseErrorCodeTrailer(resp.trailers, resp.metadata);
         const ErrorCode ec = exactCode.value_or(mapGrpcStatusToErrorCode(resp.status.code));
+        if (!exactCode.has_value() && isTransportFailureCode(ec)) {
+            impl_->recordTransportFailure();
+        } else {
+            impl_->recordSuccess();
+        }
         return GameResult<std::vector<kcenon::container::value_container>>::err(makeError(
             ec, resp.status.message.empty() ? fullMethod + " failed" : resp.status.message));
     }
+
+    impl_->recordSuccess();
 
     std::vector<kcenon::container::value_container> frames;
     frames.reserve(resp.messages.size());
@@ -1225,6 +1505,19 @@ GameResult<uint64_t> GatewayPushClient::pushFrames(const ServerPushBatch& batch)
         return GameResult<uint64_t>::err(res.error());
     }
     return GameResult<uint64_t>::ok(rpc_codec::getU64(res.value(), "delivered_count"));
+}
+
+std::size_t GatewayPushClient::refreshEndpointHealth(std::string_view serviceName) {
+    return rpcClient_.refreshEndpointHealth(serviceName.empty() ? GatewayPushServer::kServiceName
+                                                                : serviceName);
+}
+
+RpcCircuitState GatewayPushClient::circuitState() const noexcept {
+    return rpcClient_.circuitState();
+}
+
+void GatewayPushClient::resetCircuitBreaker() {
+    rpcClient_.resetCircuitBreaker();
 }
 
 }  // namespace cgs::service

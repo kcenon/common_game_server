@@ -488,6 +488,7 @@ add_executable(cgs_ecs_system_scheduler_benchmark_tests
 )
 target_link_libraries(cgs_ecs_system_scheduler_benchmark_tests PRIVATE
     cgs::plugin_mmorpg
+    cgs::foundation_thread
     GTest::gtest_main
 )
 gtest_discover_tests(cgs_ecs_system_scheduler_benchmark_tests

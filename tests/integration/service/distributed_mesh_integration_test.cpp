@@ -825,3 +825,114 @@ TEST(DistributedMeshRateLimitTest, TwoTCPSessionsSharePerIpGatewayBucket) {
     runtime.stop();
     gateway->stop();
 }
+
+TEST(DistributedMeshIntegrationTest, RpcInterceptorGzipCircuitBreakerAndDbPoolMetrics) {
+    // 1. ServiceRpcServer with gzip + custom interceptor & ServiceRpcClient with
+    //    gzip + circuit breaker + active health refresh.
+    ServiceRpcServerConfig rpcSrvCfg;
+    rpcSrvCfg.serviceName = "cgs.test.v1.EchoService";
+    rpcSrvCfg.bindAddress = "127.0.0.1";
+    rpcSrvCfg.port = 0;
+    rpcSrvCfg.enableGzipCompression = true;
+
+    ServiceRpcServer rpcServer(rpcSrvCfg);
+    std::atomic<uint64_t> customInterceptorCalls{0};
+    rpcServer.addInterceptor(
+        [&](std::string_view fullMethod, const std::vector<std::pair<std::string, std::string>>&)
+            -> cgs::foundation::GameResult<void> {
+            if (fullMethod == "/cgs.test.v1.EchoService/Echo") {
+                customInterceptorCalls.fetch_add(1, std::memory_order_relaxed);
+            }
+            return cgs::foundation::GameResult<void>::ok(std::monostate{});
+        });
+    rpcServer.registerUnary(
+        "/cgs.test.v1.EchoService/Echo",
+        [](const RpcCallContext&, const kcenon::container::value_container& req) {
+            kcenon::container::value_container resp;
+            rpc_codec::setString(resp, "echo", rpc_codec::getString(req, "msg"));
+            return cgs::foundation::GameResult<kcenon::container::value_container>::ok(
+                std::move(resp));
+        });
+    ASSERT_TRUE(rpcServer.start().is_ok());
+
+    ServiceRpcClientConfig rpcCliCfg;
+    rpcCliCfg.clientId = "echo-test-client";
+    rpcCliCfg.endpoints = {RpcEndpoint{"127.0.0.1", rpcServer.boundPort()}};
+    rpcCliCfg.tls.caPath = rpcServer.activeCertPath();
+    rpcCliCfg.enableGzipCompression = true;
+    rpcCliCfg.circuitFailureThreshold = 2;
+    rpcCliCfg.circuitResetTimeout = std::chrono::milliseconds(50);
+
+    ServiceRpcClient rpcClient(rpcCliCfg);
+    ASSERT_TRUE(rpcClient.connect().is_ok());
+    EXPECT_EQ(rpcClient.circuitState(), RpcCircuitState::Closed);
+    EXPECT_EQ(rpcClient.refreshEndpointHealth("cgs.test.v1.EchoService"), 1u);
+
+    kcenon::container::value_container echoReq;
+    rpc_codec::setString(echoReq, "msg", std::string(1024, 'x'));
+    auto echoRes = rpcClient.callUnary("/cgs.test.v1.EchoService/Echo", echoReq);
+    ASSERT_TRUE(echoRes.is_ok()) << echoRes.error().message;
+    EXPECT_EQ(rpc_codec::getString(echoRes.value(), "echo"), std::string(1024, 'x'));
+    EXPECT_GE(customInterceptorCalls.load(std::memory_order_relaxed), 1u);
+    EXPECT_GE(rpcServer.interceptorCallCount(), 1u);
+
+    // Trip circuit breaker Open via NOT_SERVING health probes, then recover.
+    rpcServer.setServing(false);
+    EXPECT_EQ(rpcClient.refreshEndpointHealth("cgs.test.v1.EchoService"), 0u);
+    EXPECT_EQ(rpcClient.refreshEndpointHealth("cgs.test.v1.EchoService"), 0u);
+    EXPECT_EQ(rpcClient.circuitState(), RpcCircuitState::Open);
+
+    // Wait past open duration so HalfOpen health probe succeeds and closes breaker.
+    std::this_thread::sleep_for(std::chrono::milliseconds(75));
+    rpcServer.setServing(true);
+    EXPECT_EQ(rpcClient.refreshEndpointHealth("cgs.test.v1.EchoService"), 1u);
+    EXPECT_EQ(rpcClient.circuitState(), RpcCircuitState::Closed);
+
+    rpcClient.disconnect();
+    rpcServer.stop();
+
+    // 2. DBProxy over gzip-enabled gRPC backed by SQLite :memory: emits cgs_db_pool_*.
+    DBProxyConfig dbCfg;
+    dbCfg.primary.connectionString = ":memory:";
+    dbCfg.primary.dbType = DatabaseType::SQLite;
+    dbCfg.primary.minConnections = 1;
+    dbCfg.primary.maxConnections = 1;
+
+    auto dbServer = std::make_shared<DBProxyServer>(dbCfg);
+    ASSERT_TRUE(dbServer->start().is_ok());
+
+    ServiceRpcServerConfig dbRpcCfg;
+    dbRpcCfg.bindAddress = "127.0.0.1";
+    dbRpcCfg.port = 0;
+    DBProxyGrpcServer dbGrpc(dbServer, dbRpcCfg);
+    ASSERT_TRUE(dbGrpc.start().is_ok());
+
+    ServiceRpcClientConfig dbCliCfg;
+    dbCliCfg.clientId = "dbproxy-gzip-client";
+    dbCliCfg.endpoints = {RpcEndpoint{"127.0.0.1", dbGrpc.boundPort()}};
+    dbCliCfg.tls.caPath = dbGrpc.activeCertPath();
+    dbCliCfg.enableGzipCompression = true;
+    DBProxyGrpcClient dbClient(dbCliCfg);
+    ASSERT_TRUE(dbClient.connect().is_ok());
+    EXPECT_EQ(dbClient.refreshEndpointHealth(), 1u);
+
+    ASSERT_TRUE(
+        dbClient.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT);")
+            .is_ok());
+    ASSERT_TRUE(dbClient.execute("INSERT INTO items (id, name) VALUES (1, 'sword');").is_ok());
+    auto rows = dbClient.query("SELECT id, name FROM items WHERE id = 1;");
+    ASSERT_TRUE(rows.is_ok());
+    ASSERT_EQ(rows.value().size(), 1u);
+
+    const std::string prom = cgs::foundation::GameMetrics::instance().scrape();
+    EXPECT_NE(prom.find("cgs_db_pool_active"), std::string::npos);
+    EXPECT_NE(prom.find("cgs_db_pool_idle"), std::string::npos);
+    EXPECT_NE(prom.find("cgs_db_pool_wait_ms"), std::string::npos);
+    EXPECT_NE(prom.find("cgs_rpc_server_duration_ms"), std::string::npos);
+    EXPECT_NE(prom.find("cgs_rpc_interceptor_calls_total"), std::string::npos);
+    EXPECT_NE(prom.find("cgs_rpc_net_"), std::string::npos);
+
+    dbClient.disconnect();
+    dbGrpc.stop();
+    dbServer->stop();
+}

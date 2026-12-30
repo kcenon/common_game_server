@@ -3,7 +3,12 @@
 
 #include "cgs/service/service_runner.hpp"
 
+#include "cgs/foundation/game_logger.hpp"
+#include "cgs/foundation/game_metrics.hpp"
+
+#include <cctype>
 #include <cstdlib>
+#include <optional>
 #include <thread>
 
 namespace cgs::service {
@@ -88,6 +93,75 @@ std::filesystem::path parseConfigArg(int argc, char* argv[]) {
         return std::filesystem::path(parsed.value().config_path);
     }
     return {};
+}
+
+namespace {
+
+std::optional<cgs::foundation::LogLevel> parseLogLevel(std::string_view raw) {
+    std::string lower;
+    lower.reserve(raw.size());
+    for (char ch : raw) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (lower == "trace") {
+        return cgs::foundation::LogLevel::Trace;
+    }
+    if (lower == "debug") {
+        return cgs::foundation::LogLevel::Debug;
+    }
+    if (lower == "info") {
+        return cgs::foundation::LogLevel::Info;
+    }
+    if (lower == "warn" || lower == "warning") {
+        return cgs::foundation::LogLevel::Warning;
+    }
+    if (lower == "error" || lower == "err") {
+        return cgs::foundation::LogLevel::Error;
+    }
+    if (lower == "critical" || lower == "fatal") {
+        return cgs::foundation::LogLevel::Critical;
+    }
+    if (lower == "off" || lower == "none") {
+        return cgs::foundation::LogLevel::Off;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+void applyLogLevelFromConfig(const cgs::foundation::ConfigManager& config, std::string_view key) {
+    auto levelStr = config.get<std::string>(key);
+    if (levelStr.is_err()) {
+        return;
+    }
+    auto parsed = parseLogLevel(levelStr.value());
+    if (!parsed.has_value()) {
+        return;
+    }
+    auto& logger = cgs::foundation::GameLogger::instance();
+    for (std::size_t i = 0; i < cgs::foundation::kLogCategoryCount; ++i) {
+        logger.setCategoryLevel(static_cast<cgs::foundation::LogCategory>(i), *parsed);
+    }
+}
+
+bool enableLiveConfigWatch(cgs::foundation::ConfigManager& config, ServiceBootstrap& bootstrap) {
+    applyLogLevelFromConfig(config, "logging.level");
+    applyLogLevelFromConfig(config, "logger.level");
+
+    auto onLogChange = [&config](std::string_view key) {
+        applyLogLevelFromConfig(config, key);
+        cgs::foundation::GameMetrics::instance().incrementCounter("cgs_config_reloads_total", 1);
+    };
+    config.watch("logging.level", onLogChange);
+    config.watch("logger.level", onLogChange);
+
+    if (config.startWatching().is_err()) {
+        return false;
+    }
+
+    (void)bootstrap.registerShutdownHook(
+        "config_watch_stop", [&config](std::chrono::milliseconds) { config.stopWatching(); });
+    return true;
 }
 
 }  // namespace cgs::service

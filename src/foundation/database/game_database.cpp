@@ -4,13 +4,17 @@
 
 #include "cgs/foundation/game_database.hpp"
 
+#include "cgs/foundation/game_metrics.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <kcenon/database/backends/postgresql_backend.h>
 #include <kcenon/database/backends/sqlite_backend.h>
 #include <kcenon/database/core/connection_pool.h>
 #include <kcenon/database/core/database_backend.h>
+#include <kcenon/database/monitoring/pool_metrics.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -496,10 +500,62 @@ struct GameDatabase::Impl {
     std::shared_ptr<kcenon::database::core::pool::connection_pool> pool;
     mutable std::mutex stateMutex;
     std::atomic<bool> connected{false};
+    kcenon::database::monitoring::pool_metrics poolMetrics;
 
     std::shared_ptr<kcenon::database::core::pool::connection_pool> getPool() const {
         std::lock_guard lock(stateMutex);
         return pool;
+    }
+
+    static void publishPoolGauges(const kcenon::database::core::pool::pool_statistics& stats) {
+        auto& metrics = GameMetrics::instance();
+        metrics.setGauge("cgs_db_pool_active", static_cast<double>(stats.active_connections));
+        metrics.setGauge("cgs_db_pool_idle", static_cast<double>(stats.idle_connections));
+        metrics.setGauge("cgs_db_pool_total", static_cast<double>(stats.total_connections));
+        metrics.setGauge("cgs_db_pool_waiters", static_cast<double>(stats.waiters));
+    }
+
+    static void clearPoolGauges() {
+        auto& metrics = GameMetrics::instance();
+        metrics.setGauge("cgs_db_pool_active", 0.0);
+        metrics.setGauge("cgs_db_pool_idle", 0.0);
+        metrics.setGauge("cgs_db_pool_total", 0.0);
+        metrics.setGauge("cgs_db_pool_waiters", 0.0);
+    }
+
+    kcenon::database::Result<kcenon::database::core::pool::pooled_connection> acquireWithMetrics(
+        const std::shared_ptr<kcenon::database::core::pool::connection_pool>& localPool) {
+        auto& metrics = GameMetrics::instance();
+        metrics.registerHistogram("cgs_db_pool_wait_ms", HistogramBuckets::defaultLatency());
+
+        const auto start = std::chrono::steady_clock::now();
+        auto leaseRes = localPool->acquire();
+        const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start);
+        const uint64_t waitUs =
+            static_cast<uint64_t>(std::max<int64_t>(0, elapsedNs.count() / 1000));
+        const double waitMs = static_cast<double>(elapsedNs.count()) / 1'000'000.0;
+
+        const bool acquired = leaseRes.is_ok();
+        poolMetrics.record_acquisition(waitUs, acquired);
+        metrics.recordHistogram("cgs_db_pool_wait_ms", waitMs);
+        if (!acquired) {
+            poolMetrics.record_timeout();
+            metrics.incrementCounter("cgs_db_pool_exhausted_total", 1);
+        }
+
+        const auto stats = localPool->stats();
+        const uint64_t active = static_cast<uint64_t>(stats.active_connections);
+        poolMetrics.current_active.store(active, std::memory_order_relaxed);
+        uint64_t peak = poolMetrics.peak_active.load(std::memory_order_relaxed);
+        while (active > peak && !poolMetrics.peak_active.compare_exchange_weak(
+                                    peak, active, std::memory_order_relaxed)) {}
+
+        publishPoolGauges(stats);
+        metrics.setGauge(
+            "cgs_db_pool_peak_active",
+            static_cast<double>(poolMetrics.peak_active.load(std::memory_order_relaxed)));
+        return leaseRes;
     }
 };
 
@@ -618,6 +674,9 @@ GameResult<void> GameDatabase::connect(const DatabaseConfig& config) {
         impl_->pool = std::move(createdPool);
     }
     impl_->connected.store(true, std::memory_order_release);
+    GameMetrics::instance().registerHistogram("cgs_db_pool_wait_ms",
+                                              HistogramBuckets::defaultLatency());
+    Impl::publishPoolGauges(stats);
     return GameResult<void>::ok(std::monostate{});
 }
 
@@ -636,6 +695,7 @@ void GameDatabase::disconnect() {
     if (localPool) {
         localPool->shutdown();
     }
+    Impl::clearPoolGauges();
 }
 
 // ---------------------------------------------------------------------------
@@ -662,7 +722,7 @@ GameResult<QueryResult> GameDatabase::query(std::string_view sql) {
             makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto leaseRes = pool->acquire();
+    auto leaseRes = impl_->acquireWithMetrics(pool);
     if (leaseRes.is_err()) {
         return GameResult<QueryResult>::err(
             makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
@@ -694,7 +754,7 @@ GameResult<uint64_t> GameDatabase::execute(std::string_view sql) {
             makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto leaseRes = pool->acquire();
+    auto leaseRes = impl_->acquireWithMetrics(pool);
     if (leaseRes.is_err()) {
         return GameResult<uint64_t>::err(
             makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
@@ -750,7 +810,7 @@ GameResult<QueryResult> GameDatabase::query(const PreparedStatement& stmt) {
         return GameResult<QueryResult>::err(compiled.error());
     }
 
-    auto leaseRes = pool->acquire();
+    auto leaseRes = impl_->acquireWithMetrics(pool);
     if (leaseRes.is_err()) {
         return GameResult<QueryResult>::err(
             makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
@@ -783,7 +843,7 @@ GameResult<uint64_t> GameDatabase::executeCommand(const PreparedStatement& stmt)
         return GameResult<uint64_t>::err(compiled.error());
     }
 
-    auto leaseRes = pool->acquire();
+    auto leaseRes = impl_->acquireWithMetrics(pool);
     if (leaseRes.is_err()) {
         return GameResult<uint64_t>::err(
             makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));
@@ -826,7 +886,7 @@ GameResult<Transaction> GameDatabase::beginTransaction() {
             makeError(ErrorCode::NotConnected, "not connected to database"));
     }
 
-    auto leaseRes = pool->acquire();
+    auto leaseRes = impl_->acquireWithMetrics(pool);
     if (leaseRes.is_err()) {
         return GameResult<Transaction>::err(
             makeError(mapAcquireErrorCode(leaseRes.error().message), leaseRes.error().message));

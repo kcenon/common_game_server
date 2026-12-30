@@ -41,6 +41,16 @@ cgs::service::GameServerConfig buildGameConfig(const cgs::foundation::ConfigMana
         cfg.aiTickInterval = aiTick.value();
     }
 
+    auto parallelEcs = config.get<bool>("game.parallel_ecs");
+    if (parallelEcs.is_ok()) {
+        cfg.parallelEcs = parallelEcs.value();
+    }
+
+    auto ecsWorkers = config.get<unsigned int>("game.ecs_worker_threads");
+    if (ecsWorkers.is_ok()) {
+        cfg.ecsWorkerThreads = ecsWorkers.value();
+    }
+
     return cfg;
 }
 
@@ -135,6 +145,13 @@ int main(int argc, char* argv[]) {
         grpcServer.setServing(false);
         health.setReady(false);
     });
+
+    auto onGameConfigChange = [&metrics](std::string_view /*key*/) {
+        metrics.incrementCounter("cgs_config_reloads_total", 1);
+    };
+    config.watch("game.ai_tick_interval", onGameConfigChange);
+    config.watch("game.spatial_cell_size", onGameConfigChange);
+    (void)cgs::service::enableLiveConfigWatch(config, bootstrap);
 
     health.setReady(true);
 

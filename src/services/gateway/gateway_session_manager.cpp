@@ -50,11 +50,21 @@ bool GatewaySessionManager::authenticateSession(cgs::foundation::SessionId sessi
     it->second.claims = std::move(claims);
     it->second.userId = userId;
     it->second.lastActivity = std::chrono::steady_clock::now();
+    if (userId > 0) {
+        userSessions_[userId] = sessionId;
+    }
     return true;
 }
 
 bool GatewaySessionManager::beginMigration(cgs::foundation::SessionId sessionId,
                                            std::string targetService) {
+    return beginMigration(sessionId, std::move(targetService), {}, 0);
+}
+
+bool GatewaySessionManager::beginMigration(cgs::foundation::SessionId sessionId,
+                                           std::string targetService,
+                                           std::string targetGameNode,
+                                           uint32_t targetInstanceId) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto it = sessions_.find(sessionId);
@@ -68,6 +78,8 @@ bool GatewaySessionManager::beginMigration(cgs::foundation::SessionId sessionId,
 
     it->second.state = ClientState::Migrating;
     it->second.currentService = std::move(targetService);
+    it->second.pendingGameNode = std::move(targetGameNode);
+    it->second.pendingInstanceId = targetInstanceId;
     it->second.lastActivity = std::chrono::steady_clock::now();
     return true;
 }
@@ -85,13 +97,61 @@ bool GatewaySessionManager::completeMigration(cgs::foundation::SessionId session
     }
 
     it->second.state = ClientState::Authenticated;
+    if (!it->second.pendingGameNode.empty()) {
+        it->second.assignedGameNode = std::move(it->second.pendingGameNode);
+        it->second.assignedInstanceId = it->second.pendingInstanceId;
+        it->second.pendingGameNode.clear();
+        it->second.pendingInstanceId = 0;
+    }
     it->second.lastActivity = std::chrono::steady_clock::now();
     return true;
 }
 
+bool GatewaySessionManager::assignGameNode(cgs::foundation::SessionId sessionId,
+                                           std::string nodeId,
+                                           uint32_t instanceId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto it = sessions_.find(sessionId);
+    if (it == sessions_.end()) {
+        return false;
+    }
+
+    it->second.assignedGameNode = std::move(nodeId);
+    if (instanceId != 0) {
+        it->second.assignedInstanceId = instanceId;
+    }
+    return true;
+}
+
+std::optional<ClientSession> GatewaySessionManager::findSessionByUserId(uint64_t userId) const {
+    if (userId == 0) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto uit = userSessions_.find(userId);
+    if (uit == userSessions_.end()) {
+        return std::nullopt;
+    }
+    auto sit = sessions_.find(uit->second);
+    if (sit == sessions_.end()) {
+        return std::nullopt;
+    }
+    return sit->second;
+}
+
 void GatewaySessionManager::removeSession(cgs::foundation::SessionId sessionId) {
     std::lock_guard<std::mutex> lock(mutex_);
-    sessions_.erase(sessionId);
+    auto it = sessions_.find(sessionId);
+    if (it != sessions_.end()) {
+        if (it->second.userId > 0) {
+            auto uit = userSessions_.find(it->second.userId);
+            if (uit != userSessions_.end() && uit->second == sessionId) {
+                userSessions_.erase(uit);
+            }
+        }
+        sessions_.erase(it);
+    }
 }
 
 std::optional<ClientSession> GatewaySessionManager::getSession(

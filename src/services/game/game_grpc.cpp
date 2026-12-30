@@ -22,6 +22,7 @@ constexpr const char* kMethodRemovePlayer = "/cgs.game.v1.GameService/RemovePlay
 constexpr const char* kMethodTransferPlayer = "/cgs.game.v1.GameService/TransferPlayer";
 constexpr const char* kMethodGetStats = "/cgs.game.v1.GameService/GetStats";
 constexpr const char* kMethodForwardClientFrame = "/cgs.game.v1.GameService/ForwardClientFrame";
+constexpr const char* kMethodStreamPushFrames = "/cgs.game.v1.GameService/StreamPushFrames";
 
 constexpr uint16_t kGameCommandOpcode = 0x0101;
 constexpr uint16_t kGameAckOpcode = 0x0102;
@@ -160,6 +161,7 @@ GameGrpcServer::GameGrpcServer(std::shared_ptr<GameServer> gameServer,
                 return GameResult<kcenon::container::value_container>::err(
                     makeError(ErrorCode::RpcUnavailable, "game server unavailable"));
             }
+            forwardedFrameCount_.fetch_add(1, std::memory_order_relaxed);
             const auto sessionId = rpc_codec::getU64(req, "session_id");
             const auto userId = rpc_codec::getU64(req, "user_id");
             const auto opcode = rpc_codec::getU16(req, "opcode");
@@ -199,6 +201,8 @@ GameGrpcServer::GameGrpcServer(std::shared_ptr<GameServer> gameServer,
             rpc_codec::setBytes(resp, "reply_payload", reply.replyPayload);
             return GameResult<kcenon::container::value_container>::ok(std::move(resp));
         });
+
+    registerPushStreamMethod(rpcServer_, kMethodStreamPushFrames, pushQueue_);
 }
 
 GameGrpcServer::~GameGrpcServer() {
@@ -206,11 +210,29 @@ GameGrpcServer::~GameGrpcServer() {
 }
 
 GameResult<void> GameGrpcServer::start() {
+    pushQueue_.reset();
     return rpcServer_.start();
 }
 
 void GameGrpcServer::stop() {
+    pushQueue_.stop();
     rpcServer_.stop();
+}
+
+bool GameGrpcServer::enqueuePushFrame(ServerPushFrame frame) {
+    return pushQueue_.enqueue(std::move(frame));
+}
+
+std::size_t GameGrpcServer::enqueuePushBatch(const ServerPushBatch& batch) {
+    return pushQueue_.enqueueBatch(batch);
+}
+
+std::size_t GameGrpcServer::pendingPushCount() const {
+    return pushQueue_.pendingCount();
+}
+
+uint64_t GameGrpcServer::droppedPushCount() const noexcept {
+    return pushQueue_.droppedCount();
 }
 
 void GameGrpcServer::setClientFrameHandler(ClientFrameHandler handler) {
@@ -240,6 +262,10 @@ uint64_t GameGrpcServer::requestCount() const noexcept {
 
 uint64_t GameGrpcServer::tracedRequestCount() const noexcept {
     return rpcServer_.tracedRequestCount();
+}
+
+uint64_t GameGrpcServer::forwardedFrameCount() const noexcept {
+    return forwardedFrameCount_.load(std::memory_order_relaxed);
 }
 
 // ── GameGrpcClient ──────────────────────────────────────────────────────────
@@ -367,6 +393,11 @@ GameResult<ForwardedFrameReply> GameGrpcClient::forwardClientFrame(
     reply.replyOpcode = rpc_codec::getU16(vc, "reply_opcode");
     reply.replyPayload = rpc_codec::getBytes(vc, "reply_payload");
     return GameResult<ForwardedFrameReply>::ok(std::move(reply));
+}
+
+GameResult<std::vector<ServerPushFrame>> GameGrpcClient::pullPushStream(
+    uint32_t maxFrames, std::chrono::milliseconds waitTimeout) {
+    return pullPushStreamMethod(rpcClient_, kMethodStreamPushFrames, maxFrames, waitTimeout);
 }
 
 }  // namespace cgs::service

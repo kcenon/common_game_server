@@ -1,14 +1,17 @@
-#include <gtest/gtest.h>
-
 #include "cgs/foundation/types.hpp"
+#include "cgs/service/game_node_router.hpp"
 #include "cgs/service/gateway_session_manager.hpp"
 #include "cgs/service/gateway_types.hpp"
 #include "cgs/service/route_table.hpp"
+#include "cgs/service/service_rpc.hpp"
 #include "cgs/service/token_bucket.hpp"
 
 #include <chrono>
+#include <set>
 #include <string>
 #include <thread>
+
+#include <gtest/gtest.h>
 
 using namespace cgs::service;
 using cgs::foundation::SessionId;
@@ -224,9 +227,7 @@ class GatewaySessionManagerTest : public ::testing::Test {
 protected:
     GatewaySessionManager mgr{100};
 
-    static SessionId sid(uint64_t id) {
-        return SessionId(id);
-    }
+    static SessionId sid(uint64_t id) { return SessionId(id); }
 
     static TokenClaims testClaims(const std::string& username) {
         TokenClaims claims;
@@ -433,4 +434,115 @@ TEST_F(GatewaySessionManagerTest, FullSessionLifecycle) {
     // 6. Client disconnects.
     mgr.removeSession(sid(1));
     EXPECT_EQ(mgr.sessionCount(), 0u);
+    EXPECT_FALSE(mgr.findSessionByUserId(100).has_value());
+}
+
+// =============================================================================
+// Sticky routing, GameNodeRouter, and push codec tests (#167)
+// =============================================================================
+
+TEST_F(GatewaySessionManagerTest, AssignGameNodeAndFindByUserId) {
+    EXPECT_TRUE(mgr.createSession(sid(10), "10.0.0.10"));
+    EXPECT_TRUE(mgr.authenticateSession(sid(10), testClaims("hero"), 777));
+
+    auto byUser = mgr.findSessionByUserId(777);
+    ASSERT_TRUE(byUser.has_value());
+    EXPECT_EQ(byUser->sessionId, sid(10));
+    EXPECT_TRUE(byUser->assignedGameNode.empty());
+
+    EXPECT_TRUE(mgr.assignGameNode(sid(10), "game-0", 42));
+    byUser = mgr.findSessionByUserId(777);
+    ASSERT_TRUE(byUser.has_value());
+    EXPECT_EQ(byUser->assignedGameNode, "game-0");
+    EXPECT_EQ(byUser->assignedInstanceId, 42u);
+
+    // Live migration flips assignedGameNode and instanceId on completion.
+    EXPECT_TRUE(mgr.beginMigration(sid(10), "game", "game-1", 88));
+    EXPECT_TRUE(mgr.completeMigration(sid(10)));
+    byUser = mgr.findSessionByUserId(777);
+    ASSERT_TRUE(byUser.has_value());
+    EXPECT_EQ(byUser->state, ClientState::Authenticated);
+    EXPECT_EQ(byUser->assignedGameNode, "game-1");
+    EXPECT_EQ(byUser->assignedInstanceId, 88u);
+
+    mgr.removeSession(sid(10));
+    EXPECT_FALSE(mgr.findSessionByUserId(777).has_value());
+}
+
+TEST(GameNodeRouterTest, ConsistentHashingAndFailover) {
+    GameNodeRouter router;
+    EXPECT_FALSE(router.selectNode(1001).has_value());
+
+    router.registerNode("game-0", nullptr, true);
+    router.registerNode("game-1", nullptr, true);
+    EXPECT_EQ(router.nodeCount(), 2u);
+
+    // Deterministic per userId.
+    auto first = router.selectNode(4242);
+    ASSERT_TRUE(first.has_value());
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_EQ(router.selectNode(4242), first);
+    }
+
+    // Multiple user IDs distribute across both registered nodes.
+    std::set<std::string> distinct;
+    for (uint64_t uid = 1; uid <= 64; ++uid) {
+        auto picked = router.selectNode(uid);
+        ASSERT_TRUE(picked.has_value());
+        distinct.insert(*picked);
+    }
+    EXPECT_EQ(distinct.size(), 2u);
+
+    // Failover skips unhealthy or excluded nodes cleanly.
+    auto alt = router.selectNodeExcluding(4242, *first);
+    ASSERT_TRUE(alt.has_value());
+    EXPECT_NE(*alt, *first);
+
+    router.setNodeHealthy(*first, false);
+    EXPECT_FALSE(router.isNodeHealthy(*first));
+    EXPECT_EQ(router.selectNode(4242), alt);
+
+    router.unregisterNode(*alt);
+    EXPECT_FALSE(router.selectNode(4242).has_value());
+}
+
+TEST(PushStreamCodecTest, EncodeDecodeAndQueueBounds) {
+    ServerPushBatch batch;
+    batch.sourceNodeId = "game-1";
+
+    ServerPushFrame f1;
+    f1.targetUserIds = {1001, 1002};
+    f1.targetSessionIds = {55};
+    f1.opcode = 0x0150;
+    f1.payload = {1, 2, 3, 4};
+    f1.traceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+    f1.assignGameNode = "game-1";
+    f1.assignInstanceId = 9;
+    f1.initiateTransfer = true;
+    batch.frames.push_back(f1);
+
+    kcenon::container::value_container vc;
+    rpc_codec::encodePushBatch(vc, batch);
+    auto decoded = rpc_codec::decodePushBatch(vc);
+    EXPECT_EQ(decoded.sourceNodeId, "game-1");
+    ASSERT_EQ(decoded.frames.size(), 1u);
+    EXPECT_EQ(decoded.frames[0].targetUserIds, f1.targetUserIds);
+    EXPECT_EQ(decoded.frames[0].targetSessionIds, f1.targetSessionIds);
+    EXPECT_EQ(decoded.frames[0].opcode, 0x0150u);
+    EXPECT_EQ(decoded.frames[0].payload, f1.payload);
+    EXPECT_EQ(decoded.frames[0].traceparent, f1.traceparent);
+    EXPECT_EQ(decoded.frames[0].assignGameNode, "game-1");
+    EXPECT_EQ(decoded.frames[0].assignInstanceId, 9u);
+    EXPECT_TRUE(decoded.frames[0].initiateTransfer);
+
+    PushStreamQueue queue(2);
+    EXPECT_TRUE(queue.enqueue(f1));
+    EXPECT_TRUE(queue.enqueue(f1));
+    EXPECT_FALSE(queue.enqueue(f1));
+    EXPECT_EQ(queue.pendingCount(), 2u);
+    EXPECT_EQ(queue.droppedCount(), 1u);
+
+    auto drained = queue.drain(4, std::chrono::milliseconds(0));
+    EXPECT_EQ(drained.size(), 2u);
+    EXPECT_EQ(queue.pendingCount(), 0u);
 }

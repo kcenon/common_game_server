@@ -22,6 +22,7 @@ constexpr const char* kMethodEnqueueParty = "/cgs.lobby.v1.LobbyService/EnqueueP
 constexpr const char* kMethodProcessMatchmaking = "/cgs.lobby.v1.LobbyService/ProcessMatchmaking";
 constexpr const char* kMethodGetStats = "/cgs.lobby.v1.LobbyService/GetStats";
 constexpr const char* kMethodForwardClientFrame = "/cgs.lobby.v1.LobbyService/ForwardClientFrame";
+constexpr const char* kMethodStreamPushFrames = "/cgs.lobby.v1.LobbyService/StreamPushFrames";
 
 constexpr uint16_t kLobbyQueueRequestOpcode = 0x0201;
 constexpr uint16_t kLobbyQueueAckOpcode = 0x0202;
@@ -250,6 +251,8 @@ LobbyGrpcServer::LobbyGrpcServer(std::shared_ptr<LobbyServer> lobbyServer,
             rpc_codec::setBytes(resp, "reply_payload", reply.replyPayload);
             return GameResult<kcenon::container::value_container>::ok(std::move(resp));
         });
+
+    registerPushStreamMethod(rpcServer_, kMethodStreamPushFrames, pushQueue_);
 }
 
 LobbyGrpcServer::~LobbyGrpcServer() {
@@ -257,11 +260,29 @@ LobbyGrpcServer::~LobbyGrpcServer() {
 }
 
 GameResult<void> LobbyGrpcServer::start() {
+    pushQueue_.reset();
     return rpcServer_.start();
 }
 
 void LobbyGrpcServer::stop() {
+    pushQueue_.stop();
     rpcServer_.stop();
+}
+
+bool LobbyGrpcServer::enqueuePushFrame(ServerPushFrame frame) {
+    return pushQueue_.enqueue(std::move(frame));
+}
+
+std::size_t LobbyGrpcServer::enqueuePushBatch(const ServerPushBatch& batch) {
+    return pushQueue_.enqueueBatch(batch);
+}
+
+std::size_t LobbyGrpcServer::pendingPushCount() const {
+    return pushQueue_.pendingCount();
+}
+
+uint64_t LobbyGrpcServer::droppedPushCount() const noexcept {
+    return pushQueue_.droppedCount();
 }
 
 void LobbyGrpcServer::setClientFrameHandler(ClientFrameHandler handler) {
@@ -458,6 +479,11 @@ GameResult<ForwardedFrameReply> LobbyGrpcClient::forwardClientFrame(
     reply.replyOpcode = rpc_codec::getU16(vc, "reply_opcode");
     reply.replyPayload = rpc_codec::getBytes(vc, "reply_payload");
     return GameResult<ForwardedFrameReply>::ok(std::move(reply));
+}
+
+GameResult<std::vector<ServerPushFrame>> LobbyGrpcClient::pullPushStream(
+    uint32_t maxFrames, std::chrono::milliseconds waitTimeout) {
+    return pullPushStreamMethod(rpcClient_, kMethodStreamPushFrames, maxFrames, waitTimeout);
 }
 
 }  // namespace cgs::service

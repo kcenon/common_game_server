@@ -138,11 +138,25 @@ public:
     [[nodiscard]] cgs::foundation::GameResult<GatewayAction> handleMessage(
         cgs::foundation::SessionId sessionId, uint16_t opcode, std::vector<uint8_t> payload);
 
-    // -- Migration ------------------------------------------------------------
+    // -- Migration & sticky routing -------------------------------------------
 
     /// Initiate a server transfer for an authenticated client.
     [[nodiscard]] cgs::foundation::GameResult<void> initiateServerTransfer(
         cgs::foundation::SessionId sessionId, std::string targetService);
+
+    /// Initiate a live transfer between named GameServer nodes (`game-0` -> `game-1`).
+    [[nodiscard]] cgs::foundation::GameResult<void> initiateGameNodeTransfer(
+        cgs::foundation::SessionId sessionId,
+        std::string targetGameNode,
+        uint32_t targetInstanceId = 0);
+
+    /// Assign the sticky GameServer node for an active session.
+    [[nodiscard]] bool assignGameNode(cgs::foundation::SessionId sessionId,
+                                      std::string nodeId,
+                                      uint32_t instanceId = 0);
+
+    /// Find an active session snapshot by authenticated user ID.
+    [[nodiscard]] std::optional<ClientSession> findSessionByUserId(uint64_t userId) const;
 
     // -- Maintenance ----------------------------------------------------------
 

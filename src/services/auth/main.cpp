@@ -8,6 +8,7 @@
 #include "cgs/foundation/game_database.hpp"
 #include "cgs/foundation/game_metrics.hpp"
 #include "cgs/service/auth_grpc.hpp"
+#include "cgs/service/auth_http_adapter.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/auth_types.hpp"
 #include "cgs/service/health_server.hpp"
@@ -146,6 +147,35 @@ cgs::service::ServiceRpcServerConfig buildAuthRpcConfig(
     return rpc;
 }
 
+cgs::service::AuthHttpConfig buildAuthHttpConfig(const cgs::foundation::ConfigManager& config) {
+    cgs::service::AuthHttpConfig httpCfg;
+    if (auto enabled = config.get<bool>("auth.http.enabled"); enabled.is_ok()) {
+        httpCfg.enabled = enabled.value();
+    }
+    if (auto bindAddr = config.get<std::string>("auth.http.bind_address");
+        bindAddr.is_ok() && !bindAddr.value().empty()) {
+        httpCfg.bindAddress = std::move(bindAddr).value();
+    }
+    if (auto port = config.get<int>("auth.http.port");
+        port.is_ok() && port.value() >= 0 && port.value() <= 65535) {
+        httpCfg.port = static_cast<uint16_t>(port.value());
+    }
+    if (auto certPath = config.get<std::string>("auth.http.tls.cert_path");
+        certPath.is_ok() && !certPath.value().empty()) {
+        httpCfg.certPath = std::move(certPath).value();
+        httpCfg.useTls = true;
+    }
+    if (auto keyPath = config.get<std::string>("auth.http.tls.key_path");
+        keyPath.is_ok() && !keyPath.value().empty()) {
+        httpCfg.keyPath = std::move(keyPath).value();
+    }
+    if (auto caPath = config.get<std::string>("auth.http.tls.ca_path");
+        caPath.is_ok() && !caPath.value().empty()) {
+        httpCfg.caPath = std::move(caPath).value();
+    }
+    return httpCfg;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -230,11 +260,31 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    std::unique_ptr<cgs::service::AuthHttpAdapter> httpAdapter;
+    auto httpCfg = buildAuthHttpConfig(config);
+    if (httpCfg.enabled) {
+        httpAdapter = std::make_unique<cgs::service::AuthHttpAdapter>(authServer, httpCfg);
+        auto httpStart = httpAdapter->start();
+        if (httpStart.is_err()) {
+            std::cerr << "Failed to start auth HTTP adapter: " << httpStart.error().message << "\n";
+            grpcServer.stop();
+            if (authDb) {
+                authDb->disconnect();
+            }
+            health.stop();
+            return EXIT_FAILURE;
+        }
+    }
+
     (void)bootstrap.registerShutdownHook("health_stop",
                                          [&](std::chrono::milliseconds) { health.stop(); });
     if (authDb) {
         (void)bootstrap.registerShutdownHook(
             "auth_db_disconnect", [&](std::chrono::milliseconds) { authDb->disconnect(); });
+    }
+    if (httpAdapter) {
+        (void)bootstrap.registerShutdownHook(
+            "auth_http_stop", [&](std::chrono::milliseconds) { httpAdapter->stop(); });
     }
     (void)bootstrap.registerShutdownHook("auth_grpc_stop",
                                          [&](std::chrono::milliseconds) { grpcServer.stop(); });

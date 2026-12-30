@@ -168,6 +168,9 @@ public:
     /// Returns the list of disconnected session IDs.
     [[nodiscard]] std::vector<cgs::foundation::SessionId> cleanupExpiredAuth();
 
+    /// Snapshot IDs of currently Authenticated (and Migrating) sessions.
+    [[nodiscard]] std::vector<cgs::foundation::SessionId> authenticatedSessionIds() const;
+
     // -- Statistics -----------------------------------------------------------
 
     /// Get a snapshot of a single client session, if present.

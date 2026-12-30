@@ -16,6 +16,7 @@
 #include "cgs/foundation/game_metrics.hpp"
 #include "cgs/foundation/game_network_manager.hpp"
 #include "cgs/service/auth_grpc.hpp"
+#include "cgs/service/auth_http_adapter.hpp"
 #include "cgs/service/auth_server.hpp"
 #include "cgs/service/dbproxy_grpc.hpp"
 #include "cgs/service/dbproxy_server.hpp"
@@ -23,17 +24,23 @@
 #include "cgs/service/game_server.hpp"
 #include "cgs/service/gateway_network_runtime.hpp"
 #include "cgs/service/gateway_server.hpp"
+#include "cgs/service/json_util.hpp"
 #include "cgs/service/lobby_grpc.hpp"
+#include "cgs/service/lobby_matchmaking_coordinator.hpp"
 #include "cgs/service/lobby_server.hpp"
+#include "cgs/service/persistence_manager.hpp"
 #include "cgs/service/service_rpc.hpp"
 #include "cgs/service/token_store.hpp"
 #include "cgs/service/user_repository.hpp"
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <future>
+#include <kcenon/network/facade/http_facade.h>
 #include <kcenon/network/facade/quic_facade.h>
 #include <kcenon/network/facade/tcp_facade.h>
 #include <kcenon/network/interfaces/connection_observer.h>
@@ -935,4 +942,431 @@ TEST(DistributedMeshIntegrationTest, RpcInterceptorGzipCircuitBreakerAndDbPoolMe
     dbClient.disconnect();
     dbGrpc.stop();
     dbServer->stop();
+}
+
+TEST(DistributedMeshIntegrationTest, GameServerWalSnapshotCrashRecovery) {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto liveRoot = std::filesystem::temp_directory_path() / ("cgs_crash_live_" + stamp);
+    const auto crashedRoot = std::filesystem::temp_directory_path() / ("cgs_crash_copy_" + stamp);
+    struct DirCleanup {
+        std::filesystem::path a;
+        std::filesystem::path b;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(a, ec);
+            std::filesystem::remove_all(b, ec);
+        }
+    } cleanup{liveRoot, crashedRoot};
+
+    PersistenceConfig pCfg1;
+    pCfg1.wal.directory = liveRoot / "wal";
+    pCfg1.wal.syncOnWrite = true;
+    pCfg1.snapshot.directory = liveRoot / "snapshots";
+    pCfg1.snapshot.maxRetained = 3;
+    pCfg1.snapshotInterval = std::chrono::seconds{300};
+
+    {
+        GameServer gs1(GameServerConfig{.tickRate = 20, .maxInstances = 32});
+        PersistenceManager pm1(pCfg1);
+        ASSERT_TRUE(attachGamePersistence(gs1, pm1).is_ok());
+
+        auto inst = gs1.createInstance(1, 32);
+        ASSERT_TRUE(inst.is_ok());
+        ASSERT_TRUE(gs1.addPlayer(PlayerId(101), inst.value()).is_ok());
+        ASSERT_TRUE(gs1.addPlayer(PlayerId(102), inst.value()).is_ok());
+        ASSERT_TRUE(gs1.setPlayerPosition(PlayerId(101), 12.5f, 1.0f, -4.5f).is_ok());
+        auto dmgRes = gs1.applyPlayerDamage(PlayerId(101), 25);
+        ASSERT_TRUE(dmgRes.is_ok());
+        EXPECT_EQ(dmgRes.value(), 75);
+
+        // Snapshot truncates WAL up to current sequence.
+        ASSERT_TRUE(pm1.takeSnapshot().is_ok());
+
+        // Apply post-snapshot mutations recorded ONLY in WAL before simulated SIGKILL.
+        ASSERT_TRUE(gs1.setPlayerPosition(PlayerId(101), 88.0f, 2.0f, -9.0f).is_ok());
+        ASSERT_TRUE(gs1.addPlayer(PlayerId(103), inst.value()).is_ok());
+        ASSERT_TRUE(gs1.setPlayerPosition(PlayerId(103), 3.0f, 4.0f, 5.0f).is_ok());
+        ASSERT_TRUE(gs1.removePlayer(PlayerId(102)).is_ok());
+        EXPECT_GE(pm1.pendingWalEntries(), 3u);
+
+        // Copy on-disk WAL + snapshot state before clean stop() writes another snapshot.
+        std::filesystem::copy(liveRoot, crashedRoot, std::filesystem::copy_options::recursive);
+        pm1.stop();
+        gs1.stop();
+    }
+
+    PersistenceConfig pCfg2;
+    pCfg2.wal.directory = crashedRoot / "wal";
+    pCfg2.wal.syncOnWrite = false;
+    pCfg2.snapshot.directory = crashedRoot / "snapshots";
+    pCfg2.snapshot.maxRetained = 3;
+    pCfg2.snapshotInterval = std::chrono::seconds{300};
+
+    GameServer gs2(GameServerConfig{.tickRate = 20, .maxInstances = 32});
+    PersistenceManager pm2(pCfg2);
+    ASSERT_TRUE(attachGamePersistence(gs2, pm2).is_ok());
+
+    const auto p101 = gs2.getPlayerState(PlayerId(101));
+    ASSERT_TRUE(p101.has_value());
+    EXPECT_FLOAT_EQ(p101->x, 88.0f);
+    EXPECT_FLOAT_EQ(p101->y, 2.0f);
+    EXPECT_FLOAT_EQ(p101->z, -9.0f);
+    EXPECT_EQ(p101->health, 75);
+
+    const auto p103 = gs2.getPlayerState(PlayerId(103));
+    ASSERT_TRUE(p103.has_value());
+    EXPECT_FLOAT_EQ(p103->x, 3.0f);
+    EXPECT_FLOAT_EQ(p103->y, 4.0f);
+    EXPECT_FLOAT_EQ(p103->z, 5.0f);
+
+    EXPECT_FALSE(gs2.getPlayerState(PlayerId(102)).has_value());
+    EXPECT_EQ(gs2.stats().playerCount, 2u);
+
+    const std::string prom = GameMetrics::instance().scrape();
+    EXPECT_NE(prom.find("cgs_wal_pending_entries"), std::string::npos);
+
+    pm2.stop();
+    gs2.stop();
+}
+
+TEST(DistributedMeshIntegrationTest, FullFiveServicePlayerLifecycleEndToEnd) {
+    auto certsRes = generateSelfSignedTlsCerts("full_e2e");
+    ASSERT_TRUE(certsRes.is_ok()) << certsRes.error().message;
+    const auto& certs = certsRes.value();
+
+    // 1. DBProxy (SQLite :memory:) + gRPC server.
+    DBProxyConfig dbCfg;
+    dbCfg.primary.connectionString = ":memory:";
+    dbCfg.primary.dbType = DatabaseType::SQLite;
+    dbCfg.primary.minConnections = 1;
+    dbCfg.primary.maxConnections = 1;
+    auto dbServer = std::make_shared<DBProxyServer>(dbCfg);
+    ASSERT_TRUE(dbServer->start().is_ok());
+    DBProxyGrpcServer dbGrpc(dbServer, makeServerRpcCfg(certs));
+    ASSERT_TRUE(dbGrpc.start().is_ok());
+
+    auto dbClient = std::make_shared<DBProxyGrpcClient>(
+        makeClientRpcCfg("e2e-db-client", {RpcEndpoint{"127.0.0.1", dbGrpc.boundPort()}}, certs));
+    ASSERT_TRUE(dbClient->connect().is_ok());
+
+    // 2. AuthService.
+    AuthConfig authCfg;
+    authCfg.signingKey = "full-five-service-e2e-signing-key-32-bytes!!";
+    authCfg.rateLimitMaxAttempts = 100;
+    auto authServer = std::make_shared<AuthServer>(authCfg,
+                                                   std::make_shared<InMemoryUserRepository>(),
+                                                   std::make_shared<InMemoryTokenStore>());
+    AuthGrpcServer authGrpc(authServer, makeServerRpcCfg(certs));
+    ASSERT_TRUE(authGrpc.start().is_ok());
+
+    auto authClient = std::make_shared<AuthGrpcClient>(makeClientRpcCfg(
+        "e2e-auth-client", {RpcEndpoint{"127.0.0.1", authGrpc.boundPort()}}, certs));
+    ASSERT_TRUE(authClient->connect().is_ok());
+
+    // 3. GameService with persistence + DBProxy + 20 Hz AOI push.
+    const auto persistRoot =
+        std::filesystem::temp_directory_path() /
+        ("cgs_e2e_persist_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct RmDir {
+        std::filesystem::path dir;
+        ~RmDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } persistCleanup{persistRoot};
+
+    auto gameServer = std::make_shared<GameServer>(GameServerConfig{.tickRate = 20});
+    PersistenceConfig gamePersistCfg;
+    gamePersistCfg.wal.directory = persistRoot / "wal";
+    gamePersistCfg.wal.syncOnWrite = false;
+    gamePersistCfg.snapshot.directory = persistRoot / "snapshots";
+    gamePersistCfg.snapshotInterval = std::chrono::seconds{60};
+    PersistenceManager persistence(gamePersistCfg);
+    ASSERT_TRUE(attachGamePersistence(*gameServer, persistence, dbClient).is_ok());
+    ASSERT_TRUE(gameServer->start().is_ok());
+
+    GameGrpcServer gameGrpc(gameServer, makeServerRpcCfg(certs));
+    gameGrpc.enableAoiDeltaPush(true);
+    ASSERT_TRUE(gameGrpc.start().is_ok());
+
+    auto gameClient = std::make_shared<GameGrpcClient>(makeClientRpcCfg(
+        "e2e-game-client", {RpcEndpoint{"127.0.0.1", gameGrpc.boundPort()}}, certs));
+    ASSERT_TRUE(gameClient->connect().is_ok());
+
+    // 4. LobbyService + gRPC server.
+    LobbyConfig lobbyCfg;
+    lobbyCfg.queueConfig.minPlayersPerMatch = 2;
+    lobbyCfg.queueConfig.maxPlayersPerMatch = 2;
+    auto lobbyServer = std::make_shared<LobbyServer>(lobbyCfg);
+    ASSERT_TRUE(lobbyServer->start().is_ok());
+    LobbyGrpcServer lobbyGrpc(lobbyServer, makeServerRpcCfg(certs));
+    ASSERT_TRUE(lobbyGrpc.start().is_ok());
+
+    auto lobbyClient = std::make_shared<LobbyGrpcClient>(makeClientRpcCfg(
+        "e2e-lobby-client", {RpcEndpoint{"127.0.0.1", lobbyGrpc.boundPort()}}, certs));
+    ASSERT_TRUE(lobbyClient->connect().is_ok());
+
+    // 5. GatewayServer + GatewayNetworkRuntime with direct push RPC listener.
+    GatewayConfig gwCfg;
+    gwCfg.tcpPort = 0;
+    gwCfg.webSocketPort = 0;
+    gwCfg.rateLimitCapacity = 200;
+    gwCfg.rateLimitRefillRate = 100;
+    auto gateway = std::make_shared<GatewayServer>(gwCfg, authClient);
+    gateway->addRoute(0x0100, 0x01FF, "game", true);
+    gateway->addRoute(0x0200, 0x02FF, "lobby", true);
+    ASSERT_TRUE(gateway->start().is_ok());
+
+    GatewayNetworkConfig netCfg;
+    netCfg.enableTcp = true;
+    netCfg.tcpPort = 0;
+    netCfg.enablePushStreaming = true;
+    netCfg.pushPollInterval = std::chrono::milliseconds(10);
+    netCfg.enablePushServer = true;
+    netCfg.pushBindAddress = "127.0.0.1";
+    netCfg.pushPort = 0;
+    netCfg.pushRpcTls.certPath = certs.certPath;
+    netCfg.pushRpcTls.keyPath = certs.keyPath;
+    netCfg.pushRpcTls.caPath = certs.certPath;
+
+    GatewayNetworkRuntime runtime(gateway, netCfg, nullptr, lobbyClient);
+    runtime.registerGameNode("game-0", gameClient);
+    ASSERT_TRUE(runtime.start().is_ok());
+    ASSERT_GT(runtime.boundPushRpcPort(), 0u);
+
+    auto gwPushCliCfg = makeClientRpcCfg(
+        "lobby-gw-push", {RpcEndpoint{"127.0.0.1", runtime.boundPushRpcPort()}}, certs);
+    auto gatewayPushClient = std::make_shared<GatewayPushClient>(gwPushCliCfg);
+    ASSERT_TRUE(gatewayPushClient->connect().is_ok());
+
+    auto gameForLobby = std::make_shared<GameGrpcClient>(makeClientRpcCfg(
+        "lobby-game-client", {RpcEndpoint{"127.0.0.1", gameGrpc.boundPort()}}, certs));
+    ASSERT_TRUE(gameForLobby->connect().is_ok());
+
+    LobbyMatchmakingConfig mmCfg;
+    mmCfg.tickInterval = std::chrono::milliseconds(30);
+    LobbyMatchmakingCoordinator matchmaking(
+        lobbyServer, mmCfg, &lobbyGrpc, gatewayPushClient, {{"game-0", gameForLobby}});
+    matchmaking.start();
+
+    const uint16_t gwTcpPort = runtime.boundPort(Protocol::TCP);
+    MeshClient c1;
+    MeshClient c2;
+    ASSERT_TRUE(c1.connectTcp(gwTcpPort));
+    ASSERT_TRUE(c2.connectTcp(gwTcpPort));
+
+    auto registerLoginAuth = [&](MeshClient& cli, const std::string& user) {
+        const std::string reg = R"({"username":")" + user + R"(","email":")" + user +
+                                R"(@e2e.test","password":"StrongPass1!"})";
+        ASSERT_TRUE(cli.sendString(GatewayOpcode::Register, reg));
+        auto regReply = cli.waitForOpcode(GatewayOpcode::AuthTokensReply);
+        ASSERT_TRUE(regReply.has_value());
+
+        const std::string login = R"({"username":")" + user + R"(","password":"StrongPass1!"})";
+        ASSERT_TRUE(cli.sendString(GatewayOpcode::Login, login));
+        auto loginReply = cli.waitForOpcode(GatewayOpcode::AuthTokensReply);
+        ASSERT_TRUE(loginReply.has_value());
+        auto parsed = json::parseFlatObject(
+            std::string(loginReply->payload.begin(), loginReply->payload.end()));
+        ASSERT_TRUE(parsed.has_value());
+        ASSERT_EQ((*parsed)["ok"], "true");
+        const std::string token = (*parsed)["access_token"];
+        ASSERT_FALSE(token.empty());
+
+        ASSERT_TRUE(cli.sendString(GatewayOpcode::Authenticate, token));
+        auto authAck = cli.waitForOpcode(GatewayOpcode::AuthResult);
+        ASSERT_TRUE(authAck.has_value());
+        ASSERT_EQ(authAck->payload.size(), 1u);
+        EXPECT_EQ(authAck->payload[0], 0x00);
+    };
+
+    registerLoginAuth(c1, "e2e_player1");
+    registerLoginAuth(c2, "e2e_player2");
+
+    // Both players join Lobby matchmaking queue via Gateway.
+    ASSERT_TRUE(c1.sendString(LobbyOpcode::QueueRequest, "duel"));
+    ASSERT_TRUE(c1.waitForOpcode(LobbyOpcode::QueueAck).has_value());
+    ASSERT_TRUE(c2.sendString(LobbyOpcode::QueueRequest, "duel"));
+    ASSERT_TRUE(c2.waitForOpcode(LobbyOpcode::QueueAck).has_value());
+
+    // Automatic matchmaking tick allocates Game instance and pushes MatchReady.
+    auto m1 = c1.waitForOpcode(LobbyOpcode::MatchReady);
+    auto m2 = c2.waitForOpcode(LobbyOpcode::MatchReady);
+    ASSERT_TRUE(m1.has_value());
+    ASSERT_TRUE(m2.has_value());
+    EXPECT_GE(matchmaking.matchesPlaced(), 1u);
+    EXPECT_EQ(gameServer->stats().playerCount, 2u);
+
+    // Client sends real Move opcode (0x0110) through Gateway sticky route.
+    std::vector<uint8_t> movePayload;
+    auto pushFloat = [&](float f) {
+        const uint32_t bits = std::bit_cast<uint32_t>(f);
+        for (int i = 0; i < 4; ++i) {
+            movePayload.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
+        }
+    };
+    pushFloat(42.0f);
+    pushFloat(3.0f);
+    pushFloat(-15.5f);
+    ASSERT_TRUE(c1.send(GameOpcode::Move, movePayload));
+    auto moveAck = c1.waitForOpcode(GameOpcode::MoveAck);
+    ASSERT_TRUE(moveAck.has_value());
+
+    // 20 Hz AOI delta push is pushed from GameGrpcServer through Gateway.
+    auto aoi1 = c1.waitForOpcode(GameOpcode::AoiDeltaPush);
+    auto aoi2 = c2.waitForOpcode(GameOpcode::AoiDeltaPush);
+    ASSERT_TRUE(aoi1.has_value());
+    ASSERT_TRUE(aoi2.has_value());
+
+    // Persistence synced player rows through DBProxy.
+    auto dbRows = dbClient->query("SELECT COUNT(*) AS cnt FROM cgs_player_states;");
+    ASSERT_TRUE(dbRows.is_ok());
+    ASSERT_FALSE(dbRows.value().empty());
+
+    matchmaking.stop();
+    c1.close();
+    c2.close();
+    runtime.stop();
+    gateway->stop();
+    gameGrpc.stop();
+    persistence.stop();
+    gameServer->stop();
+    lobbyGrpc.stop();
+    lobbyServer->stop();
+    authGrpc.stop();
+    dbGrpc.stop();
+    dbServer->stop();
+    gatewayPushClient->disconnect();
+    gameForLobby->disconnect();
+    lobbyClient->disconnect();
+    gameClient->disconnect();
+    authClient->disconnect();
+    dbClient->disconnect();
+}
+
+TEST(DistributedMeshIntegrationTest, GatewayAutomaticEvictionClosesSockets) {
+    AuthConfig authCfg;
+    authCfg.signingKey = "eviction-test-signing-key-32-bytes-minimum!!";
+    auto authServer = std::make_shared<AuthServer>(authCfg,
+                                                   std::make_shared<InMemoryUserRepository>(),
+                                                   std::make_shared<InMemoryTokenStore>());
+    ASSERT_TRUE(authServer->registerUser({"idleuser", "idle@test.com", "StrongPass1!"}).is_ok());
+    auto loginRes = authServer->login("idleuser", "StrongPass1!", "127.0.0.1");
+    ASSERT_TRUE(loginRes.is_ok());
+
+    GatewayConfig gwCfg;
+    gwCfg.tcpPort = 0;
+    gwCfg.webSocketPort = 0;
+    gwCfg.authTimeout = std::chrono::seconds{1};
+    gwCfg.idleTimeout = std::chrono::seconds{1};
+    auto gateway = std::make_shared<GatewayServer>(gwCfg, authServer);
+    ASSERT_TRUE(gateway->start().is_ok());
+
+    GatewayNetworkConfig netCfg;
+    netCfg.enableTcp = true;
+    netCfg.tcpPort = 0;
+    netCfg.enablePushStreaming = false;
+    netCfg.enableMaintenanceTimer = true;
+    netCfg.maintenanceInterval = std::chrono::milliseconds(50);
+
+    GatewayNetworkRuntime runtime(gateway, netCfg);
+    ASSERT_TRUE(runtime.start().is_ok());
+    const uint16_t port = runtime.boundPort(Protocol::TCP);
+
+    MeshClient unauthCli;
+    MeshClient idleCli;
+    ASSERT_TRUE(unauthCli.connectTcp(port));
+    ASSERT_TRUE(idleCli.connectTcp(port));
+    ASSERT_TRUE(idleCli.sendString(GatewayOpcode::Authenticate, loginRes.value().accessToken));
+    ASSERT_TRUE(idleCli.waitForOpcode(GatewayOpcode::AuthResult).has_value());
+
+    // Wait up to 4 seconds for automatic 1s auth + idle timeout eviction + socket close.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (gateway->stats().totalConnections == 0u && !unauthCli.isConnected() &&
+            !idleCli.isConnected()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    EXPECT_EQ(gateway->stats().totalConnections, 0u);
+    EXPECT_FALSE(unauthCli.isConnected());
+    EXPECT_FALSE(idleCli.isConnected());
+
+    runtime.stop();
+    gateway->stop();
+}
+
+TEST(DistributedMeshIntegrationTest, AuthHttpAdapterJsonFlow) {
+    AuthConfig authCfg;
+    authCfg.signingKey = "auth-http-adapter-test-signing-key-32-bytes!";
+    authCfg.rateLimitMaxAttempts = 50;
+    auto authServer = std::make_shared<AuthServer>(authCfg,
+                                                   std::make_shared<InMemoryUserRepository>(),
+                                                   std::make_shared<InMemoryTokenStore>());
+
+    AuthHttpConfig httpCfg;
+    httpCfg.enabled = true;
+    httpCfg.bindAddress = "127.0.0.1";
+    httpCfg.port = 0;
+    AuthHttpAdapter adapter(authServer, httpCfg);
+    ASSERT_TRUE(adapter.start().is_ok());
+    const uint16_t port = adapter.boundPort();
+    ASSERT_GT(port, 0u);
+
+    using namespace kcenon::network;
+    facade::http_facade::client_config cliCfg;
+    cliCfg.host = "127.0.0.1";
+    cliCfg.port = port;
+    cliCfg.timeout = kTimeout;
+
+    // 1. POST /auth/register
+    http::http_request regReq;
+    regReq.method = "POST";
+    regReq.target = "/auth/register";
+    regReq.set_header("Content-Type", "application/json");
+    regReq.set_body(
+        R"({"username":"httpuser1","email":"httpuser1@test.com","password":"StrongPass1!"})");
+    auto regRes = facade::http_facade::send_request(cliCfg, regReq);
+    ASSERT_TRUE(regRes.is_ok()) << regRes.error().message;
+    EXPECT_EQ(regRes.value().status_code, 201);
+
+    // 2. POST /auth/login
+    http::http_request loginReq;
+    loginReq.method = "POST";
+    loginReq.target = "/auth/login";
+    loginReq.set_header("Content-Type", "application/json");
+    loginReq.set_body(R"({"username":"httpuser1","password":"StrongPass1!"})");
+    auto loginRes = facade::http_facade::send_request(cliCfg, loginReq);
+    ASSERT_TRUE(loginRes.is_ok()) << loginRes.error().message;
+    EXPECT_EQ(loginRes.value().status_code, 200);
+    auto loginFields = json::parseFlatObject(loginRes.value().body_string());
+    ASSERT_TRUE(loginFields.has_value());
+    const std::string access = (*loginFields)["access_token"];
+    const std::string refresh = (*loginFields)["refresh_token"];
+    ASSERT_FALSE(access.empty());
+    ASSERT_FALSE(refresh.empty());
+
+    // 3. GET /auth/validate
+    http::http_request valReq;
+    valReq.method = "GET";
+    valReq.target = "/auth/validate";
+    valReq.set_header("Authorization", "Bearer " + access);
+    auto valRes = facade::http_facade::send_request(cliCfg, valReq);
+    ASSERT_TRUE(valRes.is_ok()) << valRes.error().message;
+    EXPECT_EQ(valRes.value().status_code, 200);
+
+    // 4. POST /auth/refresh
+    http::http_request refReq;
+    refReq.method = "POST";
+    refReq.target = "/auth/refresh";
+    refReq.set_header("Content-Type", "application/json");
+    refReq.set_body(std::string(R"({"refresh_token":")") + refresh + R"("})");
+    auto refRes = facade::http_facade::send_request(cliCfg, refReq);
+    ASSERT_TRUE(refRes.is_ok()) << refRes.error().message;
+    EXPECT_EQ(refRes.value().status_code, 200);
+
+    adapter.stop();
 }

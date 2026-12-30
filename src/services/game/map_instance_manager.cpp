@@ -36,6 +36,39 @@ cgs::foundation::GameResult<uint32_t> MapInstanceManager::createInstance(uint32_
     return cgs::foundation::GameResult<uint32_t>::ok(id);
 }
 
+cgs::foundation::GameResult<uint32_t> MapInstanceManager::ensureInstance(uint32_t instanceId,
+                                                                         uint32_t mapId,
+                                                                         cgs::game::MapType type,
+                                                                         uint32_t maxPlayers) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (instances_.contains(instanceId)) {
+        return cgs::foundation::GameResult<uint32_t>::ok(instanceId);
+    }
+
+    if (instances_.size() >= static_cast<std::size_t>(maxInstances_)) {
+        return cgs::foundation::GameResult<uint32_t>::err(
+            cgs::foundation::makeError(cgs::foundation::ErrorCode::MapInstanceLimitReached,
+                                       "Maximum number of map instances reached"));
+    }
+
+    MapInstanceInfo info;
+    info.instanceId = instanceId;
+    info.mapId = mapId;
+    info.type = type;
+    info.state = InstanceState::Active;
+    info.playerCount = 0;
+    info.maxPlayers = maxPlayers;
+    info.createdAt = std::chrono::steady_clock::now();
+
+    instances_.emplace(instanceId, std::move(info));
+    if (instanceId >= nextInstanceId_) {
+        nextInstanceId_ = instanceId + 1;
+    }
+
+    return cgs::foundation::GameResult<uint32_t>::ok(instanceId);
+}
+
 cgs::foundation::GameResult<void> MapInstanceManager::destroyInstance(uint32_t instanceId) {
     std::lock_guard<std::mutex> lock(mutex_);
 

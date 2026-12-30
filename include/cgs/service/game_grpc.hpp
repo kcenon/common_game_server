@@ -20,6 +20,20 @@
 
 namespace cgs::service {
 
+/// Gameplay frame opcodes handled over Gateway -> GameServer gRPC forwarding (0x0100-0x01FF).
+namespace GameOpcode {
+constexpr uint16_t JoinInstance = 0x0100;
+constexpr uint16_t Command = 0x0101;
+constexpr uint16_t Ack = 0x0102;
+constexpr uint16_t Move = 0x0110;
+constexpr uint16_t MoveAck = 0x0111;
+constexpr uint16_t CombatAction = 0x0112;
+constexpr uint16_t CombatAck = 0x0113;
+constexpr uint16_t StateQuery = 0x0114;
+constexpr uint16_t StateReply = 0x0115;
+constexpr uint16_t AoiDeltaPush = 0x0120;
+}  // namespace GameOpcode
+
 /// Exposes a GameServer instance over gRPC (HTTP/2 + TLS).
 ///
 /// Registers:
@@ -44,8 +58,11 @@ public:
     [[nodiscard]] cgs::foundation::GameResult<void> start();
     void stop();
 
-    /// Override default client-frame forwarding handler (default handles 0x0101 -> 0x0102).
+    /// Override default client-frame forwarding handler.
     void setClientFrameHandler(ClientFrameHandler handler);
+
+    /// Enable or disable 20 Hz world-tick AOI delta push frames over push stream.
+    void enableAoiDeltaPush(bool enabled);
 
     /// Enqueue a server-initiated frame onto the outbound push stream.
     bool enqueuePushFrame(ServerPushFrame frame);

@@ -5,6 +5,10 @@
 
 #include "cgs/foundation/error_code.hpp"
 
+#include <bit>
+#include <map>
+#include <span>
+
 namespace cgs::service {
 
 namespace {
@@ -24,8 +28,41 @@ constexpr const char* kMethodGetStats = "/cgs.game.v1.GameService/GetStats";
 constexpr const char* kMethodForwardClientFrame = "/cgs.game.v1.GameService/ForwardClientFrame";
 constexpr const char* kMethodStreamPushFrames = "/cgs.game.v1.GameService/StreamPushFrames";
 
-constexpr uint16_t kGameCommandOpcode = 0x0101;
-constexpr uint16_t kGameAckOpcode = 0x0102;
+void writeU32LE(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+    }
+}
+
+void writeU64LE(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+    }
+}
+
+void writeF32LE(std::vector<uint8_t>& out, float v) {
+    writeU32LE(out, std::bit_cast<uint32_t>(v));
+}
+
+uint32_t readU32LE(std::span<const uint8_t> buf, std::size_t off) noexcept {
+    uint32_t v = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        v |= static_cast<uint32_t>(buf[off + i]) << (i * 8);
+    }
+    return v;
+}
+
+uint64_t readU64LE(std::span<const uint8_t> buf, std::size_t off) noexcept {
+    uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(buf[off + i]) << (i * 8);
+    }
+    return v;
+}
+
+float readF32LE(std::span<const uint8_t> buf, std::size_t off) noexcept {
+    return std::bit_cast<float>(readU32LE(buf, off));
+}
 
 }  // namespace
 
@@ -180,9 +217,85 @@ GameGrpcServer::GameGrpcServer(std::shared_ptr<GameServer> gameServer,
                     return GameResult<kcenon::container::value_container>::err(res.error());
                 }
                 reply = std::move(res).value();
-            } else if (opcode == kGameCommandOpcode) {
+            } else if (opcode == GameOpcode::JoinInstance) {
+                const uint64_t playerUid = userId != 0 ? userId : sessionId;
+                uint32_t instanceId = payload.size() >= 4 ? readU32LE(payload, 0) : 0;
+                if (instanceId == 0) {
+                    auto avail = gameServer_->availableInstances(1);
+                    if (!avail.empty()) {
+                        instanceId = avail.front();
+                    } else {
+                        auto created = gameServer_->createInstance(1);
+                        if (created.is_err()) {
+                            return GameResult<kcenon::container::value_container>::err(
+                                created.error());
+                        }
+                        instanceId = created.value();
+                    }
+                }
+                auto addRes = gameServer_->addPlayer(PlayerId(playerUid), instanceId);
+                if (addRes.is_err() &&
+                    cgs::foundation::errorCode(addRes.error()) != ErrorCode::PlayerAlreadyInWorld) {
+                    return GameResult<kcenon::container::value_container>::err(addRes.error());
+                }
                 reply.hasReply = true;
-                reply.replyOpcode = kGameAckOpcode;
+                reply.replyOpcode = GameOpcode::Ack;
+                writeU32LE(reply.replyPayload, instanceId);
+                if (addRes.is_ok()) {
+                    writeU32LE(reply.replyPayload, addRes.value().id());
+                }
+            } else if (opcode == GameOpcode::Move) {
+                const uint64_t playerUid = userId != 0 ? userId : sessionId;
+                if (payload.size() < 12) {
+                    return GameResult<kcenon::container::value_container>::err(
+                        makeError(ErrorCode::InvalidMessage, "move frame requires 12 bytes"));
+                }
+                const float x = readF32LE(payload, 0);
+                const float y = readF32LE(payload, 4);
+                const float z = readF32LE(payload, 8);
+                const float dx = payload.size() >= 16 ? readF32LE(payload, 12) : 0.0f;
+                const float dy = payload.size() >= 20 ? readF32LE(payload, 16) : 0.0f;
+                const float dz = payload.size() >= 24 ? readF32LE(payload, 20) : 0.0f;
+                const float speed = payload.size() >= 28 ? readF32LE(payload, 24) : 7.0f;
+                auto moveRes =
+                    gameServer_->setPlayerPosition(PlayerId(playerUid), x, y, z, dx, dy, dz, speed);
+                if (moveRes.is_err()) {
+                    return GameResult<kcenon::container::value_container>::err(moveRes.error());
+                }
+                reply.hasReply = true;
+                reply.replyOpcode = GameOpcode::MoveAck;
+                writeF32LE(reply.replyPayload, x);
+                writeF32LE(reply.replyPayload, y);
+                writeF32LE(reply.replyPayload, z);
+            } else if (opcode == GameOpcode::CombatAction) {
+                uint64_t targetUid = userId != 0 ? userId : sessionId;
+                int32_t damage = 10;
+                if (payload.size() >= 12) {
+                    targetUid = readU64LE(payload, 0);
+                    damage = static_cast<int32_t>(readU32LE(payload, 8));
+                } else if (payload.size() >= 4) {
+                    damage = static_cast<int32_t>(readU32LE(payload, 0));
+                }
+                auto dmgRes = gameServer_->applyPlayerDamage(PlayerId(targetUid), damage);
+                if (dmgRes.is_err()) {
+                    return GameResult<kcenon::container::value_container>::err(dmgRes.error());
+                }
+                reply.hasReply = true;
+                reply.replyOpcode = GameOpcode::CombatAck;
+                writeU32LE(reply.replyPayload, static_cast<uint32_t>(dmgRes.value()));
+            } else if (opcode == GameOpcode::StateQuery) {
+                const uint64_t playerUid = userId != 0 ? userId : sessionId;
+                auto st = gameServer_->getPlayerState(PlayerId(playerUid));
+                if (!st.has_value()) {
+                    return GameResult<kcenon::container::value_container>::err(
+                        makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
+                }
+                reply.hasReply = true;
+                reply.replyOpcode = GameOpcode::StateReply;
+                reply.replyPayload = encodePlayerState(*st);
+            } else if (opcode == GameOpcode::Command) {
+                reply.hasReply = true;
+                reply.replyOpcode = GameOpcode::Ack;
                 if (!payload.empty()) {
                     reply.replyPayload = payload;
                 } else {
@@ -215,8 +328,44 @@ GameResult<void> GameGrpcServer::start() {
 }
 
 void GameGrpcServer::stop() {
+    enableAoiDeltaPush(false);
     pushQueue_.stop();
     rpcServer_.stop();
+}
+
+void GameGrpcServer::enableAoiDeltaPush(bool enabled) {
+    if (!gameServer_) {
+        return;
+    }
+    if (!enabled) {
+        gameServer_->setAoiTickCallback({});
+        return;
+    }
+    gameServer_->setAoiTickCallback([this](const std::vector<PlayerStateSnapshot>& players) {
+        if (players.empty()) {
+            return;
+        }
+        std::map<uint32_t, std::vector<const PlayerStateSnapshot*>> byInstance;
+        for (const auto& p : players) {
+            byInstance[p.instanceId].push_back(&p);
+        }
+        for (const auto& [instId, group] : byInstance) {
+            (void)instId;
+            ServerPushFrame frame;
+            frame.opcode = GameOpcode::AoiDeltaPush;
+            writeU32LE(frame.payload, static_cast<uint32_t>(group.size()));
+            frame.targetUserIds.reserve(group.size());
+            for (const auto* p : group) {
+                frame.targetUserIds.push_back(p->playerId.value());
+                writeU64LE(frame.payload, p->playerId.value());
+                writeF32LE(frame.payload, p->x);
+                writeF32LE(frame.payload, p->y);
+                writeF32LE(frame.payload, p->z);
+                writeU32LE(frame.payload, static_cast<uint32_t>(p->health));
+            }
+            (void)enqueuePushFrame(std::move(frame));
+        }
+    });
 }
 
 bool GameGrpcServer::enqueuePushFrame(ServerPushFrame frame) {

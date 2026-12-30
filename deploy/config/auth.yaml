@@ -9,3 +9,7 @@ auth:
   rpc:
     bind_address: "0.0.0.0"
     port: 9001
+  http:
+    enabled: false
+    bind_address: "0.0.0.0"
+    port: 9081

@@ -62,6 +62,11 @@ struct GatewayNetworkConfig {
     std::string pushBindAddress = "127.0.0.1";
     uint16_t pushPort = 0;
     RpcTlsConfig pushRpcTls;
+
+    /// Periodic maintenance timer evicting expired auth / idle sessions and sending pings.
+    bool enableMaintenanceTimer = true;
+    std::chrono::milliseconds maintenanceInterval{1000};
+    std::chrono::milliseconds heartbeatInterval{30000};
 };
 
 /// Wires client-facing GameNetworkManager listeners to GatewayServer routing
@@ -123,6 +128,7 @@ public:
 
 private:
     void pollPushStreamsOnce();
+    void runMaintenanceCycle(bool emitHeartbeats);
 
     std::shared_ptr<GatewayServer> gateway_;
     GatewayNetworkConfig config_;
@@ -140,6 +146,11 @@ private:
     std::condition_variable pushCv_;
     bool pushStop_ = false;
     std::thread pushThread_;
+
+    std::mutex maintMu_;
+    std::condition_variable maintCv_;
+    bool maintStop_ = false;
+    std::thread maintThread_;
 };
 
 }  // namespace cgs::service

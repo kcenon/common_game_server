@@ -224,7 +224,11 @@ jobs:
           LD_LIBRARY_PATH: /opt/cgs-deps/lib
         run: |
           set -euo pipefail
-          cp common_game_server/deploy/config/auth.yaml /tmp/cgs-auth-load.yaml
+          python3 -c '
+import pathlib
+p = pathlib.Path("common_game_server/deploy/config/auth.yaml").read_text()
+pathlib.Path("/tmp/cgs-auth-load.yaml").write_text(p.replace("enabled: false", "enabled: true", 1))
+'
           common_game_server/build/src/services/auth/cgs_auth_server \
             --config /tmp/cgs-auth-load.yaml > /tmp/cgs-auth-load.log 2>&1 &
           AUTH_PID=$!

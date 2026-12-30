@@ -99,12 +99,26 @@ wait_for_pod_ready() {
 }
 
 # Check WAL entry count via /metrics endpoint (port-forwarded).
-get_wal_entries() {
+get_metric_value() {
     local pod="$1"
+    local metric="$2"
     kubectl exec -n "$NAMESPACE" "$pod" -- \
         sh -c "curl -s http://localhost:$HEALTH_PORT/metrics 2>/dev/null" \
-        | grep "^cgs_wal_pending_entries" \
+        | grep "^${metric}" \
+        | head -n 1 \
         | awk '{print $2}' || echo "0"
+}
+
+get_wal_entries() {
+    get_metric_value "$1" "cgs_wal_pending_entries"
+}
+
+get_snapshot_timestamp() {
+    get_metric_value "$1" "cgs_last_snapshot_timestamp"
+}
+
+get_ccu_count() {
+    get_metric_value "$1" "cgs_ccu"
 }
 
 # Check player count via /healthz endpoint.
@@ -124,27 +138,40 @@ step_1_verify_initial_state() {
     pod=$(get_game_pod)
     log_info "  Game pod: $pod"
 
-    # Check health
+    # Check health and tick loop progress.
     local health_response
     health_response=$(kubectl exec -n "$NAMESPACE" "$pod" -- \
         sh -c "curl -s http://localhost:$HEALTH_PORT/healthz" 2>/dev/null || echo "{}")
     log_info "  Health: $health_response"
+
+    local ticks
+    ticks=$(get_metric_value "$pod" "cgs_tick_ms_count")
+    log_info "  Initial tick count: $ticks"
 }
 
 step_2_create_test_players() {
-    log_info "Step 2: Creating $PLAYER_COUNT test players..."
-    log_info "  (Player creation requires game server API access)"
-    log_info "  Test players are created via the service's internal API."
-    log_info "  In a real test, use gRPC or REST calls to addPlayer()."
-    log_warn "  This step verifies the persistence infrastructure is active."
+    log_info "Step 2: Verifying active WAL / persistence metrics for $PLAYER_COUNT players target..."
 
     local pod
     pod=$(get_game_pod)
 
-    # Verify WAL is accepting entries by checking metrics.
+    # Confirm cgs_game_server exported WAL & snapshot persistence metrics.
+    local metrics_dump
+    metrics_dump=$(kubectl exec -n "$NAMESPACE" "$pod" -- \
+        sh -c "curl -sf http://localhost:$HEALTH_PORT/metrics" 2>/dev/null || echo "")
+
+    if ! echo "$metrics_dump" | grep -q "cgs_tick_ms_count"; then
+        log_error "Game server /metrics is not exporting cgs_tick_ms_count"
+        return 1
+    fi
+
     local wal_entries
     wal_entries=$(get_wal_entries "$pod")
-    log_info "  Current WAL entries: $wal_entries"
+    local snap_ts
+    snap_ts=$(get_snapshot_timestamp "$pod")
+    local ccu
+    ccu=$(get_ccu_count "$pod")
+    log_info "  Current WAL entries: $wal_entries, last_snapshot_ts: $snap_ts, ccu: $ccu"
 }
 
 step_3_wait_for_snapshot() {
@@ -156,8 +183,9 @@ step_3_wait_for_snapshot() {
     pod=$(get_game_pod)
     local wal_entries
     wal_entries=$(get_wal_entries "$pod")
-    log_info "  WAL entries after snapshot: $wal_entries"
-    log_info "  (Should be lower after truncation)"
+    local snap_ts
+    snap_ts=$(get_snapshot_timestamp "$pod")
+    log_info "  WAL entries after snapshot: $wal_entries, last_snapshot_ts: $snap_ts"
 }
 
 step_4_kill_game_server() {
@@ -203,19 +231,18 @@ step_6_verify_data_integrity() {
     local pod
     pod=$(get_game_pod)
 
-    # Check that WAL + snapshot recovery occurred.
+    local ticks_after
+    ticks_after=$(get_metric_value "$pod" "cgs_tick_ms_count")
     local wal_entries
     wal_entries=$(get_wal_entries "$pod")
-    log_info "  WAL entries after recovery: $wal_entries"
+    local ccu
+    ccu=$(get_ccu_count "$pod")
 
-    # In a full test, we would verify:
-    # - All test players exist in the recovered state
-    # - Player positions, inventory, quest progress are intact
-    # - No duplicate or missing entities
-    #
-    # This requires game server API access (gRPC/REST).
-    log_info "  Data integrity verification requires API-level checks."
-    log_info "  WAL replay + snapshot restore should have recovered all state."
+    log_info "  Recovery tick count: $ticks_after, WAL entries: $wal_entries, ccu: $ccu"
+    if [[ "$ticks_after" == "0" ]]; then
+        log_error "Recovered game server tick loop is inactive"
+        return 1
+    fi
 }
 
 # ── Main ─────────────────────────────────────────────────────────────────

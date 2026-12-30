@@ -24,16 +24,24 @@
 #include "cgs/game/quest_system.hpp"
 #include "cgs/game/world_components.hpp"
 #include "cgs/game/world_system.hpp"
+#include "cgs/service/dbproxy_grpc.hpp"
 #include "cgs/service/game_loop.hpp"
 #include "cgs/service/map_instance_manager.hpp"
+#include "cgs/service/persistence_manager.hpp"
+#include "cgs/service/write_ahead_log.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <kcenon/thread/concurrent/concurrent_queue.h>
+#include <locale>
 #include <mutex>
 #include <shared_mutex>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -44,6 +52,76 @@ using cgs::foundation::ErrorCode;
 using cgs::foundation::GameResult;
 using cgs::foundation::makeError;
 using cgs::foundation::PlayerId;
+
+namespace {
+
+void appendU32LE(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+    }
+}
+
+void appendU64LE(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+    }
+}
+
+void appendF32LE(std::vector<uint8_t>& out, float v) {
+    appendU32LE(out, std::bit_cast<uint32_t>(v));
+}
+
+uint32_t readU32LE(std::span<const uint8_t> buf, std::size_t off) noexcept {
+    uint32_t v = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        v |= static_cast<uint32_t>(buf[off + i]) << (i * 8);
+    }
+    return v;
+}
+
+uint64_t readU64LE(std::span<const uint8_t> buf, std::size_t off) noexcept {
+    uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(buf[off + i]) << (i * 8);
+    }
+    return v;
+}
+
+float readF32LE(std::span<const uint8_t> buf, std::size_t off) noexcept {
+    return std::bit_cast<float>(readU32LE(buf, off));
+}
+
+}  // namespace
+
+std::vector<uint8_t> encodePlayerState(const PlayerStateSnapshot& state) {
+    std::vector<uint8_t> out;
+    out.reserve(kEncodedPlayerStateBytes);
+    appendU64LE(out, state.playerId.value());
+    appendU32LE(out, state.instanceId);
+    appendU32LE(out, state.mapId);
+    appendF32LE(out, state.x);
+    appendF32LE(out, state.y);
+    appendF32LE(out, state.z);
+    appendU32LE(out, static_cast<uint32_t>(state.health));
+    appendU32LE(out, static_cast<uint32_t>(state.maxHealth));
+    return out;
+}
+
+std::optional<PlayerStateSnapshot> decodePlayerState(std::span<const uint8_t> bytes) {
+    if (bytes.size() < kEncodedPlayerStateBytes) {
+        return std::nullopt;
+    }
+    PlayerStateSnapshot state;
+    state.playerId = PlayerId(readU64LE(bytes, 0));
+    state.instanceId = readU32LE(bytes, 8);
+    state.mapId = readU32LE(bytes, 12);
+    state.x = readF32LE(bytes, 16);
+    state.y = readF32LE(bytes, 20);
+    state.z = readF32LE(bytes, 24);
+    state.health = static_cast<int32_t>(readU32LE(bytes, 28));
+    state.maxHealth = static_cast<int32_t>(readU32LE(bytes, 32));
+    return state;
+}
 
 // -- Impl --------------------------------------------------------------------
 
@@ -115,6 +193,12 @@ struct GameServer::Impl {
     // Counters
     std::atomic<uint64_t> playersJoined{0};
     std::atomic<uint64_t> playersLeft{0};
+
+    // Runtime callbacks (guarded separately from playerMutex / worldMutex).
+    mutable std::mutex persistenceCbMu;
+    std::function<void(const WalEntry&)> persistenceCallback;
+    mutable std::mutex aoiCbMu;
+    std::function<void(const std::vector<PlayerStateSnapshot>&)> aoiTickCallback;
 
     explicit Impl(GameServerConfig cfg)
         : config(std::move(cfg)), gameLoop(config.tickRate), instanceManager(config.maxInstances) {
@@ -332,7 +416,10 @@ struct GameServer::Impl {
         return GameResult<void>::ok(std::monostate{});
     }
 
-    GameResult<cgs::ecs::Entity> addPlayerDirect(PlayerId playerId, uint32_t instanceId) {
+    GameResult<cgs::ecs::Entity> addPlayerDirect(PlayerId playerId,
+                                                 uint32_t instanceId,
+                                                 const PlayerStateSnapshot* overrideState = nullptr,
+                                                 bool emitWal = true) {
         {
             std::lock_guard lock(playerMutex);
             if (playerSessions.contains(playerId)) {
@@ -362,6 +449,9 @@ struct GameServer::Impl {
         auto entity = entities.Create();
 
         cgs::game::Transform transform;
+        if (overrideState != nullptr) {
+            transform.position = {overrideState->x, overrideState->y, overrideState->z};
+        }
         transforms.Add(entity, transform);
 
         cgs::game::Identity identity;
@@ -370,8 +460,8 @@ struct GameServer::Impl {
         identities.Add(entity, std::move(identity));
 
         cgs::game::Stats playerStats;
-        playerStats.health = 100;
-        playerStats.maxHealth = 100;
+        playerStats.health = overrideState != nullptr ? overrideState->health : 100;
+        playerStats.maxHealth = overrideState != nullptr ? overrideState->maxHealth : 100;
         playerStats.mana = 100;
         playerStats.maxMana = 100;
         stats.Add(entity, playerStats);
@@ -411,10 +501,23 @@ struct GameServer::Impl {
         cgs::foundation::GameMetrics::instance().setGauge("cgs_ccu",
                                                           static_cast<double>(currentCount));
 
+        if (emitWal) {
+            PlayerStateSnapshot snap;
+            snap.playerId = playerId;
+            snap.instanceId = instanceId;
+            snap.mapId = instanceInfo->mapId;
+            snap.x = transform.position.x;
+            snap.y = transform.position.y;
+            snap.z = transform.position.z;
+            snap.health = playerStats.health;
+            snap.maxHealth = playerStats.maxHealth;
+            emitWalEntry(playerId, WalOperation::PlayerJoin, snap);
+        }
+
         return GameResult<cgs::ecs::Entity>::ok(entity);
     }
 
-    GameResult<void> removePlayerDirect(PlayerId playerId) {
+    GameResult<void> removePlayerDirect(PlayerId playerId, bool emitWal = true) {
         PlayerSession session;
         std::size_t currentCount = 0;
         {
@@ -429,12 +532,18 @@ struct GameServer::Impl {
             currentCount = playerSessions.size();
         }
 
+        const auto snapOpt = captureEntitySnapshot(session);
+
         (void)instanceManager.removePlayer(session.instanceId);
         entities.Destroy(session.entity);
 
         playersLeft.fetch_add(1, std::memory_order_relaxed);
         cgs::foundation::GameMetrics::instance().setGauge("cgs_ccu",
                                                           static_cast<double>(currentCount));
+
+        if (emitWal && snapOpt.has_value()) {
+            emitWalEntry(playerId, WalOperation::PlayerLeave, *snapOpt);
+        }
 
         return GameResult<void>::ok(std::monostate{});
     }
@@ -483,6 +592,210 @@ struct GameServer::Impl {
             }
         }
 
+        session.instanceId = targetInstanceId;
+        if (auto snap = captureEntitySnapshot(session); snap.has_value()) {
+            emitWalEntry(playerId, WalOperation::StateUpdate, *snap);
+        }
+
+        return GameResult<void>::ok(std::monostate{});
+    }
+
+    PlayerStateSnapshot captureEntitySnapshotValue(const PlayerSession& session) const {
+        PlayerStateSnapshot snap;
+        snap.playerId = session.playerId;
+        snap.instanceId = session.instanceId;
+        if (auto inst = instanceManager.getInstance(session.instanceId); inst.has_value()) {
+            snap.mapId = inst->mapId;
+        }
+        if (transforms.Has(session.entity)) {
+            const auto& pos = transforms.Get(session.entity).position;
+            snap.x = pos.x;
+            snap.y = pos.y;
+            snap.z = pos.z;
+        }
+        if (stats.Has(session.entity)) {
+            const auto& st = stats.Get(session.entity);
+            snap.health = st.health;
+            snap.maxHealth = st.maxHealth;
+        }
+        return snap;
+    }
+
+    std::optional<PlayerStateSnapshot> captureEntitySnapshot(const PlayerSession& session) const {
+        return captureEntitySnapshotValue(session);
+    }
+
+    void emitWalEntry(PlayerId playerId, WalOperation op, const PlayerStateSnapshot& snap) const {
+        std::function<void(const WalEntry&)> cb;
+        {
+            std::lock_guard lock(persistenceCbMu);
+            cb = persistenceCallback;
+        }
+        if (!cb) {
+            return;
+        }
+        WalEntry entry;
+        entry.playerId = playerId;
+        entry.operation = op;
+        entry.data = encodePlayerState(snap);
+        cb(entry);
+    }
+
+    std::vector<PlayerStateSnapshot> snapshotAllPlayersDirect() const {
+        std::vector<PlayerSession> sessionsCopy;
+        {
+            std::lock_guard lock(playerMutex);
+            sessionsCopy.reserve(playerSessions.size());
+            for (const auto& [_, session] : playerSessions) {
+                sessionsCopy.push_back(session);
+            }
+        }
+        std::vector<PlayerStateSnapshot> out;
+        out.reserve(sessionsCopy.size());
+        for (const auto& session : sessionsCopy) {
+            out.push_back(captureEntitySnapshotValue(session));
+        }
+        return out;
+    }
+
+    void invokeAoiTickCallback() const {
+        std::function<void(const std::vector<PlayerStateSnapshot>&)> cb;
+        {
+            std::lock_guard lock(aoiCbMu);
+            cb = aoiTickCallback;
+        }
+        if (!cb) {
+            return;
+        }
+        auto snapshots = snapshotAllPlayersDirect();
+        if (!snapshots.empty()) {
+            cb(snapshots);
+        }
+    }
+
+    GameResult<void> setPlayerPositionDirect(PlayerId playerId,
+                                             float x,
+                                             float y,
+                                             float z,
+                                             float dirX,
+                                             float dirY,
+                                             float dirZ,
+                                             float speed) {
+        std::optional<PlayerSession> session;
+        {
+            std::lock_guard lock(playerMutex);
+            if (auto it = playerSessions.find(playerId); it != playerSessions.end()) {
+                session = it->second;
+            }
+        }
+        if (!session.has_value()) {
+            return GameResult<void>::err(
+                makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
+        }
+
+        if (transforms.Has(session->entity)) {
+            transforms.Get(session->entity).position = {x, y, z};
+        }
+        if (movements.Has(session->entity)) {
+            auto& mv = movements.Get(session->entity);
+            mv.direction = {dirX, dirY, dirZ};
+            mv.speed = speed;
+            mv.state =
+                speed > 0.0f ? cgs::game::MovementState::Running : cgs::game::MovementState::Idle;
+        }
+
+        emitWalEntry(playerId, WalOperation::StateUpdate, captureEntitySnapshotValue(*session));
+        return GameResult<void>::ok(std::monostate{});
+    }
+
+    GameResult<int32_t> applyPlayerDamageDirect(PlayerId playerId, int32_t damage) {
+        std::optional<PlayerSession> session;
+        {
+            std::lock_guard lock(playerMutex);
+            if (auto it = playerSessions.find(playerId); it != playerSessions.end()) {
+                session = it->second;
+            }
+        }
+        if (!session.has_value()) {
+            return GameResult<int32_t>::err(
+                makeError(ErrorCode::PlayerNotInWorld, "player is not in the world"));
+        }
+
+        int32_t remaining = 0;
+        if (stats.Has(session->entity)) {
+            auto& st = stats.Get(session->entity);
+            st.SetHealth(st.health - damage);
+            remaining = st.health;
+        }
+
+        emitWalEntry(playerId, WalOperation::StateUpdate, captureEntitySnapshotValue(*session));
+        return GameResult<int32_t>::ok(remaining);
+    }
+
+    GameResult<void> ensureInstanceDirect(uint32_t instanceId,
+                                          uint32_t mapId,
+                                          uint32_t maxPlayers) {
+        if (findMapEntity(instanceId).has_value()) {
+            return GameResult<void>::ok(std::monostate{});
+        }
+        auto res = instanceManager.ensureInstance(
+            instanceId, mapId, cgs::game::MapType::OpenWorld, maxPlayers);
+        if (res.is_err()) {
+            return GameResult<void>::err(res.error());
+        }
+        auto mapEntity = entities.Create();
+        cgs::game::MapInstance comp;
+        comp.mapId = mapId;
+        comp.instanceId = instanceId;
+        mapInstances.Add(mapEntity, comp);
+        instanceEntities.emplace(instanceId, mapEntity);
+        return GameResult<void>::ok(std::monostate{});
+    }
+
+    GameResult<void> restorePlayerStateDirect(const PlayerStateSnapshot& state) {
+        const uint32_t instId = state.instanceId > 0 ? state.instanceId : 1u;
+        const uint32_t mapId = state.mapId > 0 ? state.mapId : 1u;
+        if (auto instRes = ensureInstanceDirect(instId, mapId, 100); instRes.is_err()) {
+            return instRes;
+        }
+
+        std::optional<PlayerSession> existing;
+        {
+            std::lock_guard lock(playerMutex);
+            if (auto it = playerSessions.find(state.playerId); it != playerSessions.end()) {
+                existing = it->second;
+            }
+        }
+
+        if (!existing.has_value()) {
+            auto addRes = addPlayerDirect(state.playerId, instId, &state, false);
+            return addRes.is_ok() ? GameResult<void>::ok(std::monostate{})
+                                  : GameResult<void>::err(addRes.error());
+        }
+
+        if (existing->instanceId != instId && instanceManager.addPlayer(instId)) {
+            if (auto targetMap = findMapEntity(instId); targetMap.has_value()) {
+                (void)instanceManager.removePlayer(existing->instanceId);
+                if (memberships.Has(existing->entity)) {
+                    memberships.Get(existing->entity).mapEntity = *targetMap;
+                }
+                std::lock_guard lock(playerMutex);
+                if (auto it = playerSessions.find(state.playerId); it != playerSessions.end()) {
+                    it->second.instanceId = instId;
+                }
+            } else {
+                (void)instanceManager.removePlayer(instId);
+            }
+        }
+
+        if (transforms.Has(existing->entity)) {
+            transforms.Get(existing->entity).position = {state.x, state.y, state.z};
+        }
+        if (stats.Has(existing->entity)) {
+            auto& st = stats.Get(existing->entity);
+            st.maxHealth = state.maxHealth > 0 ? state.maxHealth : 100;
+            st.SetHealth(state.health);
+        }
         return GameResult<void>::ok(std::monostate{});
     }
 };
@@ -522,6 +835,7 @@ GameResult<void> GameServer::start() {
         impl_->scheduler.Execute(dt);
         impl_->entities.FlushDeferred();
         impl_->cachedEntityCount.store(impl_->entities.Count(), std::memory_order_release);
+        impl_->invokeAoiTickCallback();
     });
 
     impl_->gameLoop.setIdleCallback([this]() {
@@ -587,6 +901,7 @@ GameResult<void> GameServer::tick() {
         impl_->scheduler.Execute(dt);
         impl_->entities.FlushDeferred();
         impl_->cachedEntityCount.store(impl_->entities.Count(), std::memory_order_release);
+        impl_->invokeAoiTickCallback();
     });
 
     (void)impl_->gameLoop.tick();
@@ -637,6 +952,65 @@ GameResult<void> GameServer::transferPlayer(PlayerId playerId, uint32_t targetIn
     });
 }
 
+// -- Gameplay state mutations & persistence hooks -----------------------------
+
+GameResult<void> GameServer::setPlayerPosition(
+    PlayerId playerId, float x, float y, float z, float dirX, float dirY, float dirZ, float speed) {
+    return impl_->executeWorldCommand<void>([this, playerId, x, y, z, dirX, dirY, dirZ, speed]() {
+        return impl_->setPlayerPositionDirect(playerId, x, y, z, dirX, dirY, dirZ, speed);
+    });
+}
+
+GameResult<int32_t> GameServer::applyPlayerDamage(PlayerId playerId, int32_t damage) {
+    return impl_->executeWorldCommand<int32_t>(
+        [this, playerId, damage]() { return impl_->applyPlayerDamageDirect(playerId, damage); });
+}
+
+std::optional<PlayerStateSnapshot> GameServer::getPlayerState(PlayerId playerId) const {
+    auto res = const_cast<Impl*>(impl_.get())
+                   ->executeWorldCommand<std::optional<PlayerStateSnapshot>>([this, playerId]() {
+                       std::optional<PlayerSession> session;
+                       {
+                           std::lock_guard lock(impl_->playerMutex);
+                           if (auto it = impl_->playerSessions.find(playerId);
+                               it != impl_->playerSessions.end()) {
+                               session = it->second;
+                           }
+                       }
+                       if (!session.has_value()) {
+                           return GameResult<std::optional<PlayerStateSnapshot>>::ok(std::nullopt);
+                       }
+                       return GameResult<std::optional<PlayerStateSnapshot>>::ok(
+                           impl_->captureEntitySnapshotValue(*session));
+                   });
+    return res.is_ok() ? res.value() : std::nullopt;
+}
+
+std::vector<PlayerStateSnapshot> GameServer::snapshotAllPlayers() const {
+    auto res = const_cast<Impl*>(impl_.get())
+                   ->executeWorldCommand<std::vector<PlayerStateSnapshot>>([this]() {
+                       return GameResult<std::vector<PlayerStateSnapshot>>::ok(
+                           impl_->snapshotAllPlayersDirect());
+                   });
+    return res.is_ok() ? res.value() : std::vector<PlayerStateSnapshot>{};
+}
+
+GameResult<void> GameServer::restorePlayerState(const PlayerStateSnapshot& state) {
+    return impl_->executeWorldCommand<void>(
+        [this, state]() { return impl_->restorePlayerStateDirect(state); });
+}
+
+void GameServer::setPersistenceCallback(std::function<void(const WalEntry&)> callback) {
+    std::lock_guard lock(impl_->persistenceCbMu);
+    impl_->persistenceCallback = std::move(callback);
+}
+
+void GameServer::setAoiTickCallback(
+    std::function<void(const std::vector<PlayerStateSnapshot>&)> callback) {
+    std::lock_guard lock(impl_->aoiCbMu);
+    impl_->aoiTickCallback = std::move(callback);
+}
+
 // -- Statistics ---------------------------------------------------------------
 
 GameServerStats GameServer::stats() const {
@@ -673,6 +1047,96 @@ const GameServerConfig& GameServer::config() const noexcept {
 bool GameServer::isParallelEcsEnabled() const noexcept {
     return impl_->parallelEcsActive.load(std::memory_order_acquire) &&
            impl_->scheduler.IsParallelExecutionEnabled();
+}
+
+GameResult<void> attachGamePersistence(GameServer& gameServer,
+                                       PersistenceManager& persistence,
+                                       std::shared_ptr<DBProxyGrpcClient> dbProxy) {
+    auto schemaInitialized = std::make_shared<std::atomic<bool>>(false);
+
+    auto startRes = persistence.start(
+        [&gameServer]() -> std::vector<PlayerSnapshot> {
+            auto states = gameServer.snapshotAllPlayers();
+            std::vector<PlayerSnapshot> out;
+            out.reserve(states.size());
+            for (const auto& s : states) {
+                PlayerSnapshot p;
+                p.playerId = s.playerId;
+                p.instanceId = s.instanceId;
+                p.data = encodePlayerState(s);
+                out.push_back(std::move(p));
+            }
+            return out;
+        },
+        [&gameServer](const Snapshot& snap) {
+            for (const auto& p : snap.players) {
+                PlayerStateSnapshot s;
+                if (auto dec = decodePlayerState(p.data); dec.has_value()) {
+                    s = *dec;
+                } else {
+                    s.playerId = p.playerId;
+                    s.instanceId = p.instanceId > 0 ? p.instanceId : 1u;
+                }
+                (void)gameServer.restorePlayerState(s);
+            }
+        },
+        [&gameServer](const WalEntry& entry) {
+            if (entry.operation == WalOperation::PlayerLeave) {
+                (void)gameServer.removePlayer(entry.playerId);
+                return;
+            }
+            PlayerStateSnapshot s;
+            if (auto dec = decodePlayerState(entry.data); dec.has_value()) {
+                s = *dec;
+            } else {
+                s.playerId = entry.playerId;
+                s.instanceId = 1u;
+            }
+            (void)gameServer.restorePlayerState(s);
+        });
+
+    if (startRes.is_err()) {
+        return startRes;
+    }
+
+    gameServer.setPersistenceCallback([&persistence,
+                                       dbProxy = std::move(dbProxy),
+                                       schemaInitialized](const WalEntry& entry) {
+        (void)persistence.recordChange(entry);
+        if (!dbProxy || !dbProxy->isConnected()) {
+            return;
+        }
+        if (!schemaInitialized->exchange(true, std::memory_order_acq_rel)) {
+            (void)dbProxy->execute(
+                "CREATE TABLE IF NOT EXISTS cgs_player_states ("
+                "player_id BIGINT PRIMARY KEY, instance_id INTEGER NOT NULL, "
+                "x DOUBLE PRECISION NOT NULL, y DOUBLE PRECISION NOT NULL, "
+                "z DOUBLE PRECISION NOT NULL, health INTEGER NOT NULL);");
+        }
+        if (entry.operation == WalOperation::PlayerLeave) {
+            (void)dbProxy->execute("DELETE FROM cgs_player_states WHERE player_id = " +
+                                   std::to_string(entry.playerId.value()) + ";");
+            return;
+        }
+        auto stateOpt = decodePlayerState(entry.data);
+        if (!stateOpt.has_value()) {
+            return;
+        }
+        const auto& s = *stateOpt;
+        const double sx = std::isfinite(s.x) ? static_cast<double>(s.x) : 0.0;
+        const double sy = std::isfinite(s.y) ? static_cast<double>(s.y) : 0.0;
+        const double sz = std::isfinite(s.z) ? static_cast<double>(s.z) : 0.0;
+        std::ostringstream sql;
+        sql.imbue(std::locale::classic());
+        sql << "INSERT INTO cgs_player_states (player_id, instance_id, x, y, z, health) VALUES ("
+            << s.playerId.value() << ", " << s.instanceId << ", " << sx << ", " << sy << ", " << sz
+            << ", " << s.health
+            << ") ON CONFLICT(player_id) DO UPDATE SET instance_id=excluded.instance_id, "
+            << "x=excluded.x, y=excluded.y, z=excluded.z, health=excluded.health;";
+        (void)dbProxy->execute(sql.str());
+    });
+
+    return GameResult<void>::ok(std::monostate{});
 }
 
 }  // namespace cgs::service

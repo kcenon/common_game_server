@@ -17,11 +17,17 @@
 #include "cgs/foundation/types.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace cgs::service {
+
+class DBProxyGrpcClient;
+class PersistenceManager;
+struct WalEntry;
 
 // -- Configuration -----------------------------------------------------------
 
@@ -54,6 +60,24 @@ struct PlayerSession {
     cgs::ecs::Entity entity;
     uint32_t instanceId = 0;
 };
+
+/// Serializable snapshot of a player's world state for WAL/snapshot/AOI frames.
+struct PlayerStateSnapshot {
+    cgs::foundation::PlayerId playerId;
+    uint32_t instanceId = 0;
+    uint32_t mapId = 1;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    int32_t health = 100;
+    int32_t maxHealth = 100;
+};
+
+/// Compact little-endian binary size of an encoded PlayerStateSnapshot.
+inline constexpr std::size_t kEncodedPlayerStateBytes = 36;
+
+[[nodiscard]] std::vector<uint8_t> encodePlayerState(const PlayerStateSnapshot& state);
+[[nodiscard]] std::optional<PlayerStateSnapshot> decodePlayerState(std::span<const uint8_t> bytes);
 
 // -- Statistics ---------------------------------------------------------------
 
@@ -160,6 +184,40 @@ public:
     [[nodiscard]] cgs::foundation::GameResult<void> transferPlayer(
         cgs::foundation::PlayerId playerId, uint32_t targetInstanceId);
 
+    // -- Gameplay state mutations & persistence hooks -------------------------
+
+    /// Update a player's world position and movement vector on the world thread.
+    [[nodiscard]] cgs::foundation::GameResult<void> setPlayerPosition(
+        cgs::foundation::PlayerId playerId,
+        float x,
+        float y,
+        float z,
+        float dirX = 0.0f,
+        float dirY = 0.0f,
+        float dirZ = 0.0f,
+        float speed = 7.0f);
+
+    /// Apply damage (or negative healing) to a player and return new health.
+    [[nodiscard]] cgs::foundation::GameResult<int32_t> applyPlayerDamage(
+        cgs::foundation::PlayerId playerId, int32_t damage);
+
+    /// Query a single player's current world state snapshot.
+    [[nodiscard]] std::optional<PlayerStateSnapshot> getPlayerState(
+        cgs::foundation::PlayerId playerId) const;
+
+    /// Collect state snapshots for every active player in the world.
+    [[nodiscard]] std::vector<PlayerStateSnapshot> snapshotAllPlayers() const;
+
+    /// Restore a player state from persistence (without re-emitting a WAL entry).
+    [[nodiscard]] cgs::foundation::GameResult<void> restorePlayerState(
+        const PlayerStateSnapshot& state);
+
+    /// Register a callback invoked whenever player state mutates (for WAL/DB flush).
+    void setPersistenceCallback(std::function<void(const WalEntry&)> callback);
+
+    /// Register a callback invoked after each world tick with active player states.
+    void setAoiTickCallback(std::function<void(const std::vector<PlayerStateSnapshot>&)> callback);
+
     // -- Statistics -----------------------------------------------------------
 
     /// Get a snapshot of current game server statistics.
@@ -175,5 +233,12 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// Wire `PersistenceManager` (WAL + snapshots + optional DBProxy flush) to
+/// `GameServer` lifecycle mutations and perform crash recovery immediately.
+[[nodiscard]] cgs::foundation::GameResult<void> attachGamePersistence(
+    GameServer& gameServer,
+    PersistenceManager& persistence,
+    std::shared_ptr<DBProxyGrpcClient> dbProxy = nullptr);
 
 }  // namespace cgs::service

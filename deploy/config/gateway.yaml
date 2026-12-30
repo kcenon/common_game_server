@@ -7,8 +7,10 @@ gateway:
   rate_limit_refill_rate: 50
   max_connections: 10000
   idle_timeout_seconds: 300
+  maintenance_interval_ms: 1000
+  heartbeat_interval_seconds: 30
   max_pending_outbound_messages: 256
   rpc:
     auth_endpoint: "127.0.0.1:9001"
     lobby_endpoint: "127.0.0.1:9002"
-    game_endpoints: "127.0.0.1:9010"
+    game_endpoints: "game-0=127.0.0.1:9010"

@@ -282,12 +282,46 @@ GameResult<void> GatewayNetworkRuntime::start() {
         });
     }
 
+    if (config_.enableMaintenanceTimer) {
+        std::lock_guard<std::mutex> lock(maintMu_);
+        maintStop_ = false;
+        const auto interval = std::max(std::chrono::milliseconds(20), config_.maintenanceInterval);
+        maintThread_ = std::thread([this, interval]() {
+            auto lastHeartbeat = std::chrono::steady_clock::now();
+            while (true) {
+                std::unique_lock<std::mutex> lk(maintMu_);
+                if (maintCv_.wait_for(lk, interval, [this] { return maintStop_; })) {
+                    break;
+                }
+                lk.unlock();
+
+                bool sendHeartbeat = false;
+                if (config_.heartbeatInterval.count() > 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - lastHeartbeat >= config_.heartbeatInterval) {
+                        sendHeartbeat = true;
+                        lastHeartbeat = now;
+                    }
+                }
+                runMaintenanceCycle(sendHeartbeat);
+            }
+        });
+    }
+
     return GameResult<void>::ok(std::monostate{});
 }
 
 void GatewayNetworkRuntime::stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(maintMu_);
+        maintStop_ = true;
+    }
+    maintCv_.notify_all();
+    if (maintThread_.joinable()) {
+        maintThread_.join();
     }
     {
         std::lock_guard<std::mutex> lock(pushMu_);
@@ -437,6 +471,32 @@ void GatewayNetworkRuntime::pollPushStreamsOnce() {
             batch.sourceNodeId = "lobby";
             batch.frames = std::move(framesRes).value();
             (void)deliverPushBatch(batch);
+        }
+    }
+}
+
+void GatewayNetworkRuntime::runMaintenanceCycle(bool emitHeartbeats) {
+    if (!gateway_ || !running_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const auto expiredAuth = gateway_->cleanupExpiredAuth();
+    for (SessionId sid : expiredAuth) {
+        network_.close(sid);
+        GameMetrics::instance().incrementCounter("cgs_gateway_evicted_sessions_total");
+    }
+
+    const auto idleSessions = gateway_->cleanupIdleSessions();
+    for (SessionId sid : idleSessions) {
+        network_.close(sid);
+        GameMetrics::instance().incrementCounter("cgs_gateway_evicted_sessions_total");
+    }
+
+    if (emitHeartbeats && running_.load(std::memory_order_acquire)) {
+        NetworkMessage ping;
+        ping.opcode = GatewayOpcode::Ping;
+        for (SessionId sid : gateway_->authenticatedSessionIds()) {
+            (void)network_.send(sid, ping);
         }
     }
 }
